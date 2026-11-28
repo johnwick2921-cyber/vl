@@ -23,10 +23,15 @@ import (
 //     that verified release's own ninjascript and placed, NT8 is restarted and
 //     the reconnect is proven.
 //   - No ack (NT8 closed, OR its AddOn not linked yet): there is no running build
-//     to compare, so with a verified artifact a catch-up is ALWAYS owed, for an
-//     EQUAL build too: build + place only, and the new DLL loads at the next NT8
-//     start. A build older than the placed DLL, or not rankable against it, is
-//     refused at the place step (catchupNeverDowngrade).
+//     to compare, so the PLACED bin\Custom\VL.AddOn.dll (what the next NT8 start
+//     loads) is read instead (owner order 2026-11-28: the Update must not need NT8
+//     open). When it embeds exactly the verified release's build id, and
+//     NinjaTrader.Custom.dll does not hold the AddOn type (no one-time move owed),
+//     nothing is owed: no job, no build, no place, one log line naming both ids.
+//     Otherwise (no file, an unreadable or id-less file, another id, a move owed)
+//     a catch-up is owed as before: build + place only, and the new DLL loads at
+//     the next NT8 start. A build older than the placed DLL, or not rankable
+//     against it, is refused at the place step (catchupNeverDowngrade).
 //
 // The catch-up runs as its own durable job (StateCatchup → addon_built →
 // addon_placed → [nt8_restarted →] addon_reconnected → complete) so it gets
@@ -48,8 +53,10 @@ type catchupDecision struct {
 // (with a log) when the ack names a valid build id and that build is older than it
 // or cannot be ranked against it (m355 never-downgrade; an empty or "n/a" ack is
 // not ranked here, only at the place step), or the box is not flat+SIM.
-// Without an ack it is owed whatever is placed, the same build included. An
-// unavailable artifact or one without a build id is held (with a log) either way.
+// Without an ack it is NOT owed when the placed DLL already embeds that build and
+// no one-time move is owed (placedAddonIsBuild, logged with both ids); any other
+// placed state owes it, as before. An unavailable artifact or one without a
+// build id is held (with a log) either way.
 func (w *Worker) catchupStatus(ctx context.Context) (catchupDecision, error) {
 	var d catchupDecision
 	m, merr := w.app.Maintenance(ctx)
@@ -92,6 +99,16 @@ func (w *Worker) catchupStatus(ctx context.Context) (catchupDecision, error) {
 			w.logf("updater: catch-up held — the box is not flat+SIM: %v", err)
 			return d, nil
 		}
+	} else {
+		// No ack: the placed file is the only build on the box to compare. The SAME
+		// build → nothing to rebuild (owner order 2026-11-28). With an ack this is
+		// never read: NT8 may run an older build in memory than the one placed.
+		placed, dll, ok, why := placedAddonIsBuild(want)
+		if ok {
+			w.logf("updater: catch-up not owed — no AddOn ack (NinjaTrader closed, or its AddOn not linked yet) and the placed AddOn embeds build %q, the verified release's addon.build_id is %q (%s): nothing to rebuild or re-place", placed, want, dll)
+			return d, nil
+		}
+		w.logf("updater: catch-up owed — no AddOn ack, and the placed AddOn is not the verified release's build %q: %s", want, why)
 	}
 	d.needed = true
 	return d, nil

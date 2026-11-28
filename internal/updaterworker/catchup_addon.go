@@ -31,7 +31,8 @@ import (
 //  3. never downgrades: a build that is OLDER than what the box runs (the
 //     maintenance ack) or loads (the placed DLL), or that cannot be ranked
 //     against it, is refused and the AddOn is left alone. An EQUAL build is
-//     allowed: it is re-placed.
+//     allowed at the place step: it is re-placed. With no ack, a catch-up whose
+//     placed DLL already IS the build is not even started (placedAddonIsBuild).
 
 // buildIDParts splits a build id into its numeric date and suffix. Build ids
 // are YYYY-MM-DD(-suffix) with suffix [A-Za-z0-9]+; ok is false unless the id
@@ -256,4 +257,43 @@ func (w *Worker) catchupNeverDowngrade(ctx context.Context, docsDir, wantBuild s
 		}
 	}
 	return nil
+}
+
+// placedAddonIsBuild (owner order 2026-11-28: the Update must not need NinjaTrader
+// open) answers, when there is NO AddOn ack to read, whether the AddOn file the next
+// NT8 start loads already IS the build want. ok is true only when ALL of these hold:
+// want is a valid build id; the NT8 Documents folder resolves (addonDocsDir);
+// bin\Custom\VL.AddOn.dll is readable and embeds exactly one build id
+// (addonbuild.BuildIDFromDLL); that id is valid and EQUAL to want, compared as
+// strings; and NinjaTrader.Custom.dll does not hold the AddOn type (no one-time move
+// is owed — a move owed still needs the rebuild of Custom.dll that the build/place
+// path does). Anything else — no folder, no file, an unreadable or id-less file,
+// another id (older, newer, unrankable), a move owed or its check failing — is
+// ok=false with why naming it, and the caller keeps its old behaviour. placed is
+// the id read ("" when none) and dll the file's path ("" when no folder resolved).
+func placedAddonIsBuild(want string) (placed, dll string, ok bool, why string) {
+	if !validBuildID(want) {
+		return "", "", false, fmt.Sprintf("the release names no build id to compare (%q)", want)
+	}
+	docs, err := addonDocsDir()
+	if err != nil {
+		return "", "", false, fmt.Sprintf("the NinjaTrader Documents folder is not resolved: %v", err)
+	}
+	dll = filepath.Join(docs, "bin", "Custom", addonDllName)
+	got, err := addonbuild.BuildIDFromDLL(dll)
+	if err != nil {
+		return "", dll, false, fmt.Sprintf("the placed %s cannot be read: %v", dll, err)
+	}
+	if !validBuildID(got) {
+		return got, dll, false, fmt.Sprintf("the placed %s carries no build id", dll)
+	}
+	if got != want {
+		return got, dll, false, fmt.Sprintf("the placed %s embeds build %q", dll, got)
+	}
+	if migrate, merr := addonMigrationNeeded(docs); merr != nil {
+		return got, dll, false, fmt.Sprintf("the one-time move check failed: %v", merr)
+	} else if migrate {
+		return got, dll, false, "NinjaTrader.Custom.dll still holds the AddOn type (the one-time move is owed)"
+	}
+	return got, dll, true, ""
 }

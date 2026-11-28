@@ -114,9 +114,16 @@ func (w *Worker) decideNT8(ctx context.Context, j updaterjob.Job) updaterjob.NT8
 // content:
 //
 //   - C# unchanged → nt8_skipped, as today;
-//   - C# differs → nt8_updated: the AddOn is BUILT and PLACED, the restart is
-//     skipped (nothing to restart), and the job completes — nothing is owed.
-//     A build failure here is reverted_clean, as on the open path.
+//   - C# differs, but the PLACED bin\Custom\VL.AddOn.dll already embeds the signed
+//     manifest's addon.build_id and no one-time move is owed (placedAddonIsBuild,
+//     owner order 2026-11-28) → nt8_skipped: nothing is built or placed, the file
+//     the next NT8 start loads is already the release's build. Logged with both
+//     ids; the nt8 receipt names placed_build_id. A build id names exactly one
+//     source (trader/addon_source_snapshot_test.go reds a .cs change without a
+//     bump), so the same id is the same AddOn;
+//   - C# differs otherwise → nt8_updated: the AddOn is BUILT and PLACED, the
+//     restart is skipped (nothing to restart), and the job completes — nothing is
+//     owed. A build failure here is reverted_clean, as on the open path.
 func (w *Worker) decideNT8Absent(j updaterjob.Job) updaterjob.NT8Decision {
 	d := updaterjob.NT8Decision{Decision: updaterjob.NT8Skipped, Absent: true}
 	reasons := []string{}
@@ -144,6 +151,15 @@ func (w *Worker) decideNT8Absent(j updaterjob.Job) updaterjob.NT8Decision {
 	}
 	if len(reasons) == 0 {
 		return d // skipped: unchanged, nothing to build
+	}
+	// The ONLY reason is the C# difference (the release re-verified, the install
+	// hashed): when the placed DLL already is the manifest's build, there is nothing
+	// to build either. Any other reason, or any other placed state, builds as before.
+	if err == nil && len(reasons) == 1 && d.CSUnchanged != nil && !*d.CSUnchanged {
+		if placed, dll, ok, _ := placedAddonIsBuild(f.AddonBuildID); ok {
+			w.logf("updater: job %s: NT8 closed — the release's %s differs from the install's, but the AddOn is not rebuilt: the placed AddOn embeds build %q, the release's addon.build_id is %q (%s)", j.JobID, ninjascriptGlob, placed, f.AddonBuildID, dll)
+			return d // skipped: the placed file is already the release's build
+		}
 	}
 	// NT8 is closed, so there is nobody to ack — but the AddOn can still be
 	// built and placed now. Route to addon_built; a build refusal ends
