@@ -411,3 +411,24 @@ func TestInstallNT8OpenPlacedEqualStillBuildsAndRestarts(t *testing.T) {
 		t.Fatalf("the log claims the build was skipped:\n%s", logs())
 	}
 }
+
+// The install's NT8-closed skip needs the C# difference to be the ONLY reason: a release
+// whose signed manifest lists no ninjascript/*.cs is refused (reverted_clean) as before,
+// even when the placed DLL embeds the manifest's build id.
+func TestInstallNT8ClosedPlacedEqualDoesNotHideAnUnprovenRelease(t *testing.T) {
+	r := newRig(t, withNT8Down(absentDown))
+	logs := captureLog(r)
+	r.noCS = true
+	writeFakeDLL(t, placedDLL(r), boxOldBuild) // == the manifest's build
+	j := r.runToEnd(t)
+	r.noViolations(t)
+	if j.State != updaterjob.StateRevertedClean || j.NT8 == nil || j.NT8.Decision != updaterjob.NT8Updated {
+		t.Fatalf("job %s, nt8 %+v — want reverted_clean on an nt8_updated decision (the release lists no C#)", j.State, j.NT8)
+	}
+	if r.callCount("activate") != 0 {
+		t.Fatal("activated a release whose AddOn source is not proven")
+	}
+	if strings.Contains(logs(), "not rebuilt") {
+		t.Fatalf("the log claims the build was skipped:\n%s", logs())
+	}
+}
