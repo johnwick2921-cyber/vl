@@ -88,7 +88,9 @@ func isOpsAlertKind(kind string) bool {
 		"daily-loss",         // the daily loss limit tripped: entries refused, positions flattened
 		"untracked-position", // a fill the DB did not record: the trader is frozen
 		"trader_panic",       // a panic froze the trader for new entries
-		"goroutine_panic":    // a trader goroutine panicked: frozen for new entries
+		"goroutine_panic",    // a trader goroutine panicked: frozen for new entries
+		// Real account (2026-11-29): the owner must hear every real-account change.
+		alertKindRealOn, alertKindRealOff, alertKindRealRefused:
 		return true
 	}
 	return false

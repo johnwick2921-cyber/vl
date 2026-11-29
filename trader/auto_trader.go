@@ -1369,6 +1369,9 @@ func NewAutoTrader(config AutoTraderConfig, st *store.Store, userID string) (*Au
 		// W-EXEC-TRUTH W0 (b) — the one entry latch's evidence (book + both
 		// ledgers), wired at construction, before Run.
 		wireNT8EntryLatch(at, nt)
+		// REAL ACCOUNT (2026-11-29) — the real-entry policy, the refusal
+		// notice and the owner's stored confirmation, wired at construction.
+		wireRealAccount(at, nt)
 	}
 	// N4 (release #23): pdVWAP / the prior-day profile read the WHOLE prior
 	// session from the store when the 1m ring holds only its tail.

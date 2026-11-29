@@ -218,11 +218,13 @@ func (t *TCPTrader) exitAccountOK(name, what string) error {
 // RealAccountFlatForUpdate reports a confirmed real account of THIS trader
 // that NT8 shows flat with no working orders — the one non-SIM account the
 // installation gate's sim_accounts leg accepts. READ-ONLY; never an order path.
-func (t *TCPTrader) RealAccountFlatForUpdate(name string) (bool, string) {
+// traderID is the owning AutoTrader's id (the gate's own key; the TCPTrader
+// learns its id only at StartCloseSync).
+func (t *TCPTrader) RealAccountFlatForUpdate(name, traderID string) (bool, string) {
 	if t == nil || t.server == nil {
 		return false, "no server"
 	}
-	bound, traderID, _, _ := t.realIdentity()
+	bound, _, _, _ := t.realIdentity()
 	auth, ok := t.server.RealAccountAuthFor(name)
 	if !ok || name != bound || traderID == "" || auth.TraderID != traderID {
 		return false, "not a confirmed real account of this trader"

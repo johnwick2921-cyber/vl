@@ -144,6 +144,8 @@ var p0KindPrefixes = []string{
 	"ai-payment", "ai-still-down", "ai-back", "ai-failing",
 	"daily-loss", "untracked-position", "trader_panic", "goroutine_panic",
 	"boot", "push-outage",
+	// Real NT8 account (2026-11-29): confirmed / entries off / entry refused.
+	"real-account-",
 }
 
 // IsP0Key reports whether an owner-push key is a P0 kind (see p0KindPrefixes).

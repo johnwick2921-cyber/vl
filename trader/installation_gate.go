@@ -555,7 +555,7 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 			}
 			return nil
 		}
-		usedPersisted, usedEmpty := 0, 0
+		usedPersisted, usedEmpty, realFlat := 0, 0, 0
 		var bad []string
 		checked := 0
 		for _, id := range ids {
@@ -584,6 +584,17 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 			emptyLive := wireUp && nt.LiveAccountCount() == 0
 			if wireUp && !emptyLive {
 				if !nt.IsAccountTradeable(name) {
+					// REAL ACCOUNT (2026-11-29): the ONE non-SIM account this leg
+					// accepts is this trader's owner-confirmed real account while
+					// NT8 shows it flat with no working orders. The SIM-only
+					// predicate itself is not widened.
+					if ok, why := nt.RealAccountFlatForUpdate(name, id); ok {
+						realFlat++
+						continue
+					} else if _, confirmed := nt.GetServer().RealAccountAuthFor(name); confirmed {
+						bad = append(bad, fmt.Sprintf("%s: bound REAL account %s is not ready for Update (%s) — it must be this trader's confirmed account, flat, with no working orders", id, name, why))
+						continue
+					}
 					bad = append(bad, fmt.Sprintf("%s: bound account %s is not SIM-tradeable (live)", id, name))
 				}
 				continue
@@ -610,6 +621,10 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 				continue
 			}
 			if !nt.AccountTradeableFromList([]ntwire.AccountInfo{{Name: acct.Name, IsSim: acct.IsSim}}, name) {
+				if ok, _ := nt.RealAccountFlatForUpdate(name, id); ok && !acct.IsSim {
+					realFlat++ // REAL ACCOUNT (2026-11-29): confirmed + last known flat
+					continue
+				}
 				bad = append(bad, fmt.Sprintf("%s: bound account %s is not SIM (last seen %s)", id, name, store.LastSeenCT(acct.ReceivedAtMs)))
 			}
 		}
@@ -619,13 +634,17 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 		if checked == 0 {
 			return false, "no NT8 trader bound to an account — nothing to vouch for (fail-closed)"
 		}
+		realNote := ""
+		if realFlat > 0 {
+			realNote = fmt.Sprintf(" (incl. %d confirmed REAL account(s), flat)", realFlat)
+		}
 		switch {
 		case usedEmpty > 0:
-			return true, fmt.Sprintf("%d bound account(s) SIM-tradeable — NT8 linked but its account list is empty, using the last census (persisted, last seen %s)", checked, lastSeen)
+			return true, fmt.Sprintf("%d bound account(s) SIM-tradeable"+realNote+" — NT8 linked but its account list is empty, using the last census (persisted, last seen %s)", checked, lastSeen)
 		case usedPersisted > 0:
-			return true, fmt.Sprintf("%d bound account(s) SIM-tradeable (persisted, last seen %s)", checked, lastSeen)
+			return true, fmt.Sprintf("%d bound account(s) SIM-tradeable"+realNote+" (persisted, last seen %s)", checked, lastSeen)
 		}
-		return true, fmt.Sprintf("%d bound account(s) SIM-tradeable (live)", checked)
+		return true, fmt.Sprintf("%d bound account(s) SIM-tradeable"+realNote+" (live)", checked)
 	}
 	leg("sim_accounts", "each bound trading account via IsAccountTradeable (live) or the last persisted accounts frame (F35) — the SIM-only order predicate, never weakened", simAccountsLeg)
 

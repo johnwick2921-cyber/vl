@@ -95,7 +95,9 @@ func ownerPushKind(level, kind string) bool {
 		"daily-loss",
 		"untracked-position",
 		"trader_panic",
-		"goroutine_panic":
+		"goroutine_panic",
+		// Real account (2026-11-29): confirmed, entries stopped, entry refused.
+		alertKindRealOn, alertKindRealOff, alertKindRealRefused:
 		return level == "P0"
 	case alertKindBarHoleUnfilled:
 		return true

@@ -54,6 +54,10 @@ type Config struct {
 	// the item reports it as checked during the update (the worker owns the
 	// release side of the comparison).
 	AddOnBuild func(ctx context.Context) (AddOnBuildInfo, error)
+	// RealFlat reports a non-SIM account that a trader's owner-confirmed real
+	// account binding holds AND that NT8 shows flat with no working orders
+	// (2026-11-29). nil → every non-SIM account fails, as before.
+	RealFlat func(name string) bool
 }
 
 // Account is one NinjaTrader account as the AddOn reports it.
@@ -340,6 +344,12 @@ func checkAccounts(ctx context.Context, c Config) Item {
 	for _, a := range info.Accounts {
 		names = append(names, a.Name+"="+onOff(a.IsSim))
 		if !a.IsSim {
+			// REAL ACCOUNT (2026-11-29): the owner-confirmed real account, flat
+			// with no working orders, does not block Update.
+			if c.RealFlat != nil && c.RealFlat(a.Name) {
+				names[len(names)-1] = a.Name + "=real-confirmed-flat"
+				continue
+			}
 			liveAccounts = append(liveAccounts, a.Name)
 		}
 	}
