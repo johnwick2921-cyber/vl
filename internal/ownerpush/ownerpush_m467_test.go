@@ -149,6 +149,7 @@ func TestP0KindsClassified(t *testing.T) {
 		"trader_down_no_evaluator|t|e", "dead_man_reconcile_stuck|t|e", "unprotected_position|t|e",
 		"protection_partial|t|e", "protection_pending_stuck|t|e", "protection_over_covered|t|e",
 		"position_close_rejected|t|e", "stop-move-not-applied|t|e", "boot|1", "push-outage|1",
+		"nt8-link-down|linkdown:1764115500", // fix/nt8-link-down-alert-1129: NT8 not connected on a calendar holiday
 	} {
 		if !IsP0Key(k) {
 			t.Errorf("%q is not classed P0", k)
