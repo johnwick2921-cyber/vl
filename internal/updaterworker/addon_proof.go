@@ -437,17 +437,25 @@ func (w *Worker) jobPlacedUnproven(p placedAddon, want string) (string, error) {
 		return "", err
 	}
 	for i := len(jobs) - 1; i >= 0; i-- {
-		j := jobs[i]
-		if j.State != updaterjob.StateComplete || j.Addon == nil || j.Addon.Sha256 == "" || j.Addon.Sha256 != p.Sha256 || w.wantAddonBuild(j) != want {
-			continue
-		}
-		for _, rc := range j.Receipts {
-			if rc.Step == "addon_place" && rc.OK && rc.Evidence["skipped"] == "" {
-				return j.JobID, nil
-			}
+		if w.jobPlacedThese(jobs[i], p, want) {
+			return jobs[i].JobID, nil
 		}
 	}
 	return "", nil
+}
+
+// jobPlacedThese: j is COMPLETE, its expected build is want, its addon.sha256 is p's,
+// and it has an ok addon_place that was not skipped.
+func (w *Worker) jobPlacedThese(j updaterjob.Job, p placedAddon, want string) bool {
+	if j.State != updaterjob.StateComplete || j.Addon == nil || j.Addon.Sha256 == "" || j.Addon.Sha256 != p.Sha256 || !validBuildID(want) || w.wantAddonBuild(j) != want {
+		return false
+	}
+	for _, rc := range j.Receipts {
+		if rc.Step == "addon_place" && rc.OK && rc.Evidence["skipped"] == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // noteAddonAck records a proof when an AddOn ack a (the current connection's, read

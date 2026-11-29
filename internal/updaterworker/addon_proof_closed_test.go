@@ -238,6 +238,13 @@ func TestProofChurnPlacedByACompleteJobIsNotRebuilt(t *testing.T) {
 		t.Fatalf("placed-by-a-job was counted as a proof: %+v", recs)
 	}
 	guideMustSay(t, "the log says “placed by job …, not yet seen loaded”; that is not a proof")
+	// NinjaTrader running without an ack: whatever it loaded is unknown — owed, the
+	// placed-by-a-job rule does not apply (it acts only when the proof is all that is missing).
+	r.set(func() { r.nt8Running = true })
+	if d := checkNow(t, r); !d.needed {
+		t.Fatalf("NT8 running without an ack: want owed even for bytes a job placed\n%s", logs())
+	}
+	r.set(func() { r.nt8Running = false })
 	writePEDLL(t, placedDLL(r), boxOldBuild, "other bytes, same id")
 	r.clock.Advance(time.Minute)
 	if started, _ := r.runCatchup(t); !started {
@@ -360,5 +367,35 @@ func TestProofInstallWithNoOldInstallIDStillBuilds(t *testing.T) {
 	r.noViolations(t)
 	if j.NT8 == nil || j.NT8.Decision != updaterjob.NT8Updated || builds() == 0 {
 		t.Fatalf("no old install id: nt8 %+v, builder runs %d — want built\n%s", j.NT8, builds(), logs())
+	}
+}
+
+// (P3-1) the placed-by-a-job rule: only a COMPLETE job, of the same expected build, whose
+// addon.sha256 is the placed bytes and whose addon_place was ok and not skipped.
+func TestJobPlacedTheseNeedsACompleteJobOfTheBuildThatPlacedTheBytes(t *testing.T) {
+	r := newRig(t)
+	p := placedAddon{BuildID: boxNewBuild, Sha256: "s1"}
+	mk := func(state updaterjob.State, sha, build string, place Receipt) updaterjob.Job {
+		return updaterjob.Job{State: state, Catchup: true, Addon: &updaterjob.AddonState{Sha256: sha, ExpectedBuild: build},
+			Receipts: []updaterjob.Receipt{place}}
+	}
+	okPlace := Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b"}}
+	if !r.w.jobPlacedThese(mk(updaterjob.StateComplete, "s1", boxNewBuild, okPlace), p, boxNewBuild) {
+		t.Fatal("a complete job of this build that placed these bytes must match")
+	}
+	for _, c := range []struct {
+		name string
+		j    updaterjob.Job
+	}{
+		{"reverted_clean (not complete)", mk(updaterjob.StateRevertedClean, "s1", boxNewBuild, okPlace)},
+		{"rolled_back (not complete)", mk(updaterjob.StateRolledBack, "s1", boxNewBuild, okPlace)},
+		{"other bytes", mk(updaterjob.StateComplete, "s2", boxNewBuild, okPlace)},
+		{"another build", mk(updaterjob.StateComplete, "s1", boxOldBuild, okPlace)},
+		{"place skipped", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"skipped": "boot_verified"}})},
+		{"place failed", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: false})},
+	} {
+		if r.w.jobPlacedThese(c.j, p, boxNewBuild) {
+			t.Errorf("%s matched", c.name)
+		}
 	}
 }
