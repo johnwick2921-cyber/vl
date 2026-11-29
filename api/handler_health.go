@@ -11,6 +11,7 @@ import (
 	"vl/config"
 	"vl/internal/datatruth"
 	"vl/internal/ownerpush"
+	"vl/internal/tradealert"
 	"vl/kernel"
 	ntwire "vl/provider/ninjatrader"
 	"vl/telemetry"
@@ -366,6 +367,12 @@ func (s *Server) handleHealth(c *gin.Context) {
 			"feed_still_down":   telemetry.FeedStillDownReminders(),
 			"data_still_paused": telemetry.DataStillPausedReminders(),
 		}
+	}
+	// Trade alerts (2026-11-28): the trade channel's own counters (sent / failed /
+	// dropped / skipped per switch). ABSENT when no notifier runs (a friend
+	// instance) - never a fabricated 0.
+	if ts, ok := tradealert.StatsSnapshot(); ok {
+		body["trade_alerts"] = ts
 	}
 	// m467: the bar-repair driver (below the hole threshold). READ values;
 	// ABSENT when no driver is wired (no store) - never a fabricated empty list.

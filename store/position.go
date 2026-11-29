@@ -249,6 +249,8 @@ func (TraderPosition) TableName() string {
 // PositionStore position storage
 type PositionStore struct {
 	db *gorm.DB
+	// sink observes committed fill changes (position_events.go); nil = none.
+	sink positionSink
 }
 
 // SetEntryConfidence records the AI's entry confidence on a position (P2.4).
@@ -478,6 +480,8 @@ func (s *PositionStore) Create(pos *TraderPosition) error {
 		}
 		pos.MAE, pos.MFE = nil, nil
 	}
+	s.emit(PositionEvent{Kind: PositionOpened, PositionID: pos.ID, TraderID: pos.TraderID,
+		Qty: pos.Quantity, Price: pos.EntryPrice, QtyAfter: pos.Quantity, Writer: "Create", AtMs: pos.EntryTime})
 	return nil
 }
 
@@ -503,6 +507,10 @@ func (s *PositionStore) ClosePosition(id int64, exitPrice float64, exitOrderID s
 		"pnl_correction_note": "reconcile close — pnl_corrected reset (a booked partial may be omitted; UNRESOLVED until the true total is stamped)",
 		"updated_at":          nowMs,
 	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, Price: exitPrice, QtyAfter: 0,
+			Writer: "ClosePosition(" + exitOrderID + ")"})
+	}
 	return res.RowsAffected > 0, res.Error
 }
 
@@ -527,6 +535,9 @@ func (s *PositionStore) ClosePositionUnresolved(id int64, note string) (bool, er
 		"pnl_correction_note": note,
 		"updated_at":          nowMs,
 	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, QtyAfter: 0, Writer: "ClosePositionUnresolved"})
+	}
 	return res.RowsAffected > 0, res.Error
 }
 
@@ -587,13 +598,18 @@ func (s *PositionStore) UpdatePositionQuantityAndPrice(id int64, addQty float64,
 	newFee := pos.Fee + addFee
 	nowMs := time.Now().UTC().UnixMilli()
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":       newQty,
 		"entry_quantity": newEntryQty,
 		"entry_price":    newEntryPrice,
 		"fee":            newFee,
 		"updated_at":     nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 && addQty > 0 {
+		s.emit(PositionEvent{Kind: PositionAdded, PositionID: id, TraderID: pos.TraderID,
+			Qty: addQty, Price: addPrice, QtyAfter: newQty, Writer: "UpdatePositionQuantityAndPrice"})
+	}
+	return res.Error
 }
 
 // SetPositionQuantityAndPrice (N2, 2026-10-04) sets the position quantity and
@@ -603,12 +619,20 @@ func (s *PositionStore) UpdatePositionQuantityAndPrice(id int64, addQty float64,
 // frame must not decrease the position).
 func (s *PositionStore) SetPositionQuantityAndPrice(id int64, qty, avgPrice float64) error {
 	nowMs := time.Now().UTC().UnixMilli()
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":       qty,
 		"entry_quantity": qty,
 		"entry_price":    avgPrice,
 		"updated_at":     nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		// The caller passes the new CUMULATIVE size and the broker's running
+		// average; the contracts added are not known here (Qty 0) — the
+		// observer states the new size and average.
+		s.emit(PositionEvent{Kind: PositionAdded, PositionID: id, Price: avgPrice, AvgPrice: true,
+			QtyAfter: qty, Writer: "SetPositionQuantityAndPrice"})
+	}
+	return res.Error
 }
 
 // ReducePositionQuantity reduces position quantity for partial close
@@ -644,7 +668,7 @@ func (s *PositionStore) ReducePositionQuantity(id int64, reduceQty float64, exit
 	const QUANTITY_TOLERANCE = 0.0001
 	if newQty <= QUANTITY_TOLERANCE {
 		// Auto-close: set status to CLOSED
-		return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+		res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 			"quantity":     0,
 			"fee":          newFee,
 			"exit_price":   newExitPrice,
@@ -656,16 +680,26 @@ func (s *PositionStore) ReducePositionQuantity(id int64, reduceQty float64, exit
 			// M251-S2: realized_pnl just changed, so any earlier pnl_corrected is stale.
 			"pnl_corrected":       nil,
 			"pnl_correction_note": "auto-close via partial reduction — pnl_corrected reset (UNRESOLVED until the true total is stamped)",
-		}).Error
+		})
+		if res.Error == nil && res.RowsAffected > 0 {
+			s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, TraderID: pos.TraderID, Qty: reduceQty,
+				Price: exitPrice, QtyAfter: 0, LegPnL: pnlPtr(addPnL), BrokerReason: exitReason, Writer: "ReducePositionQuantity"})
+		}
+		return res.Error
 	}
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":     newQty,
 		"fee":          newFee,
 		"exit_price":   newExitPrice,
 		"realized_pnl": newPnL,
 		"updated_at":   nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionReduced, PositionID: id, TraderID: pos.TraderID, Qty: reduceQty,
+			Price: exitPrice, QtyAfter: newQty, LegPnL: pnlPtr(addPnL), BrokerReason: exitReason, Writer: "ReducePositionQuantity"})
+	}
+	return res.Error
 }
 
 // UpdatePositionExchangeInfo updates exchange_id and exchange_type
@@ -691,7 +725,8 @@ func (s *PositionStore) ClosePositionFully(id int64, exitPrice float64, exitOrde
 		quantity = pos.EntryQuantity
 	}
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	wasOpen := pos.Status == "OPEN"
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":            quantity,
 		"exit_price":          exitPrice,
 		"exit_order_id":       exitOrderID,
@@ -703,7 +738,15 @@ func (s *PositionStore) ClosePositionFully(id int64, exitPrice float64, exitOrde
 		"pnl_corrected":       nil,
 		"pnl_correction_note": "close — pnl_corrected reset (a booked partial may be omitted; UNRESOLVED until the true total is stamped)",
 		"updated_at":          time.Now().UTC().UnixMilli(),
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 && wasOpen {
+		// Not Settled: pnl_corrected was just reset to NULL here and the caller
+		// (the NT8 legacy close, the AI fill poll) stamps it afterwards — the
+		// observer composes after its delay. AtMs is the exit time handed in.
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, TraderID: pos.TraderID, Qty: pos.Quantity,
+			Price: exitPrice, QtyAfter: 0, Writer: "ClosePositionFully", AtMs: exitTimeMs})
+	}
+	return res.Error
 }
 
 // DeleteAllOpenPositions deletes all OPEN positions for a trader
@@ -979,7 +1022,14 @@ func (s *PositionStore) CreateOpenPosition(pos *TraderPosition) error {
 		}
 		pos.MAE, pos.MFE = nil, nil
 	}
-	return s.nullEntryConfidence(pos, noConfidence)
+	if err := s.nullEntryConfidence(pos, noConfidence); err != nil {
+		return err
+	}
+	if pos.Status == "OPEN" {
+		s.emit(PositionEvent{Kind: PositionOpened, PositionID: pos.ID, TraderID: pos.TraderID,
+			Qty: pos.Quantity, Price: pos.EntryPrice, QtyAfter: pos.Quantity, Writer: "CreateOpenPosition", AtMs: pos.EntryTime})
+	}
+	return nil
 }
 
 // nullEntryConfidence (R22 P2) writes entry_confidence NULL right after the
@@ -1000,6 +1050,10 @@ func (s *PositionStore) nullEntryConfidence(pos *TraderPosition, absent bool) er
 // ClosePositionWithAccurateData closes a position with accurate data from exchange
 // exitTimeMs is Unix milliseconds UTC
 func (s *PositionStore) ClosePositionWithAccurateData(id int64, exitPrice float64, exitOrderID string, exitTimeMs int64, realizedPnL float64, fee float64, closeReason string) error {
+	// Trade alerts (2026-11-28): NOT announced. This write has no caller in the
+	// tree (the crypto exchange-history path that used it is gone) and is
+	// unguarded on status, so announcing it could report a re-close as a new
+	// exit. A future live caller must route through a guarded close.
 	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"exit_price":          exitPrice,
 		"exit_order_id":       exitOrderID,

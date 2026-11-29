@@ -1,4 +1,4 @@
-import type { TelegramConfig } from '../../types'
+import type { TelegramConfig, TradeAlertSettings } from '../../types'
 import { API_BASE, httpClient } from './helpers'
 
 export const telegramApi = {
@@ -9,7 +9,10 @@ export const telegramApi = {
   },
 
   async updateTelegramConfig(token: string, modelId?: string): Promise<void> {
-    const result = await httpClient.post(`${API_BASE}/telegram`, { bot_token: token, model_id: modelId ?? '' })
+    const result = await httpClient.post(`${API_BASE}/telegram`, {
+      bot_token: token,
+      model_id: modelId ?? '',
+    })
     if (!result.success) throw new Error('Failed to save Telegram config')
   },
 
@@ -19,7 +22,27 @@ export const telegramApi = {
   },
 
   async updateTelegramModel(modelId: string): Promise<void> {
-    const result = await httpClient.post(`${API_BASE}/telegram/model`, { model_id: modelId })
+    const result = await httpClient.post(`${API_BASE}/telegram/model`, {
+      model_id: modelId,
+    })
     if (!result.success) throw new Error('Failed to update Telegram model')
+  },
+
+  // Trade alerts (2026-11-28): the per-trader switch for the Telegram message
+  // sent when a position opens / is added to / partly closes / closes.
+  async getTradeAlerts(): Promise<TradeAlertSettings> {
+    const result = await httpClient.get<TradeAlertSettings>(
+      `${API_BASE}/telegram/trade-alerts`
+    )
+    if (!result.success) throw new Error('Failed to fetch trade alert switches')
+    return result.data!
+  },
+
+  async setTradeAlert(traderId: string, enabled: boolean): Promise<void> {
+    const result = await httpClient.post(`${API_BASE}/telegram/trade-alerts`, {
+      trader_id: traderId,
+      enabled,
+    })
+    if (!result.success) throw new Error('Failed to save trade alert switch')
   },
 }

@@ -40,6 +40,7 @@ type Store struct {
 	nt8OrderSnapshots *NT8OrderSnapshotStore
 	ntAccountsLast    *NTAccountLastStore
 	ntPositionsLast   *NTPositionsLastStore
+	tradeAlertSetting *TradeAlertSettingStore
 	acceptedRisk      *AcceptedRiskStore
 	plannerRejected   *PlannerRejectedStore
 	plannerReadFacts  *PlannerReadFactsStore
@@ -258,6 +259,9 @@ func (s *Store) initTables() error {
 	}
 	if err := s.TradeExcursions().Migrate(); err != nil {
 		return fmt.Errorf("failed to initialize trade_excursions table: %w", err)
+	}
+	if err := s.TradeAlertSettings().Migrate(); err != nil {
+		return fmt.Errorf("failed to initialize trade_alert_settings table: %w", err)
 	}
 	// E4 (wave 1A, 2026-09-02) — retire the never-computed mae/mfe zeros on
 	// trader_positions. Idempotent: a second boot matches nothing.
@@ -543,6 +547,17 @@ func (s *Store) NTPositionsLast() *NTPositionsLastStore {
 		s.ntPositionsLast = NewNTPositionsLastStore(s.gdb)
 	}
 	return s.ntPositionsLast
+}
+
+// TradeAlertSettings is the per-trader switch for the Telegram trade alerts
+// (internal/tradealert, 2026-11-28). No row = ON.
+func (s *Store) TradeAlertSettings() *TradeAlertSettingStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tradeAlertSetting == nil {
+		s.tradeAlertSetting = NewTradeAlertSettingStore(s.gdb)
+	}
+	return s.tradeAlertSetting
 }
 
 func (s *Store) TradeExcursions() *TradeExcursionStore {

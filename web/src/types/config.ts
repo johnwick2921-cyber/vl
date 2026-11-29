@@ -18,6 +18,20 @@ export interface TelegramConfig {
   model_id?: string // AI model selected for Telegram replies
 }
 
+// Trade alerts (2026-11-28): GET /api/telegram/trade-alerts. A trader with no
+// stored choice is ON (enabled: true).
+export interface TradeAlertTrader {
+  trader_id: string
+  name: string
+  enabled: boolean
+}
+
+export interface TradeAlertSettings {
+  env_enabled: boolean // false when TRADE_ALERTS=off in the bot's environment
+  env_var: string
+  traders: TradeAlertTrader[]
+}
+
 export interface Exchange {
   id: string // UUID (empty for supported exchange templates)
   exchange_type: string
