@@ -81,7 +81,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   const — a const anchor sat in the #Blob heap IMMEDIATELY after the id
         //   blob (no terminal byte), so the INSTALLED #46.1 reader read the next
         //   blob's 0x30 size byte as a trailing '0' ("2026-10-22-c0") and refused.
-        private const string  VL_BUILD_ID             = "2026-10-22-d";
+        // 2026-11-29-r (real account): real_account_auth / real_account_auth_ack,
+        //   one owner-confirmed REAL account may be entered (second wall: stop
+        //   present, qty <= max_qty, account flat) and is always exitable; streams
+        //   include it. Go gates real entries on this build (MinAddonBuildRealAccount).
+        private const string  VL_BUILD_ID             = "2026-11-29-r";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or
@@ -301,6 +305,65 @@ namespace NinjaTrader.NinjaScript.AddOns
             // not on the next 30s heartbeat (the update gate + broker-book readers
             // key by bound account and read NOTHING until the first frame).
             SendAllOrderSnapshots("account_register");
+        }
+
+        // REAL ACCOUNT (2026-11-29) — the owner-confirmed real account set, sent
+        // by Go (real_account_auth). Created EMPTY: after an AddOn/NT8 restart it
+        // holds nothing until Go re-sends, so the AddOn is SIM-only (fail closed).
+        // Always checked BESIDE IsSessionAccount, never instead of it.
+        private readonly VLRealAccountAuth realAuth = new VLRealAccountAuth();
+
+        // A real account "holds" while it has a non-flat position or a working
+        // order — the AddOn then keeps its exit rights even if Go drops it.
+        private bool RealAccountHolds(string name)
+        {
+            Account a = FindAccountByName(name);
+            if (a == null) return false;
+            if (!AccountIsFlat(a)) return true;
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                    if (o != null && !IsTerminalOrderState(o.OrderState)) return true;
+            }
+            return false;
+        }
+
+        // True when the account holds no non-flat position (any instrument).
+        private bool AccountIsFlat(Account a)
+        {
+            if (a == null) return false;
+            lock (a.Positions)
+            {
+                foreach (Position pos in a.Positions)
+                    if (pos != null && pos.MarketPosition != MarketPosition.Flat && pos.Quantity != 0) return false;
+            }
+            return true;
+        }
+
+        private void HandleRealAccountAuth(Dictionary<string, object> p)
+        {
+            long seq; List<VLRealAccountAuthEntry> entries; string err;
+            if (!VLRealAccountAuth.TryParse(p, out seq, out entries, out err))
+            {
+                LogWarn("VLTraderTCPClient: real_account_auth REFUSED (" + err + ") — real-account set unchanged");
+                return;
+            }
+            List<string> acked = realAuth.Replace(seq, entries, RealAccountHolds);
+            if (acked == null)
+            {
+                LogWarn("VLTraderTCPClient: real_account_auth seq " + seq + " is older than the held set (" + realAuth.Seq + ") — ignored");
+                return;
+            }
+            var names = new List<object>();
+            foreach (var n in acked) names.Add(n);
+            LogInfo("VLTraderTCPClient: real_account_auth seq=" + seq + " accounts=[" + string.Join(",", acked)
+                    + "] held=[" + string.Join(",", realAuth.Names()) + "]");
+            WriteEnvelope("real_account_auth_ack", new Dictionary<string, object> { ["seq"] = seq, ["accounts"] = names });
+            // The bot must SEE an authorised account: position updates, then
+            // fresh positions + balance snapshots for every streamed account.
+            SubscribePositionUpdatesAllSim();
+            SendAllOpenPositions();
+            SendAllAccountBalances();
         }
 
         // Plan 4.4 Stage 1 — multi-timeframe BarsRequest subscriptions. Owns
@@ -649,7 +712,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (!IsSimAccount(a)) continue;
+                    if (!IsSimAccount(a) && !realAuth.Contains(a.Name)) continue; // + the confirmed real account
                     lock (positionSubLock)
                     {
                         if (positionSubscribed.Add(a))
@@ -945,6 +1008,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     HandleAccountRegister(payload);
                 }
+                else if (type == "real_account_auth")
+                {
+                    // REAL ACCOUNT (2026-11-29) — the owner-confirmed real account set.
+                    HandleRealAccountAuth(payload);
+                }
                 else if (type == "maintenance")
                 {
                     // W-ONE-BUTTON M2 site 7 — the installation hold.
@@ -1190,10 +1258,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                     return;
                 }
-                if (!IsSimAccount(resolved))
+                // REAL ACCOUNT (2026-11-29): the NAMED target may be the one
+                // owner-confirmed real account with entries on (Go's
+                // real_account_auth). The active account above stays SIM-only.
+                if (!IsSimAccount(resolved) && !realAuth.AllowsEntry(resolved.Name))
                 {
                     LogWarn("VLTraderTCPClient: REFUSING order " + signalId + " — target account '"
-                            + targetAccount + "' is NOT a SIM account; live/funded accounts are never auto-traded");
+                            + targetAccount + "' is NOT a SIM account and not an owner-confirmed real account with entries on");
                     SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                     return;
                 }
@@ -1237,15 +1308,32 @@ namespace NinjaTrader.NinjaScript.AddOns
             // the LIVE account can never be a submit target. (The Go-side allow-list is
             // enforced at placeEntry; there is no config channel into the AddOn.)
             Account submitAccount = resolved ?? account;
-            if (!IsSimAccount(submitAccount)
+            if (submitAccount == null
+                || !(IsSimAccount(submitAccount) || (resolved != null && realAuth.AllowsEntry(submitAccount.Name)))
                 || submitAccount.Connection == null
                 || submitAccount.Connection.Status != ConnectionStatus.Connected)
             {
                 LogWarn("VLTraderTCPClient: REFUSING order " + signalId + " — submit target '"
                         + (submitAccount != null ? submitAccount.Name : "<null>")
-                        + "' failed the final SIM/connected guard");
+                        + "' failed the final SIM-or-confirmed-real/connected guard");
                 SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                 return;
+            }
+            // REAL ACCOUNT (2026-11-29) — the SECOND WALL, on the exact submit
+            // target: a real entry must carry a stop, ask for 1..max_qty
+            // contracts and find the account flat. Go checks all of this first;
+            // this is the AddOn's own refusal if anything upstream is wrong.
+            if (!IsSimAccount(submitAccount))
+            {
+                string wall = realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount));
+                if (wall != null)
+                {
+                    LogWarn("VLTraderTCPClient: REFUSING REAL order " + signalId + " — " + wall);
+                    SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                    return;
+                }
+                LogInfo("VLTraderTCPClient: REAL order " + signalId + " on '" + submitAccount.Name
+                        + "' passed the second wall (qty=" + qty + " stop=" + sl + ")");
             }
             // A3 (G2) — HARD REFUSE if the resolved submit account is not in this
             // session's bound-trader allowlist (populated above + on account_select).
@@ -1675,11 +1763,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                         return;
                     }
                 }
-                // GUARD: never flatten a non-SIM (LIVE) account, whatever named it.
-                if (!IsSimAccount(closeTarget))
+                // GUARD: never flatten a non-SIM (LIVE) account, whatever named it —
+                // EXCEPT the owner-confirmed real account (2026-11-29), and only when
+                // the frame NAMED it (never inferred from the map or the active
+                // account). A listed real account is always exitable.
+                if (!IsSimAccount(closeTarget) && !(source == "payload" && realAuth.AllowsExit(closeTarget.Name)))
                 {
                     RefuseClose(closeSignalId, root, sideStr, closeTarget.Name,
-                                "resolved account '" + closeTarget.Name + "' is not a SIM account");
+                                "resolved account '" + closeTarget.Name + "' is not a SIM account (and not a named, owner-confirmed real account)");
                     return;
                 }
 
@@ -2765,7 +2856,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
                 Account ba = resolved ?? account;
-                if (ba == null || !IsSimAccount(ba)
+                // REAL ACCOUNT (2026-11-29): a NAMED owner-confirmed real account
+                // may get a protective stop (an exit), reduce-only below.
+                if (ba == null || !(IsSimAccount(ba) || (resolved != null && realAuth.AllowsExit(ba.Name)))
                     || ba.Connection == null || ba.Connection.Status != ConnectionStatus.Connected
                     || !IsSessionAccount(ba.Name))
                 {
@@ -2784,6 +2877,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                             + " (resolved to " + contract + ", " + how + ") not found; position stays UNPROTECTED");
                     SendAck("place_protective_stop_error");
                     return;
+                }
+                // REAL ACCOUNT (2026-11-29) — reduce-only: on a real account a
+                // standalone stop is placed only against a position NT8 shows on
+                // the same side, so it can never open one.
+                if (!IsSimAccount(ba))
+                {
+                    MarketPosition rmp; int rq;
+                    bool known = TryAccountPosition(ba, instrument, out rmp, out rq);
+                    bool sameSide = (side == "LONG" && rmp == MarketPosition.Long) || (side == "SHORT" && rmp == MarketPosition.Short);
+                    if (!known || rq == 0 || !sameSide)
+                    {
+                        LogWarn("VLTraderTCPClient: place_protective_stop HARD-REFUSED for " + signalId
+                                + " — REAL account holds no position on the " + side + " side (reduce-only)");
+                        SendAck("place_protective_stop_error");
+                        return;
+                    }
                 }
 
                 OrderAction exitAction = (side == "LONG") ? OrderAction.Sell : OrderAction.BuyToCover;
@@ -3783,7 +3892,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (IsSimAccount(a)) SendAccountBalanceFor(a);
+                    if (IsSimAccount(a) || realAuth.Contains(a.Name)) SendAccountBalanceFor(a); // + the confirmed real account
                 }
             }
         }
@@ -3802,7 +3911,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (IsSimAccount(a)) SendOpenPositions(a);
+                    if (IsSimAccount(a) || realAuth.Contains(a.Name)) SendOpenPositions(a); // + the confirmed real account
                 }
             }
         }
@@ -3829,7 +3938,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // DECLARED bound (account_register allowlist), even a non-SIM
                     // one. Before the allowlist is declared we fail OPEN to the
                     // SIM set (mirrors SendAllOpenPositions; never brick trading).
-                    bool target = IsSimAccount(a);
+                    bool target = IsSimAccount(a) || realAuth.Contains(a.Name); // + the confirmed real account
                     if (!target)
                     {
                         lock (sessionAccountsLock)
