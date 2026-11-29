@@ -54,7 +54,8 @@ func TestAddonCloseRoutesToTheNamedAccountFailClosed(t *testing.T) {
 		`"the named account '" + namedAccount + "' was not found in Account.All"`,
 		`" → account=" + closeTarget.Name`,
 		`" (from " + source + ")`,
-		`if (!IsSimAccount(closeTarget))`,
+		// Real account (2026-11-29): non-SIM refused unless NAMED and confirmed.
+		`if (!IsSimAccount(closeTarget) && !(source == "payload" && realAuth.AllowsExit(closeTarget.Name)))`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("HandleClosePosition lost the named-account routing: missing %q", want)
