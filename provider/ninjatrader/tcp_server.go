@@ -348,6 +348,12 @@ type TCPServer struct {
 	// owner-declared set (never signal-self-registered). Guarded by boundAcctMu.
 	boundAcctMu   sync.Mutex
 	boundAccounts map[string]bool
+
+	// Real NT8 account per trader (2026-11-29, real_account_auth.go): the
+	// owner-confirmed real account set, its seq and the AddOn's ack. Guarded
+	// by realAuthMu (never take connMu while holding it).
+	realAuthMu sync.Mutex
+	realAuth   realAuthState
 }
 
 // pendingOpsCap bounds the echo-verify registry so a run of un-retired ops can never
@@ -1775,6 +1781,11 @@ func (s *TCPServer) sendPostAccept(c net.Conn) {
 	// A3 (G2) — declare the bound-account allowlist BEFORE flushing any queued
 	// signals, so the AddOn's allowlist is established before it can execute one.
 	s.sendAccountAllowlist(c)
+	// Real account (2026-11-29) — the owner-confirmed real account set, right
+	// AFTER the allow-list (the AddOn checks both) and BEFORE the flush. Sent
+	// on every connect, even empty: an AddOn restart starts with no real
+	// account and only this re-send gives the confirmation back.
+	s.sendRealAccountAuth(c)
 	// W-ONE-BUTTON M2 site 7 — a held installation tells the AddOn BEFORE
 	// the flush (which itself drops queued entries while held).
 	s.pushMaintenance(c, time.Now())
@@ -2436,6 +2447,16 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.logger.Warn("tcp_server: write hello reply", "err", err)
 				return
 			}
+
+		case FrameRealAccountAuthAck:
+			// Real account (2026-11-29) — the AddOn acks the set it now holds.
+			var p RealAccountAuthAckPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				s.logger.Warn("tcp_server: bad real_account_auth_ack payload", "err", err)
+				continue
+			}
+			ok := s.recordRealAuthAck(c, p)
+			s.logger.Info("tcp_server: real_account_auth_ack", "seq", p.Seq, "accounts", p.Accounts, "current", ok)
 
 		case FrameMaintenanceAck:
 			// W-ONE-BUTTON M2 site 7 — recorded on THIS connection's record only.
@@ -3197,6 +3218,9 @@ func (s *TCPServer) closeConnLocked() {
 	// older AddOn. Fail closed: until the new connection proves itself,
 	// FarSideBuildID() reads "".
 	s.farSideBuild.Store("")
+	// Real account (2026-11-29) — the ack belongs to THIS connection's AddOn;
+	// the next one starts with an empty set and must ack again.
+	s.retireRealAuthAckLocked()
 	// P0 feed freshness — the broker mode is session-scoped: a disconnect
 	// retires the old session's "delayed"/"realtime" evidence. The next
 	// session must re-report its mode; an old client's feed_status cannot
