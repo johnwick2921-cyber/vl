@@ -228,3 +228,15 @@ func (s *TCPServer) retireRealAuthAckLocked() {
 	s.realAuth.ackedSeq = 0
 	s.realAuthMu.Unlock()
 }
+
+// MarkRealAccountAuthAckedForTest marks the current set as acked without a
+// wire frame. Tests only; production is fed by real_account_auth_ack.
+func (s *TCPServer) MarkRealAccountAuthAckedForTest() {
+	s.realAuthMu.Lock()
+	s.realAuth.ackedSeq = s.realAuth.seq
+	s.realAuthMu.Unlock()
+}
+
+// SetFarSideBuildForTest sets the far-side build proof without a hello.
+// Tests only; production is fed by hello / heartbeat / order_snapshot.
+func (s *TCPServer) SetFarSideBuildForTest(id string) { s.farSideBuild.Store(id) }
