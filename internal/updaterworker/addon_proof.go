@@ -45,11 +45,21 @@ import (
 //     addon.sha256 == S) and proved the reconnect with build X (addon_reconnect ok,
 //     not skipped, acked_build_id X).
 //
+// Every proof is for ONE NinjaTrader program version (final review P3-1: NinjaTrader
+// auto-updated twice in two weeks, 8.1.9.0 on 11-15 and 8.1.9.1 on 11-28): the
+// FileVersion of NinjaTrader.Core.dll in the bin folder the build uses, read from the
+// file (addonbuild.NT8Version, no Windows program). A proof record carries it
+// (nt8_version), a job's addon_place receipt carries the version read at place time,
+// and a proof, a past job or the placed-by-a-job rule counts only when that version
+// equals the version read NOW. A record or receipt without a version (written before
+// this rule) never counts; a version that cannot be read now proves nothing (owed).
+//
 // The placed file is skipped only when, READ now: it embeds exactly the release's
 // build id, it is a PE file with a CLR header whose sections all lie inside the file,
-// its sha256 matches a proof for that build and path (or a past job), no one-time
-// move is owed, and NinjaTrader is NOT running (running without an ack, whatever it
-// loaded is unknown). Every failed read is "not proven" — the old behaviour (owed).
+// its sha256 matches a proof for that build and path (or a past job) made under the
+// NinjaTrader version read now, no one-time move is owed, and NinjaTrader is NOT
+// running (running without an ack, whatever it loaded is unknown). Every failed read
+// is "not proven" — the old behaviour (owed).
 //
 // What this does NOT prove: that NinjaTrader LOADED the file without error (only that
 // an AddOn of that build acked from an NT8 that started after those bytes were seen in
@@ -67,6 +77,9 @@ type addonProof struct {
 	Path    string `json:"path"`
 	At      string `json:"at"`
 	Source  string `json:"source"`
+	// NT8Version is the NinjaTrader program version read when the ack proved the
+	// bytes ("" in a record written before the version rule: never a proof).
+	NT8Version string `json:"nt8_version"`
 }
 
 func addonProofPath(dataDir string) string {
@@ -75,13 +88,30 @@ func addonProofPath(dataDir string) string {
 
 // placedAddon is what was READ from bin\Custom\VL.AddOn.dll, from ONE read of its bytes
 // (the id and the sha256 describe the same bytes). Read is false until the file's bytes
-// were read; BuildID is "" when no single id was found.
+// were read; BuildID is "" when no single id was found. NT8Version is the NinjaTrader
+// program version read by the same check ("" until it was read).
 type placedAddon struct {
-	Path    string
-	Read    bool
-	BuildID string
-	Sha256  string
-	bytes   []byte
+	Path       string
+	Read       bool
+	BuildID    string
+	Sha256     string
+	NT8Version string
+	bytes      []byte
+}
+
+// readNT8Version is the NinjaTrader program version now (w.nt8Version is a test seam;
+// nil in production = the FileVersion of NinjaTrader.Core.dll in the bin folder the
+// build uses). An empty or failed read is an error.
+func (w *Worker) readNT8Version() (string, error) {
+	read := w.nt8Version
+	if read == nil {
+		read = func() (string, error) { return addonbuild.NT8Version(addonExe()) }
+	}
+	v, err := read()
+	if err == nil && strings.TrimSpace(v) == "" {
+		err = errors.New("the NinjaTrader version read is empty")
+	}
+	return strings.TrimSpace(v), err
 }
 
 // readPlacedAddon reads the placed AddOn of the NT8 Documents folder docs once.
@@ -161,7 +191,8 @@ func (w *Worker) resolveDocs() (string, error) {
 // only when every check passes; why names the first one that did not. got is what was
 // READ (got.Read false when the file's bytes were never read); proof names the proof.
 // onlyProofMissing is true when EVERY check passed except the proof (the file is the
-// release's build, a .NET DLL, no move owed, NinjaTrader closed, the records read) —
+// release's build, a .NET DLL, no move owed, NinjaTrader closed, its version read, the
+// records read) —
 // the one state the catch-up's placed-by-a-job rule (review P3-1) may act on.
 // With NinjaTrader seen closed, the closure is recorded for the placed bytes
 // (observeNT8Closed), so a later ack can prove them.
@@ -199,19 +230,26 @@ func (w *Worker) placedAddonProven(ctx context.Context, want, source string) (go
 		return got, "", false, "NinjaTrader is running without an AddOn ack (open, its AddOn not linked): what it loaded is unknown", false
 	}
 	w.observeNT8Closed(docs, got, w.host.Now(), source)
+	ver, verr := w.readNT8Version()
+	if verr != nil {
+		return got, "", false, fmt.Sprintf("the NinjaTrader version cannot be read (a proof holds only for the version it was made under): %v", verr), false
+	}
+	got.NT8Version = ver
 	proof, err = w.addonProofFor(got)
 	if err != nil {
 		return got, "", false, fmt.Sprintf("the proof records cannot be read: %v", err), false
 	}
 	if proof == "" {
-		return got, "", false, fmt.Sprintf("no AddOn ack ever proved NinjaTrader loaded the placed %s (sha256 %s, build %q)", got.Path, got.Sha256, got.BuildID), true
+		return got, "", false, fmt.Sprintf("no AddOn ack ever proved NinjaTrader loaded the placed %s (sha256 %s, build %q) under NinjaTrader %s, the version now", got.Path, got.Sha256, got.BuildID, ver), true
 	}
 	return got, proof, true, "", false
 }
 
 // addonProofFor returns the proof for the placed file p ("" when there is none): a proof
-// record with the same build, sha256 and path, else a completed past job that placed
-// these bytes and proved the reconnect with this build. A proof file that exists but
+// record with the same build, sha256, path and NinjaTrader version (p.NT8Version, read
+// now; a record without one never matches), else a completed past job that placed
+// these bytes under that version and proved the reconnect with this build. A proof
+// file that exists but
 // cannot be read is an error (fail closed); a line that does not parse is skipped with
 // a WARN; no proof file is no records.
 func (w *Worker) addonProofFor(p placedAddon) (string, error) {
@@ -219,9 +257,12 @@ func (w *Worker) addonProofFor(p placedAddon) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if p.NT8Version == "" {
+		return "", nil // no version read: nothing can match
+	}
 	for _, r := range recs {
-		if r.BuildID == p.BuildID && r.Sha256 == p.Sha256 && r.Path == p.Path {
-			return fmt.Sprintf("proof record: %s at %s", r.Source, r.At), nil
+		if r.BuildID == p.BuildID && r.Sha256 == p.Sha256 && r.Path == p.Path && r.NT8Version == p.NT8Version {
+			return fmt.Sprintf("proof record under NinjaTrader %s: %s at %s", r.NT8Version, r.Source, r.At), nil
 		}
 	}
 	jobs, _, err := updaterjob.ListTolerant(w.dataDir())
@@ -230,14 +271,15 @@ func (w *Worker) addonProofFor(p placedAddon) (string, error) {
 	}
 	for _, j := range jobs {
 		if jobProvedAddon(j, p) {
-			return "job " + j.JobID + " placed these bytes and proved the reconnect", nil
+			return "job " + j.JobID + " placed these bytes under NinjaTrader " + p.NT8Version + " and proved the reconnect", nil
 		}
 	}
 	return "", nil
 }
 
 // jobProvedAddon: a COMPLETE job whose AddOn sha256 is p's, with an ok addon_place that
-// was not skipped and an ok addon_reconnect that was not skipped and acked p's build.
+// was not skipped and recorded p's NinjaTrader version (nt8_version), and an ok
+// addon_reconnect that was not skipped and acked p's build.
 func jobProvedAddon(j updaterjob.Job, p placedAddon) bool {
 	if j.State != updaterjob.StateComplete || j.Addon == nil || j.Addon.Sha256 == "" || j.Addon.Sha256 != p.Sha256 {
 		return false
@@ -246,7 +288,7 @@ func jobProvedAddon(j updaterjob.Job, p placedAddon) bool {
 	for _, rc := range j.Receipts {
 		switch rc.Step {
 		case "addon_place":
-			placed = rc.OK && rc.Evidence["skipped"] == ""
+			placed = rc.OK && rc.Evidence["skipped"] == "" && p.NT8Version != "" && rc.Evidence["nt8_version"] == p.NT8Version
 		case "addon_reconnect":
 			reconnected = rc.OK && rc.Evidence["skipped"] == "" && rc.Evidence["acked_build_id"] == p.BuildID
 		}
@@ -428,7 +470,9 @@ func (w *Worker) observeNT8ClosedNow(ctx context.Context, source string) {
 
 // jobPlacedUnproven (review P3-1) returns the id of a COMPLETE job that verified and
 // placed exactly the placed bytes p (its addon.sha256, an ok addon_place that was not
-// skipped) for the expected build want ("" when there is none). It is NOT a proof that
+// skipped) for the expected build want, under the NinjaTrader version read now
+// (p.NT8Version: the addon_place receipt's nt8_version; final review P3-1) ("" when
+// there is none). It is NOT a proof that
 // NinjaTrader loaded them: it only stops the catch-up from rebuilding and re-placing
 // the same release at every updater start while no ack has come.
 func (w *Worker) jobPlacedUnproven(p placedAddon, want string) (string, error) {
@@ -445,13 +489,17 @@ func (w *Worker) jobPlacedUnproven(p placedAddon, want string) (string, error) {
 }
 
 // jobPlacedThese: j is COMPLETE, its expected build is want, its addon.sha256 is p's,
-// and it has an ok addon_place that was not skipped.
+// and it has an ok addon_place that was not skipped and recorded p's NinjaTrader
+// version (a receipt without nt8_version, or another version, does not count).
 func (w *Worker) jobPlacedThese(j updaterjob.Job, p placedAddon, want string) bool {
 	if j.State != updaterjob.StateComplete || j.Addon == nil || j.Addon.Sha256 == "" || j.Addon.Sha256 != p.Sha256 || !validBuildID(want) || w.wantAddonBuild(j) != want {
 		return false
 	}
+	if p.NT8Version == "" {
+		return false
+	}
 	for _, rc := range j.Receipts {
-		if rc.Step == "addon_place" && rc.OK && rc.Evidence["skipped"] == "" {
+		if rc.Step == "addon_place" && rc.OK && rc.Evidence["skipped"] == "" && rc.Evidence["nt8_version"] == p.NT8Version {
 			return true
 		}
 	}
@@ -465,8 +513,9 @@ func (w *Worker) jobPlacedThese(j updaterjob.Job, p placedAddon, want string) bo
 // bytes placed (review P2-B: an ack from an NT8 that started before — which may have
 // loaded other bytes of the same build — proves nothing about these). The receipt time
 // is readAt minus the ack's MONOTONIC age (never the rendered wall time); readAt is
-// taken BEFORE the read, so it errs early (fewer proofs, never more). It never changes
-// a decision; a record that is not written is logged.
+// taken BEFORE the read, so it errs early (fewer proofs, never more). The record
+// carries the NinjaTrader version read now; a version that cannot be read records
+// nothing. It never changes a decision; a record that is not written is logged.
 func (w *Worker) noteAddonAck(a *AckView, readAt time.Time, source string) {
 	if a == nil || !validBuildID(a.BuildID) {
 		return
@@ -488,13 +537,18 @@ func (w *Worker) noteAddonAck(a *AckView, readAt time.Time, source string) {
 		return
 	}
 	received := readAt.Add(-time.Duration(a.AgeMs) * time.Millisecond)
+	ver, verr := w.readNT8Version()
+	if verr != nil {
+		w.logf("updater: addon proof not recorded — the NinjaTrader version cannot be read (a proof holds only for the version it was made under): %v", verr)
+		return
+	}
 	recs, err := w.readAddonProofs()
 	if err != nil {
 		w.logf("updater: addon proof not recorded — %v", err)
 		return
 	}
 	for _, r := range recs {
-		if r.BuildID == p.BuildID && r.Sha256 == p.Sha256 && r.Path == p.Path {
+		if r.BuildID == p.BuildID && r.Sha256 == p.Sha256 && r.Path == p.Path && r.NT8Version == ver {
 			return // already on record
 		}
 	}
@@ -518,11 +572,11 @@ func (w *Worker) noteAddonAck(a *AckView, readAt time.Time, source string) {
 		w.logf("updater: addon proof not recorded — the ack of build %q (received %s) was not received after NinjaTrader was seen closed with the placed %s holding these bytes (sha256 %s; %s): it may come from an NT8 that loaded other bytes", a.BuildID, received.UTC().Format(time.RFC3339Nano), p.Path, p.Sha256, last)
 		return
 	}
-	rec := addonProof{BuildID: p.BuildID, Sha256: p.Sha256, Path: p.Path, At: w.host.Now().Format(time.RFC3339),
+	rec := addonProof{BuildID: p.BuildID, Sha256: p.Sha256, Path: p.Path, At: w.host.Now().Format(time.RFC3339), NT8Version: ver,
 		Source: fmt.Sprintf("%s: ack build %s accept_seq %d received %s, after NinjaTrader was seen closed at %s with these bytes (%s)", source, a.BuildID, a.AcceptSeq, received.UTC().Format(time.RFC3339Nano), seen.ClosedAt, seen.Source)}
 	if err := appendJSONLine(addonProofPath(w.dataDir()), rec); err != nil {
 		w.logf("updater: addon proof not recorded — %v", err)
 		return
 	}
-	w.logf("updater: addon proof recorded — the AddOn acks build %q and the placed %s (sha256 %s) embeds it, received after NinjaTrader was seen closed with these bytes (%s)", rec.BuildID, rec.Path, rec.Sha256, source)
+	w.logf("updater: addon proof recorded — the AddOn acks build %q and the placed %s (sha256 %s) embeds it, received after NinjaTrader was seen closed with these bytes, under NinjaTrader %s (%s)", rec.BuildID, rec.Path, rec.Sha256, rec.NT8Version, source)
 }

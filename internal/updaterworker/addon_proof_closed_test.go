@@ -329,15 +329,18 @@ func TestProofAckForANonPEPlacedFileRecordsNothing(t *testing.T) {
 // (R2, R3) a past job proves the placed bytes only when it is COMPLETE and its reconnect
 // acked THE placed file's build.
 func TestJobProvedAddonNeedsACompleteJobAndThePlacedBuild(t *testing.T) {
-	p := placedAddon{BuildID: boxNewBuild, Sha256: "s1"}
-	mk := func(state updaterjob.State, acked string) updaterjob.Job {
+	p := placedAddon{BuildID: boxNewBuild, Sha256: "s1", NT8Version: boxNT8Version}
+	mkV := func(state updaterjob.State, acked string, placeEv map[string]string) updaterjob.Job {
 		return updaterjob.Job{State: state, Addon: &updaterjob.AddonState{Sha256: "s1"}, Receipts: []updaterjob.Receipt{
-			{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b"}},
+			{Step: "addon_place", OK: true, Evidence: placeEv},
 			{Step: "addon_reconnect", OK: true, Evidence: map[string]string{"acked_build_id": acked}},
 		}}
 	}
+	mk := func(state updaterjob.State, acked string) updaterjob.Job {
+		return mkV(state, acked, map[string]string{"backup_dir": "b", "nt8_version": boxNT8Version})
+	}
 	if !jobProvedAddon(mk(updaterjob.StateComplete, boxNewBuild), p) {
-		t.Fatal("a complete job that placed these bytes and acked this build is proof")
+		t.Fatal("a complete job that placed these bytes under this NinjaTrader version and acked this build is proof")
 	}
 	for _, c := range []struct {
 		name string
@@ -346,10 +349,16 @@ func TestJobProvedAddonNeedsACompleteJobAndThePlacedBuild(t *testing.T) {
 		{"rolled_back (not complete)", mk(updaterjob.StateRolledBack, boxNewBuild)},
 		{"recovery_needed (not complete)", mk(updaterjob.StateRecoveryNeeded, boxNewBuild)},
 		{"the reconnect acked another build", mk(updaterjob.StateComplete, boxOldBuild)},
+		// final review P3-1: a past job proves only under the NinjaTrader version it placed under
+		{"placed under another NinjaTrader version", mkV(updaterjob.StateComplete, boxNewBuild, map[string]string{"backup_dir": "b", "nt8_version": "8.1.9.0"})},
+		{"placed with no NinjaTrader version recorded (an older job)", mkV(updaterjob.StateComplete, boxNewBuild, map[string]string{"backup_dir": "b"})},
 	} {
 		if jobProvedAddon(c.j, p) {
 			t.Errorf("%s was taken as proof", c.name)
 		}
+	}
+	if jobProvedAddon(mk(updaterjob.StateComplete, boxNewBuild), placedAddon{BuildID: boxNewBuild, Sha256: "s1"}) {
+		t.Error("with no NinjaTrader version read now, a past job was taken as proof")
 	}
 }
 
@@ -374,12 +383,12 @@ func TestProofInstallWithNoOldInstallIDStillBuilds(t *testing.T) {
 // addon.sha256 is the placed bytes and whose addon_place was ok and not skipped.
 func TestJobPlacedTheseNeedsACompleteJobOfTheBuildThatPlacedTheBytes(t *testing.T) {
 	r := newRig(t)
-	p := placedAddon{BuildID: boxNewBuild, Sha256: "s1"}
+	p := placedAddon{BuildID: boxNewBuild, Sha256: "s1", NT8Version: boxNT8Version}
 	mk := func(state updaterjob.State, sha, build string, place Receipt) updaterjob.Job {
 		return updaterjob.Job{State: state, Catchup: true, Addon: &updaterjob.AddonState{Sha256: sha, ExpectedBuild: build},
 			Receipts: []updaterjob.Receipt{place}}
 	}
-	okPlace := Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b"}}
+	okPlace := Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b", "nt8_version": boxNT8Version}}
 	if !r.w.jobPlacedThese(mk(updaterjob.StateComplete, "s1", boxNewBuild, okPlace), p, boxNewBuild) {
 		t.Fatal("a complete job of this build that placed these bytes must match")
 	}
@@ -393,9 +402,15 @@ func TestJobPlacedTheseNeedsACompleteJobOfTheBuildThatPlacedTheBytes(t *testing.
 		{"another build", mk(updaterjob.StateComplete, "s1", boxOldBuild, okPlace)},
 		{"place skipped", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"skipped": "boot_verified"}})},
 		{"place failed", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: false})},
+		// final review P3-1: placed under another NinjaTrader version, or by a job that recorded none
+		{"placed under another NinjaTrader version", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b", "nt8_version": "8.1.9.0"}})},
+		{"placed with no NinjaTrader version recorded", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b"}})},
 	} {
 		if r.w.jobPlacedThese(c.j, p, boxNewBuild) {
 			t.Errorf("%s matched", c.name)
 		}
+	}
+	if r.w.jobPlacedThese(mk(updaterjob.StateComplete, "s1", boxNewBuild, okPlace), placedAddon{BuildID: boxNewBuild, Sha256: "s1"}, boxNewBuild) {
+		t.Error("with no NinjaTrader version read now, the job matched")
 	}
 }

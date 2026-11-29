@@ -209,3 +209,35 @@ func TestPlaceNeverMovesAFileOverTheJobsBackup(t *testing.T) {
 		t.Fatalf("VL.AddOn.dll holds %q, want the third dll left in place", b)
 	}
 }
+
+// final review P3-4 (mutant M3): a re-run of the job's place after the earlier run moved
+// the old DLL out but stopped before the new one was in place (the job's backup present,
+// VL.AddOn.dll absent) RETURNS that backup — also when this place then fails — so the
+// caller records it and its revert moves the old DLL back.
+func TestPlaceReRunAfterTheMoveOutReturnsTheJobBackup(t *testing.T) {
+	docs, custom, src := placeFixture(t, "new dll")
+	dest := filepath.Join(custom, "VL.AddOn.dll")
+	jobBackup := filepath.Join(docs, "vl-addon-backups", "job-m3")
+	if err := os.MkdirAll(jobBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobBackup, "VL.AddOn.dll"), []byte("old dll"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// the re-run's copy fails its check: the backup must still come back with the error
+	if b, err := Place(Config{DocsDir: docs}, src, "deadbeef", "job-m3"); err == nil || b != jobBackup {
+		t.Fatalf("failed re-run after the move-out: backup %q err %v, want %q with the error", b, err, jobBackup)
+	}
+	// the re-run's copy verifies: the new dll in place, the job's backup returned and untouched
+	sum, _ := sha256File(src)
+	b, err := Place(Config{DocsDir: docs}, src, sum, "job-m3")
+	if err != nil || b != jobBackup {
+		t.Fatalf("re-run after the move-out: backup %q err %v, want %q", b, err, jobBackup)
+	}
+	if got, _ := os.ReadFile(dest); string(got) != "new dll" {
+		t.Fatalf("VL.AddOn.dll holds %q, want the new dll", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(jobBackup, "VL.AddOn.dll")); string(got) != "old dll" {
+		t.Fatalf("the job's backup holds %q, want the old dll", got)
+	}
+}

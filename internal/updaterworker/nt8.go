@@ -121,11 +121,14 @@ func (w *Worker) decideNT8(ctx context.Context, j updaterjob.Job) updaterjob.NT8
 //     PLACED bin\Custom\VL.AddOn.dll is PROVEN to be the manifest's build
 //     (placedAddonProven, addon_proof.go: the embedded id, a PE file with a CLR
 //     header, a sha256 matching a proof for those exact bytes — an AddOn ack of
-//     that build received after NinjaTrader was seen closed with them placed,
-//     no one-time move owed, NinjaTrader not running) → nt8_skipped: nothing is
-//     built or placed (owner order 2026-11-28). Logged with both ids and the
-//     proof; the nt8 receipt names placed_build_id, placed_sha256 (both as READ)
-//     and placed_proof;
+//     that build received after NinjaTrader was seen closed with them placed —
+//     made under the NinjaTrader version read now, no one-time move owed,
+//     NinjaTrader not running) → nt8_skipped: nothing is built or placed (owner
+//     order 2026-11-28). Logged with both ids and the proof; the nt8 receipt
+//     names placed_build_id, placed_sha256 (both as READ) and placed_proof —
+//     also after a crash or restart before the nt8 step: they are written with
+//     the decision as the nt8_decision receipt's evidence (advance), and the nt8
+//     step reads them back from it;
 //   - C# differs otherwise (an unbumped id, no proof, any failed read) →
 //     nt8_updated: the AddOn is BUILT and PLACED, the restart is skipped (nothing
 //     to restart), and the job completes — nothing is owed. A build failure here

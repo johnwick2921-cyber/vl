@@ -741,14 +741,16 @@ func (w *Worker) stepNT8(ctx context.Context, j updaterjob.Job) stepResult {
 		if d.Absent {
 			ev["absent"] = "true"
 			// What decideNT8Absent READ from the placed DLL (only when it read it),
-			// and the proof when that skipped the build — never inferred.
-			if d.PlacedSha256 != "" {
-				ev["placed_build_id"] = orNA(d.PlacedBuildID)
-				ev["placed_sha256"] = d.PlacedSha256
+			// and the proof when that skipped the build — never inferred. In memory
+			// on the first run; after a crash or restart (the job file never holds
+			// them: json:"-") from the nt8_decision receipt written with the decision
+			// (final review P3-2).
+			placed := placedEvidence(*d)
+			if placed == nil {
+				placed = decisionReceiptEvidence(j)
 			}
-			if d.PlacedProof != "" {
-				ev["placed_proof"] = d.PlacedProof
-				ev["not_rebuilt"] = "the placed AddOn is the release's build, with a proof for these bytes"
+			for k, v := range placed {
+				ev[k] = v
 			}
 		}
 		if d.F5Owed {
@@ -760,6 +762,43 @@ func (w *Worker) stepNT8(ctx context.Context, j updaterjob.Job) stepResult {
 		err = fmt.Errorf("ready not re-proven at the AddOn step: %w", err)
 	}
 	return stepResult{receipts: []Receipt{w.receipt("nt8", start, ev, err)}, err: err}
+}
+
+// nt8DecisionStep is the receipt advance writes WITH the nt8 decision when the
+// nt8_absent decision read the placed AddOn (final review P3-2).
+const nt8DecisionStep = "nt8_decision"
+
+// placedEvidence is what the nt8_absent decision READ from the placed AddOn
+// (placed_build_id, placed_sha256) and the proof that skipped the build
+// (placed_proof, not_rebuilt) as receipt evidence; nil when it read nothing.
+func placedEvidence(d updaterjob.NT8Decision) map[string]string {
+	if !d.Absent || d.PlacedSha256 == "" {
+		return nil
+	}
+	ev := map[string]string{"placed_build_id": orNA(d.PlacedBuildID), "placed_sha256": d.PlacedSha256}
+	if d.PlacedProof != "" {
+		ev["placed_proof"] = d.PlacedProof
+		ev["not_rebuilt"] = "the placed AddOn is the release's build, with a proof for these bytes"
+	}
+	return ev
+}
+
+// decisionReceiptEvidence returns the placed_* evidence of the job's LAST ok
+// nt8_decision receipt (nil when there is none).
+func decisionReceiptEvidence(j updaterjob.Job) map[string]string {
+	var out map[string]string
+	for _, rc := range j.Receipts {
+		if rc.Step != nt8DecisionStep || !rc.OK || rc.Evidence["placed_sha256"] == "" {
+			continue
+		}
+		out = map[string]string{}
+		for _, k := range []string{"placed_build_id", "placed_sha256", "placed_proof", "not_rebuilt"} {
+			if v := rc.Evidence[k]; v != "" {
+				out[k] = v
+			}
+		}
+	}
+	return out
 }
 
 // ── W-ADDON-ONE-CLICK: the AddOn build/place/restart/reconnect steps live in

@@ -130,6 +130,12 @@ type Worker struct {
 	// (placedAddonProven / noteAddonAck): nil in production = addonDocsDir, the
 	// folder every AddOn step uses.
 	docsDir func() (string, error)
+
+	// nt8Version is a TEST SEAM for the NinjaTrader program version the AddOn proof
+	// and the placed-by-a-job rule compare (final review P3-1): nil in production =
+	// addonbuild.NT8Version(addonExe()), the FileVersion of NinjaTrader.Core.dll in
+	// the bin folder the build uses, read from the file (no Windows program).
+	nt8Version func() (string, error)
 }
 
 // New builds a worker. Nothing runs until Start.

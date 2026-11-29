@@ -118,13 +118,25 @@ func proofRecords(t *testing.T, r *rig) []map[string]string {
 }
 
 // writeProofRecord stands for "an AddOn ack recorded these bytes earlier": it appends one
-// record for the placed file as it is NOW. Used only where the production ack path cannot
-// produce the record the test needs (a non-PE or truncated file, which that path refuses
-// to record; an install rig, which has no running release to check at start).
+// record for the placed file as it is NOW, under the box's NinjaTrader version. Used only
+// where the production ack path cannot produce the record the test needs (a non-PE or
+// truncated file, which that path refuses to record; an install rig, which has no running
+// release to check at start).
 func writeProofRecord(t *testing.T, r *rig, id string) {
 	t.Helper()
+	writeProofRecordVersion(t, r, id, boxNT8Version)
+}
+
+// writeProofRecordVersion is writeProofRecord under NinjaTrader version ver ("": a record
+// written before the version rule, with no nt8_version key at all).
+func writeProofRecordVersion(t *testing.T, r *rig, id, ver string) {
+	t.Helper()
 	p := placedDLL(r)
-	line, _ := json.Marshal(map[string]string{"build_id": id, "sha256": fileSHA(t, p), "path": p, "at": "2026-11-28T00:00:00-06:00", "source": "test fixture"})
+	rec := map[string]string{"build_id": id, "sha256": fileSHA(t, p), "path": p, "at": "2026-11-28T00:00:00-06:00", "source": "test fixture"}
+	if ver != "" {
+		rec["nt8_version"] = ver
+	}
+	line, _ := json.Marshal(rec)
 	if err := os.MkdirAll(filepath.Dir(proofFile(r)), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +356,7 @@ func TestProofPastJobPlaceAndReconnectProveThePlacedFile(t *testing.T) {
 	}
 	// The PROOF names the job (round 3: the catch-up's placed-by-a-job rule would also
 	// skip these bytes, but says "not yet seen loaded" — it must not be what skipped).
-	if !strings.Contains(logs(), "proven: job "+j.JobID+" placed these bytes and proved the reconnect") || strings.Contains(logs(), "not yet seen loaded") {
+	if !strings.Contains(logs(), "proven: job "+j.JobID+" placed these bytes under NinjaTrader "+boxNT8Version+" and proved the reconnect") || strings.Contains(logs(), "not yet seen loaded") {
 		t.Fatalf("the not-owed line does not name job %s as the PROOF:\n%s", j.JobID, logs())
 	}
 }

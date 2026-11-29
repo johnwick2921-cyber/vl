@@ -286,6 +286,7 @@ func (w *Worker) finish(ctx context.Context, j updaterjob.Job, res stepResult) (
 func (w *Worker) advance(ctx context.Context, j updaterjob.Job) (parked bool, err error) {
 	var next updaterjob.State
 	var set func(k *updaterjob.Job)
+	var receipts []Receipt // persisted in the SAME write as the transition
 	switch j.State {
 	case updaterjob.StateRequested:
 		if j.Catchup {
@@ -320,12 +321,21 @@ func (w *Worker) advance(ctx context.Context, j updaterjob.Job) (parked bool, er
 	case updaterjob.StateGateOK:
 		next, set = updaterjob.StateBackupDone, w.backupIntent(j)
 	case updaterjob.StateBackupDone:
+		start := w.host.Now()
 		d := w.decideNT8(ctx, j)
 		next = updaterjob.StateNT8Updated
 		if d.Decision == updaterjob.NT8Skipped {
 			next = updaterjob.StateNT8Skipped
 		}
 		set = func(k *updaterjob.Job) { k.NT8 = &d }
+		// final review P3-2: what decideNT8Absent READ from the placed AddOn (and the
+		// proof that skipped the build) lives only in memory (json:"-": Release 1's
+		// strict reader must never see a new job key). Written NOW as the
+		// nt8_decision receipt's evidence, in the same write as the decision, so a
+		// crash or restart before the nt8 step keeps it: stepNT8 reads it back.
+		if ev := placedEvidence(d); ev != nil {
+			receipts = append(receipts, w.receipt(nt8DecisionStep, start, ev, nil))
+		}
 	case updaterjob.StateNT8Skipped, updaterjob.StateAddonReconnected:
 		if j.State == updaterjob.StateAddonReconnected && j.Catchup {
 			// Catch-up ends here: the AddOn is built, placed and (if NT8 was
@@ -394,6 +404,11 @@ func (w *Worker) advance(ctx context.Context, j updaterjob.Job) (parked bool, er
 	k, err := w.update(j.JobID, j.State, updaterjob.PhaseDone, func(k *updaterjob.Job) error {
 		if set != nil {
 			set(k)
+		}
+		for _, rc := range receipts {
+			if err := k.AddReceipt(rc, w.now(*k)); err != nil {
+				return err
+			}
 		}
 		return k.Enter(next, w.now(*k))
 	})

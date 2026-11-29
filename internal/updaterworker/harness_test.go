@@ -82,6 +82,8 @@ type box struct {
 	releaseRoot                    string // VL_RELEASE_DIR (the root b.relDir and the verified running release live under)
 	runningReleaseBuild            string // the build id the VERIFIED running release declares (m355 catch-up source)
 	nt8docs                        string // fake Documents/NinjaTrader 8 (bin/Custom), for the one-click AddOn seam
+	nt8Ver                         string // the NinjaTrader program version the worker reads (the nt8Version seam; boxNT8Version by default)
+	nt8VerErr                      error  // when set, the NinjaTrader version cannot be read
 
 	binName    string // the install binary basename (vl-bin or vl-bin — R5 removes the vl form)
 	relBinName string // the release dir's binary basename (defaults to binName)
@@ -456,7 +458,24 @@ func (r *rig) newWorker() *Worker {
 		r.t.Fatal(err)
 	}
 	w.runWin = r.box.fakeRunWin
+	w.nt8Version = r.box.readNT8Version
 	return w
+}
+
+// boxNT8Version is the NinjaTrader program version a rig box runs unless a test changes it.
+const boxNT8Version = "8.1.9.1"
+
+// readNT8Version plays the NinjaTrader.Core.dll FileVersion read (the nt8Version seam).
+func (b *box) readNT8Version() (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nt8VerErr != nil {
+		return "", b.nt8VerErr
+	}
+	if b.nt8Ver == "" {
+		return boxNT8Version, nil
+	}
+	return b.nt8Ver, nil
 }
 
 // expectedAddonBuild is the build id the box's build step produces (m357 A:

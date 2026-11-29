@@ -369,6 +369,15 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 				return "", verr
 			}
 		}
+		// final review P3-1: the NinjaTrader program version the file was placed
+		// under. The placed-by-a-job rule and a past job's proof count only under the
+		// SAME version (read again at that check); an unreadable version is recorded
+		// as such and never counts. Never fails the step.
+		if v, verr := w.readNT8Version(); verr == nil {
+			ev["nt8_version"] = v
+		} else {
+			ev["nt8_version_error"] = clipText(verr.Error())
+		}
 		if catchupClosedPlace {
 			// placed with NinjaTrader closed: record that closure for the new
 			// bytes (a fresh running check), so the ack of the NT8 started next
@@ -464,10 +473,7 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 		if isRegularFile(customBackup) {
 			_ = os.Rename(customBackup, filepath.Join(customDir, "NinjaTrader.Custom.dll"))
 		}
-		addonBackup := filepath.Join(backupRoot, addonDllName)
-		if isRegularFile(addonBackup) {
-			_ = os.Rename(addonBackup, filepath.Join(customDir, addonDllName))
-		}
+		restoreAddonBackup(backupRoot, filepath.Join(customDir, addonDllName))
 		if matches, _ := filepath.Glob(filepath.Join(backupRoot, "migrated-sources", "*")); len(matches) > 0 {
 			for _, m := range matches {
 				_ = os.Rename(m, filepath.Join(customDir, "AddOns", filepath.Base(m)))
@@ -516,13 +522,15 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 	abak, perr2 := addonbuild.Place(cfg, j.Addon.DllPath, j.Addon.Sha256, j.JobID)
 	if perr2 != nil {
 		// addonbuild.Place may have moved the old AddOn to the deterministic
-		// backup before failing: restore it. If there was no old AddOn, the
-		// failed new copy must be MOVED aside (never deleted) so a rollback
-		// does not double-load it.
+		// backup before failing: restore it — never renamed over a file in
+		// place (final review P3-3: a refusal that moved nothing, or a file that
+		// appeared during the place, is MOVED aside first). If there was no old
+		// AddOn, the failed new copy must be MOVED aside (never deleted) so a
+		// rollback does not double-load it.
 		addonBackup := filepath.Join(backupRoot, addonDllName)
 		switch {
 		case isRegularFile(addonBackup):
-			_ = os.Rename(addonBackup, destAddon)
+			restoreAddonBackup(backupRoot, destAddon)
 		case !hadOldAddon:
 			rejected := filepath.Join(backupRoot, "rejected-addon")
 			if err := os.MkdirAll(rejected, 0o755); err == nil {
@@ -534,6 +542,37 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 	}
 	ev["backup_dir"] = abak
 	return nil
+}
+
+// restoreAddonBackup moves the job's AddOn backup (<backupRoot>/VL.AddOn.dll) back to
+// dest, best-effort, NEVER renaming over a file (final review P3-3, as AddonRestore):
+// a file at dest — one a refused place left where it was, or one that appeared — is
+// first MOVED aside into backupRoot under a name no earlier move holds; when it cannot
+// be moved aside, the backup stays where it is and dest is left untouched.
+func restoreAddonBackup(backupRoot, dest string) {
+	backup := filepath.Join(backupRoot, addonDllName)
+	if !isRegularFile(backup) {
+		return
+	}
+	if _, err := os.Lstat(dest); err == nil {
+		aside := ""
+		for n := 1; n < 1000; n++ {
+			name := addonDllName + ".displaced"
+			if n > 1 {
+				name += "." + strconv.Itoa(n)
+			}
+			if _, lerr := os.Lstat(filepath.Join(backupRoot, name)); errors.Is(lerr, os.ErrNotExist) {
+				aside = filepath.Join(backupRoot, name)
+				break
+			}
+		}
+		if aside == "" || os.Rename(dest, aside) != nil {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	_ = os.Rename(backup, dest)
 }
 
 // isRegularFile reports whether p is an existing regular file.
