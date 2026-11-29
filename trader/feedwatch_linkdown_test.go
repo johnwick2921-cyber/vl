@@ -359,3 +359,31 @@ func TestNtLinkStateFnUnknownWithoutATCPTrader(t *testing.T) {
 		}
 	}
 }
+
+// Q4 calendar sweep: the afternoon after the 2026-11-27 early close (12:15 CT)
+// is calendar-closed while the weekly schedule runs to 16:00 -> one alert; the
+// Friday weekly close, the Mon-Thu daily break and Sunday before 17:00 are quiet.
+func TestLinkDownCalendarSweep(t *testing.T) {
+	cases := []struct {
+		date, downAt, at string
+		want             int
+	}{
+		{"2026-11-27", "12:20", "13:00", 1}, // early-close afternoon, weekly open
+		{"2026-11-27", "15:00", "16:30", 0}, // Friday after 16:00: weekly closed
+		{"2026-11-30", "15:50", "16:30", 0}, // Monday daily break
+		{"2026-11-29", "10:00", "16:30", 0}, // Sunday before the 17:00 open
+	}
+	for _, c := range cases {
+		now := ctTimeAt(t, c.date, c.at)
+		_, flush := installPushAt(t, &now)
+		at, st := feedTrader(t)
+		at.startTime = ctTimeAt(t, c.date, c.downAt)
+		withProvider(t, nil)
+		withLinkState(t, false, at.startTime)
+		at.checkFeedDown(now)
+		flush()
+		if n := len(linkDownRows(t, st)); n != c.want {
+			t.Fatalf("%s %s (down since %s): want %d %s rows, got %d", c.date, c.at, c.downAt, c.want, linkDownKind, n)
+		}
+	}
+}

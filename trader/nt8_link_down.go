@@ -77,7 +77,7 @@ func (at *AutoTrader) checkLinkDownWhileClosed(now time.Time) {
 	}
 	episode := fmt.Sprintf("linkdown:%d", since.Unix())
 	title := "NT8 NOT CONNECTED — open NinjaTrader"
-	body := fmt.Sprintf("The NinjaTrader TCP link has been DOWN since %s CT (%s). Today is a CME holiday on the bot's calendar, so FEED DOWN stays silent — but on an ordinary week NinjaTrader would be connected now. Open NinjaTrader on Windows and connect your Tradovate connection: until the link is back the bot gets no bars, places no entry and cannot see or manage a position.",
+	body := fmt.Sprintf("The NinjaTrader TCP link has been DOWN since %s CT (%s). CME is closed now by the bot's holiday calendar, so FEED DOWN stays silent — but on the ordinary weekly schedule NinjaTrader would be connected now. Open NinjaTrader on Windows and connect your Tradovate connection: until the link is back the bot gets no bars, places no entry and cannot see or manage a position.",
 		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
 	at.feedEpisodeMu.Lock()
 	firstSight := at.linkDownEpisode != episode

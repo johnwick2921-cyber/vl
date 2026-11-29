@@ -296,7 +296,7 @@ func (at *AutoTrader) stillDownReminder(gapStart, now time.Time, linkDown bool) 
 	text := fmt.Sprintf("🚨 vl — NT8 bar feed STILL DOWN since %s CT (%s). The bot is blind: no new entry can be placed and the planner does not run. In NinjaTrader on Windows check the Tradovate data connection shows Connected.",
 		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
 	if linkDown {
-		text = fmt.Sprintf("🚨 vl — NT8 NOT CONNECTED, STILL DOWN since %s CT (%s). The NinjaTrader TCP link is down (today is a CME holiday on the bot's calendar, so FEED DOWN stays silent). The bot is blind: open NinjaTrader on Windows and connect your Tradovate connection.",
+		text = fmt.Sprintf("🚨 vl — NT8 NOT CONNECTED, STILL DOWN since %s CT (%s). The NinjaTrader TCP link is down (CME is closed now by the bot's holiday calendar, so FEED DOWN stays silent). The bot is blind: open NinjaTrader on Windows and connect your Tradovate connection.",
 			kernel.TableTimeCT(since), spanHM(now.Sub(since)))
 	}
 	ownerpush.Push(key, text)
