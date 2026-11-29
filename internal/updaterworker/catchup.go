@@ -25,13 +25,22 @@ import (
 //   - No ack (NT8 closed, OR its AddOn not linked yet): there is no running build
 //     to compare, so the PLACED bin\Custom\VL.AddOn.dll (what the next NT8 start
 //     loads) is read instead (owner order 2026-11-28: the Update must not need NT8
-//     open). When it embeds exactly the verified release's build id, and
-//     NinjaTrader.Custom.dll does not hold the AddOn type (no one-time move owed),
-//     nothing is owed: no job, no build, no place, one log line naming both ids.
-//     Otherwise (no file, an unreadable or id-less file, another id, a move owed)
-//     a catch-up is owed as before: build + place only, and the new DLL loads at
-//     the next NT8 start. A build older than the placed DLL, or not rankable
-//     against it, is refused at the place step (catchupNeverDowngrade).
+//     open). Nothing is owed — no job, no build, no place, one log line naming both
+//     ids and the proof — only when that file is PROVEN to be the verified
+//     release's build (placedAddonProven, addon_proof.go): it embeds exactly that
+//     build id, it is a PE file with a CLR header, its sha256 matches a proof (an
+//     AddOn ack with that build arrived while those exact bytes were placed, or a
+//     completed past job placed them and proved the reconnect), no one-time move
+//     is owed, and NinjaTrader is not running. Otherwise (no folder, no file, an
+//     unreadable or id-less file, another id, not a .NET DLL, no proof, a move
+//     owed, NinjaTrader running without an ack, any read error) a catch-up is
+//     owed as before: build + place only, and the new DLL loads at the next NT8
+//     start. A build older than the placed DLL, or not rankable against it, is
+//     refused at the place step (catchupNeverDowngrade).
+//
+// Every ack this check reads is also offered as proof (noteAddonAck): when the
+// placed file embeds the acked build and is a PE file with a CLR header, its
+// sha256 is recorded in <data>/updater/addon-proof.jsonl.
 //
 // The catch-up runs as its own durable job (StateCatchup → addon_built →
 // addon_placed → [nt8_restarted →] addon_reconnected → complete) so it gets
@@ -53,10 +62,10 @@ type catchupDecision struct {
 // (with a log) when the ack names a valid build id and that build is older than it
 // or cannot be ranked against it (m355 never-downgrade; an empty or "n/a" ack is
 // not ranked here, only at the place step), or the box is not flat+SIM.
-// Without an ack it is NOT owed when the placed DLL already embeds that build and
-// no one-time move is owed (placedAddonIsBuild, logged with both ids); any other
-// placed state owes it, as before. An unavailable artifact or one without a
-// build id is held (with a log) either way.
+// Without an ack it is NOT owed only when the placed DLL is proven to be that
+// build (placedAddonProven, logged with both ids and the proof); any other placed
+// state owes it, as before (logged with the reason). An unavailable artifact or
+// one without a build id is held (with a log) either way.
 func (w *Worker) catchupStatus(ctx context.Context) (catchupDecision, error) {
 	var d catchupDecision
 	m, merr := w.app.Maintenance(ctx)
@@ -66,6 +75,7 @@ func (w *Worker) catchupStatus(ctx context.Context) (catchupDecision, error) {
 	if m.AddonAck != nil {
 		d.nt8Open = true
 		d.running = m.AddonAck.BuildID
+		w.noteAddonAck(m.AddonAck, "catch-up check")
 	}
 	facts, ferr := w.catchupAddonFacts()
 	if ferr != nil {
@@ -101,14 +111,15 @@ func (w *Worker) catchupStatus(ctx context.Context) (catchupDecision, error) {
 		}
 	} else {
 		// No ack: the placed file is the only build on the box to compare. The SAME
-		// build → nothing to rebuild (owner order 2026-11-28). With an ack this is
-		// never read: NT8 may run an older build in memory than the one placed.
-		placed, dll, ok, why := placedAddonIsBuild(want)
+		// build, PROVEN loaded → nothing to rebuild (owner order 2026-11-28; review
+		// P1-1: an id string alone is not proof). With an ack this is never read:
+		// NT8 may run an older build in memory than the one placed.
+		placed, proof, ok, why := w.placedAddonProven(ctx, want)
 		if ok {
-			w.logf("updater: catch-up not owed — no AddOn ack (NinjaTrader closed, or its AddOn not linked yet) and the placed AddOn embeds build %q, the verified release's addon.build_id is %q (%s): nothing to rebuild or re-place", placed, want, dll)
+			w.logf("updater: catch-up not owed — no AddOn ack (NinjaTrader closed) and the placed AddOn embeds build %q, the verified release's addon.build_id is %q (%s, sha256 %s, proven: %s): nothing to rebuild or re-place", placed.BuildID, want, placed.Path, placed.Sha256, proof)
 			return d, nil
 		}
-		w.logf("updater: catch-up owed — no AddOn ack, and the placed AddOn is not the verified release's build %q: %s", want, why)
+		w.logf("updater: catch-up owed — no AddOn ack, and the placed AddOn is not the verified release's proven build %q: %s", want, why)
 	}
 	d.needed = true
 	return d, nil

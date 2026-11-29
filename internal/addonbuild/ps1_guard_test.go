@@ -23,7 +23,7 @@ const ps1ProofsOwed = `a changed code line has not been run anywhere. No Linux t
   1. Go Build() on the LIVE and on the new AddOn source: built_by roslyn-ps1 for both;
   2. a planted C# error is refused;
   3. CompilerProbe on the real folder and on an old-shape csproj (Core and Gui by HintPath): ok;
-  4. NinjaTrader.Core.dll missing, and NinjaTrader.Gui.dll missing: each stops with the line that names it;
+  4. NinjaTrader.Core.dll missing, and NinjaTrader.Gui.dll missing: each stops the ps1 and the probe with the line that names it (through Build() a missing Gui falls back to dotnet, which builds: the AddOn does not use Gui);
   5. the built DLL loads and JITs, and the DLL readers agree on its build id;
   6. the NT8 folder is unchanged.
 Opt-in helpers: ADDONBUILD_REAL_PROOF=1 (TestRealBuildProof, TestRealPs1ProjectReferenceOnlyCsproj); they cover a part of the list only.`

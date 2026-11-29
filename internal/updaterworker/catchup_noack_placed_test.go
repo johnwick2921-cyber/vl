@@ -18,10 +18,12 @@ import (
 // With NO maintenance ack (NinjaTrader closed, or open with its AddOn not linked
 // yet) the updater used to treat the AddOn as owed and rebuild + re-place it at
 // every start, even when the placed VL.AddOn.dll already embedded the verified
-// release's signed addon.build_id. Now the placed file's embedded id is read: the
-// SAME id → not owed (no build, no place, one log line naming both ids). A missing,
-// unreadable, older, newer or unrankable placed id keeps today's behaviour, and so
-// does every case WITH an ack. Every test drives the production call sites: the
+// release's signed addon.build_id. Now the placed file is read: the SAME id, PROVEN
+// loaded (addon_proof_test.go: a PE file with a CLR header whose sha256 an earlier
+// AddOn ack recorded, NinjaTrader not running) → not owed (no build, no place, one
+// log line naming both ids). A missing, unreadable, older, newer, unrankable or
+// unproven placed file, or NinjaTrader running without an ack, keeps today's
+// behaviour, and so does every case WITH an ack. Every test drives the production call sites: the
 // worker's catch-up decision (maybeStartCatchup → catchupStatus, the same call
 // Worker.Start and the runner's finished() make), Worker.Start itself, and the
 // install's real runner (decideNT8 → decideNT8Absent).
@@ -85,24 +87,27 @@ func noAckSkipLine(id string) []string {
 	return []string{"catch-up not owed", `the placed AddOn embeds build "` + id + `"`, `the verified release's addon.build_id is "` + id + `"`}
 }
 
-// (a) no ack + the placed DLL embeds the verified release's build id → NOT owed: no
-// job, no builder run, the placed file untouched, one log line naming both ids.
+// (a) no ack + NinjaTrader closed + the placed DLL is the verified release's build,
+// proven loaded by an earlier ack → NOT owed: no job, no builder run, the placed file
+// untouched, one log line naming both ids. (NinjaTrader open with its AddOn not linked
+// is owed: TestProofNoAckNT8RunningIsOwedEvenWhenProven.)
 func TestCatchupNoAckPlacedEqualIsNotOwed(t *testing.T) {
-	for _, linked := range []string{"NT8 closed", "NT8 open, AddOn not linked"} {
+	for _, linked := range []string{"NT8 closed"} {
 		t.Run(linked, func(t *testing.T) {
 			r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
 			logs := captureLog(r)
-			writeFakeDLL(t, placedDLL(r), boxOldBuild)
+			writePEDLL(t, placedDLL(r), boxOldBuild, "")
+			proveByAck(t, r, boxOldBuild)
 			before := fileSHA(t, placedDLL(r))
 			r.set(func() {
 				r.addonConnected = false // no hello, so no ack
-				r.nt8Running = linked != "NT8 closed"
+				r.nt8Running = false
 			})
 			builds := builderRuns(r)
 			started, j := r.runCatchup(t)
 			r.noViolations(t)
 			if started {
-				t.Fatalf("no ack and the placed DLL already embeds the release's build %q: a catch-up was started (%s, error %q)", boxOldBuild, j.State, j.Error)
+				t.Fatalf("no ack and the placed DLL is the release's proven build %q: a catch-up was started (%s, error %q)", boxOldBuild, j.State, j.Error)
 			}
 			if n := builds(); n != 0 {
 				t.Fatalf("%d builder runs, want 0", n)
@@ -123,9 +128,10 @@ func TestCatchupNoAckPlacedEqualIsNotOwed(t *testing.T) {
 func TestWorkerStartNoAckPlacedEqualStartsNoCatchup(t *testing.T) {
 	r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
 	logs := captureLog(r)
-	writeFakeDLL(t, placedDLL(r), boxOldBuild)
+	writePEDLL(t, placedDLL(r), boxOldBuild, "")
+	proveByAck(t, r, boxOldBuild)
 	before := fileSHA(t, placedDLL(r))
-	r.set(func() { r.addonConnected = false })
+	r.set(func() { r.addonConnected = false; r.nt8Running = false })
 	builds := builderRuns(r)
 	if _, err := r.w.Start(t.Context()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -320,13 +326,15 @@ func TestCatchupWithAckIgnoresThePlacedDLL(t *testing.T) {
 }
 
 // The install's NT8-closed path (decideNT8Absent): the release's ninjascript differs
-// from the install's, but the placed DLL already embeds the release's build id → the
-// decision is nt8_skipped, no builder runs, the placed file is untouched, the job
-// completes, the nt8 receipt names the placed id, and the log says why.
+// from the install's and its build id was bumped, and the placed DLL is the release's
+// build, proven loaded (a proof record: writeProofRecord) → the decision is
+// nt8_skipped, no builder runs, the placed file is untouched, the job completes, the
+// nt8 receipt names the placed id and sha256 as read, and the log says why.
 func TestInstallNT8ClosedPlacedEqualSkipsTheBuild(t *testing.T) {
 	r := newRig(t, withNT8Down(absentDown), withCSChanged())
 	logs := captureLog(r)
-	writeFakeDLL(t, placedDLL(r), boxNewBuild)
+	writePEDLL(t, placedDLL(r), boxNewBuild, "")
+	writeProofRecord(t, r, boxNewBuild)
 	before := fileSHA(t, placedDLL(r))
 	builds := builderRuns(r)
 	j := r.runToEnd(t)
@@ -344,8 +352,8 @@ func TestInstallNT8ClosedPlacedEqualSkipsTheBuild(t *testing.T) {
 		t.Fatal("the placed DLL changed")
 	}
 	rc := mustReceipt(t, j, "nt8")
-	if rc.Evidence["placed_build_id"] != boxNewBuild {
-		t.Fatalf("the nt8 receipt does not name the placed build: %+v", rc.Evidence)
+	if rc.Evidence["placed_build_id"] != boxNewBuild || rc.Evidence["placed_sha256"] != before || rc.Evidence["placed_proof"] == "" {
+		t.Fatalf("the nt8 receipt does not name the placed build, its sha256 and the proof: %+v", rc.Evidence)
 	}
 	for _, want := range []string{"not rebuilt", `the placed AddOn embeds build "` + boxNewBuild + `"`, `the release's addon.build_id is "` + boxNewBuild + `"`} {
 		if !strings.Contains(logs(), want) {
@@ -414,7 +422,7 @@ func TestInstallNT8OpenPlacedEqualStillBuildsAndRestarts(t *testing.T) {
 
 // The install's NT8-closed skip needs the C# difference to be the ONLY reason: a release
 // whose signed manifest lists no ninjascript/*.cs is refused (reverted_clean) as before,
-// even when the placed DLL embeds the manifest's build id.
+// even when the placed DLL embeds the manifest's build id (here not even read).
 func TestInstallNT8ClosedPlacedEqualDoesNotHideAnUnprovenRelease(t *testing.T) {
 	r := newRig(t, withNT8Down(absentDown))
 	logs := captureLog(r)

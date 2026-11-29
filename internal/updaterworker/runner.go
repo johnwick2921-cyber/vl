@@ -33,6 +33,7 @@ import (
 type stepResult struct {
 	receipts []Receipt               // appended BEFORE Finish or the failure edge (U1 fold)
 	set      func(j *updaterjob.Job) // fields persisted with a SUCCESSFUL finish
+	failSet  func(j *updaterjob.Job) // fields persisted with the FAILURE edge (before the failure state's effect runs)
 	err      error                   // the step failed
 	failTo   updaterjob.State        // overrides the row's Failure state ("" = the row's)
 	reason   string                  // recovery_reason when the failure edge is recovery_needed
@@ -249,6 +250,9 @@ func (w *Worker) finish(ctx context.Context, j updaterjob.Job, res stepResult) (
 			return k.Finish(now)
 		}
 		k.Error = clipText(res.err.Error())
+		if res.failSet != nil {
+			res.failSet(k)
+		}
 		switch to {
 		case updaterjob.StateRecoveryNeeded:
 			reason := res.reason

@@ -125,6 +125,11 @@ type Worker struct {
 	// exec.CommandContext; a test binds a fake so it never starts the real NT8
 	// or dotnet.
 	runWin nt8RunSeam
+
+	// docsDir is a TEST SEAM for the placed-AddOn proof check only
+	// (placedAddonProven / noteAddonAck): nil in production = addonDocsDir, the
+	// folder every AddOn step uses.
+	docsDir func() (string, error)
 }
 
 // New builds a worker. Nothing runs until Start.

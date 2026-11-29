@@ -582,14 +582,23 @@ func clipBuildOut(out []byte) string {
 // <DocsDir>\vl-addon-backups\<jobID>\ - outside bin\Custom, so NT8 never loads
 // it - copies the newly built DLL in, and verifies its sha256 matches sha. It
 // returns the backup directory it created (or "" when there was nothing to back
-// up). On a sha mismatch the old DLL stays safe in the backup dir; the worker
-// must not let NT8 start until it restores or replaces the dest DLL.
+// up).
 //
 // m343 (2026-10-22) — the backup is RECORDED, not just moved: Place writes a
 // sidecar meta (AddonBackupMetaName) next to the backed-up DLL with its sha256
 // and embedded build id, read at the moment it was moved out, so a later
 // restore can refuse a backup whose bytes no longer match what was recorded
 // (verify-on-restore).
+//
+// fix/addon-builder-nt8-819-1125 review P3-4 — the new bytes are written to a
+// temp file IN bin\Custom (same folder, so the rename is not a cross-device copy),
+// their sha256 is verified there, and only then is the temp renamed to
+// VL.AddOn.dll. A copy or a check that fails therefore never leaves a partial or
+// wrong file under the name NT8 loads: the temp is MOVED aside into
+// <DocsDir>\vl-addon-backups\<jobID>\rejected-addon\ (never deleted) and
+// VL.AddOn.dll is absent. On every failure AFTER the old DLL was moved out, Place
+// returns that backup directory TOGETHER with the error, so the caller can record
+// it and its revert can move the old DLL back.
 func Place(c Config, dll, sha, jobID string) (backupDir string, err error) {
 	destDir := filepath.Join(c.DocsDir, "bin", "Custom")
 	if !isDir(destDir) {
@@ -608,19 +617,43 @@ func Place(c Config, dll, sha, jobID string) (backupDir string, err error) {
 			return "", fmt.Errorf("addonbuild: move old dll: %w", err)
 		}
 		if err := WriteAddonBackupMeta(backupDir, backupDll); err != nil {
-			return "", fmt.Errorf("addonbuild: record backup meta: %w", err)
+			// Nothing new was copied yet: move the old DLL straight back, so the
+			// box is exactly as it was (a backup with no meta cannot be restored
+			// by the verify-on-restore rule).
+			if rerr := os.Rename(backupDll, destDll); rerr != nil {
+				return backupDir, fmt.Errorf("addonbuild: record backup meta: %w (and the old dll could not be moved back: %v)", err, rerr)
+			}
+			return "", fmt.Errorf("addonbuild: record backup meta: %w (old dll moved back)", err)
 		}
 	}
 
-	if err := copyFile(dll, destDll); err != nil {
-		return "", fmt.Errorf("addonbuild: copy new dll: %w", err)
+	// The temp name ends in neither .dll nor .exe: NT8 never loads it.
+	tmp := filepath.Join(destDir, ".VL.AddOn."+jobID+".placing")
+	reject := func() {
+		if !isFile(tmp) {
+			return
+		}
+		dir := filepath.Join(c.DocsDir, "vl-addon-backups", jobID, "rejected-addon")
+		if os.MkdirAll(dir, 0o755) == nil {
+			_ = os.Rename(tmp, filepath.Join(dir, "VL.AddOn.dll.placing"))
+		}
 	}
-	got, err := sha256File(destDll)
+	if err := copyFile(dll, tmp); err != nil {
+		reject()
+		return backupDir, fmt.Errorf("addonbuild: copy new dll: %w", err)
+	}
+	got, err := sha256File(tmp)
 	if err != nil {
-		return "", fmt.Errorf("addonbuild: sha256: %w", err)
+		reject()
+		return backupDir, fmt.Errorf("addonbuild: sha256: %w", err)
 	}
 	if got != sha {
-		return "", fmt.Errorf("addonbuild: sha256 mismatch: got %s want %s", got, sha)
+		reject()
+		return backupDir, fmt.Errorf("addonbuild: sha256 mismatch: got %s want %s", got, sha)
+	}
+	if err := os.Rename(tmp, destDll); err != nil {
+		reject()
+		return backupDir, fmt.Errorf("addonbuild: rename the verified dll into place: %w", err)
 	}
 	return backupDir, nil
 }

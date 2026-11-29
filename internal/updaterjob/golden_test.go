@@ -66,7 +66,7 @@ func fullJob(t *testing.T, dd string) Job {
 		Dist: "/home/u/vl-backups/updater/" + id + "/install/web/dist", ReleaseFile: "/home/u/vl-backups/updater/" + id + "/install/deploy/RELEASE"}
 	step(t, dd, &j, &now, StateBackupDone)
 	cs := false
-	j.NT8 = &NT8Decision{Decision: NT8Updated, Reason: "ninjascript/*.cs changed", ManifestBuildID: "2026-09-24-m4", AckedBuildID: "2026-09-23-m21", AckedAt: "2026-09-24T18:02:30Z", AckAcceptSeq: 7, CSUnchanged: &cs, Absent: true, F5Owed: true, OldInstallBuildID: "2026-09-23-m21"}
+	j.NT8 = &NT8Decision{Decision: NT8Updated, Reason: "ninjascript/*.cs changed", ManifestBuildID: "2026-09-24-m4", AckedBuildID: "2026-09-23-m21", AckedAt: "2026-09-24T18:02:30Z", AckAcceptSeq: 7, CSUnchanged: &cs, Absent: true, F5Owed: true, OldInstallBuildID: "2026-09-23-m21", PlacedBuildID: "2026-09-24-m4", PlacedSha256: "4e37e8a1c2d70d688f307ef343b8ba12c87b24b14115bd7c9bff54f99ac62a91", PlacedProof: "ack build 2026-09-24-m4 at 2026-09-24T18:02:30Z"}
 	step(t, dd, &j, &now, StateNT8Updated)
 	j.Addon = &AddonState{DllPath: "/tmp/vl-addon-build/" + id + "/ps1-out/VL.AddOn.dll", Sha256: "fedcba9876543210fedcba9876543210fedcba98",
 		BuiltBy:          "roslyn-ps1",

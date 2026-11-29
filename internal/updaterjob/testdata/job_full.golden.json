@@ -346,7 +346,10 @@
     "cs_unchanged": false,
     "old_install_build_id": "2026-09-23-m21",
     "absent": true,
-    "f5_owed": true
+    "f5_owed": true,
+    "placed_build_id": "2026-09-24-m4",
+    "placed_sha256": "4e37e8a1c2d70d688f307ef343b8ba12c87b24b14115bd7c9bff54f99ac62a91",
+    "placed_proof": "ack build 2026-09-24-m4 at 2026-09-24T18:02:30Z"
   },
   "addon": {
     "dll_path": "/tmp/vl-addon-build/0123456789abcdef0123456789abcdef/ps1-out/VL.AddOn.dll",

@@ -45,16 +45,17 @@ func guideMustNotSay(t *testing.T, bad ...string) {
 	}
 }
 
-// NT8 closed (or its AddOn not linked yet), owner order 2026-11-28: when the placed
-// VL.AddOn.dll already embeds the verified release's build id, NOTHING is rebuilt or
-// re-placed and no catch-up job is written; the log names both ids. NT8 open with the
-// same id: nothing is owed either. A placed file that is not the release's build still
-// owes the catch-up, whose record is a catchup-*.json with built_by in addon_build.
+// NT8 closed, owner order 2026-11-28 + review P1-1: when the placed VL.AddOn.dll is
+// the verified release's build AND proven loaded (here: the first check read an ack
+// with that build while those bytes were placed), NOTHING is rebuilt or re-placed and
+// no catch-up job is written; the log names both ids. NT8 open with the same id:
+// nothing is owed either. A placed file that is not the release's build still owes
+// the catch-up, whose record is a catchup-*.json with built_by in addon_build.
 func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) {
 	r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
 	logs := captureLog(r)
 	dll := filepath.Join(r.nt8docs, "bin", "Custom", "VL.AddOn.dll")
-	writeFakeDLL(t, dll, boxOldBuild) // the same build id is already placed
+	writePEDLL(t, dll, boxOldBuild, "") // the same build id is already placed
 	before, err := sha256File(dll)
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +63,8 @@ func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) 
 	if started, _ := r.runCatchup(t); started {
 		t.Fatal("NT8 open and the same build id: no catch-up is owed")
 	}
-	r.set(func() { r.addonConnected = false }) // NT8 closed, or its AddOn not linked yet
+	// That check read an ack while the file was placed: its sha256 is now proven.
+	r.set(func() { r.addonConnected = false; r.nt8Running = false }) // NT8 closed
 	builds := builderRuns(r)
 	if started, j := r.runCatchup(t); started {
 		t.Fatalf("NT8 closed and the placed DLL already embeds the release's build: catch-up %s started (%s), want none", j.JobID, j.State)
@@ -96,17 +98,26 @@ func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) 
 		t.Fatalf("no built_by in the catch-up's addon_build receipt: %+v", j.Receipts)
 	}
 	guideMustSay(t,
-		"it reads the build id inside the placed AddOn file",
-		"When that id is the installed release’s build, nothing is owed and nothing is rebuilt or re-placed",
-		"the updater log says “catch-up not owed” and names both ids, so Update does not need NinjaTrader open",
-		"or NinjaTrader.Custom.dll still holds the AddOn (the one-time move is owed), the catch-up runs as before",
+		"so it reads the placed AddOn file",
+		"A build id written inside the file is not enough, because a damaged copy can still carry it.",
+		"only when that file is proven loaded by NinjaTrader",
+		"its sha256 is one the updater recorded when the AddOn last answered with that build while those exact bytes were placed (data/updater/addon-proof.jsonl)",
+		"and NinjaTrader is not running",
+		"the updater log says “catch-up not owed”, names both ids and the proof, and the update does not need NinjaTrader open",
+		"no proof yet, NinjaTrader.Custom.dll still holding the AddOn (the one-time move is owed), NinjaTrader running with its AddOn not linked",
 		"an OLDER build is refused and the AddOn is left alone",
 		"catchup-*.json in data/updater/jobs", "built_by",
-		"when the release’s AddOn source differs from the install’s but the placed file already holds the release’s build id, nothing is built",
-		"the install that brings it is still run by the old updater")
+		"the release must have a NEW AddOn build id",
+		"A release whose AddOn source changed while its build id stayed the same is always built",
+		"The catch-up after that install runs in the NEW updater",
+		"Only when that swap is refused does the old updater run the catch-up itself, with its old rule",
+		"a newly built AddOn has no reconnect proof until you start NinjaTrader")
 	guideMustNotSay(t, "an EQUAL one is rebuilt and re-placed", "so it does not skip",
 		"a build that is not newer than the running or placed one is refused",
-		"nothing touches the AddOn again")
+		"nothing touches the AddOn again",
+		"When that id is the installed release’s build, nothing is owed",
+		"the install that brings it is still run by the old updater",
+		"the build stops with one line that names it)")
 }
 
 // The AddOn build runs UNDER the maintenance hold: a build that fails has installed and

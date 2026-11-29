@@ -740,11 +740,15 @@ func (w *Worker) stepNT8(ctx context.Context, j updaterjob.Job) stepResult {
 		}
 		if d.Absent {
 			ev["absent"] = "true"
-			// decideNT8Absent skips a changed C# only when the placed DLL already
-			// embeds the manifest's build (placedAddonIsBuild): name that id.
-			if d.Decision == updaterjob.NT8Skipped && d.CSUnchanged != nil && !*d.CSUnchanged {
-				ev["placed_build_id"] = orNA(d.ManifestBuildID)
-				ev["not_rebuilt"] = "the placed AddOn already embeds the release's build"
+			// What decideNT8Absent READ from the placed DLL (only when it read it),
+			// and the proof when that skipped the build — never inferred.
+			if d.PlacedSha256 != "" {
+				ev["placed_build_id"] = orNA(d.PlacedBuildID)
+				ev["placed_sha256"] = d.PlacedSha256
+			}
+			if d.PlacedProof != "" {
+				ev["placed_proof"] = d.PlacedProof
+				ev["not_rebuilt"] = "the placed AddOn is the release's build, proven loaded"
 			}
 		}
 		if d.F5Owed {

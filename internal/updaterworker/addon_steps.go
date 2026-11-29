@@ -229,6 +229,10 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 	}
 	deferred := false
 	recoveryNeeded := false
+	// failedBackup is the backup a FAILED addonbuild.Place already made (it moved
+	// the old DLL there before the copy failed): recorded with the failure edge so
+	// the revert moves the old DLL back (review P3-4).
+	failedBackup := ""
 	backupDir, err := func() (string, error) {
 		if j.Addon == nil || j.Addon.DllPath == "" || j.Addon.Sha256 == "" {
 			return "", errors.New("addon_place without a built DLL")
@@ -316,6 +320,10 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 		}
 		b, err := addonbuild.Place(cfg, j.Addon.DllPath, j.Addon.Sha256, j.JobID)
 		if err != nil {
+			if b != "" {
+				failedBackup = b
+				ev["backup_dir"] = b
+			}
 			return "", fmt.Errorf("addon place: %w", err)
 		}
 		ev["backup_dir"] = b
@@ -346,6 +354,14 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 			res.failTo, res.reason = updaterjob.StateRecoveryNeeded, "the AddOn place failed and the unverified DLL was moved aside: "+clipText(err.Error())
 		} else {
 			res.failTo, res.reason = updaterjob.StateRevertedClean, "the AddOn place failed: "+clipText(err.Error())
+		}
+		if failedBackup != "" {
+			res.failSet = func(k *updaterjob.Job) {
+				if k.Addon == nil {
+					k.Addon = &updaterjob.AddonState{}
+				}
+				k.Addon.BackupDir = failedBackup
+			}
 		}
 		return res
 	}
@@ -695,6 +711,7 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 		wantBuild = j.NT8.ManifestBuildID
 	}
 	oldSeq := j.Addon.OldAcceptSeq
+	var acked *AckView // the ack that proved the reconnect
 	err := func() error {
 		deadline := w.host.Now().Add(nt8ReconnectWait)
 		for {
@@ -705,6 +722,7 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 			if a := m.AddonAck; a != nil {
 				ev["acked_build_id"], ev["acked_accept_seq"] = a.BuildID, strconv.FormatUint(a.AcceptSeq, 10)
 				if a.AcceptSeq > oldSeq && wantBuild != "" && a.BuildID == wantBuild {
+					acked = a
 					return nil
 				}
 			}
@@ -719,7 +737,11 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 	res := stepResult{receipts: []Receipt{w.receipt("addon_reconnect", start, ev, err)}, err: err}
 	if err != nil {
 		res.failTo, res.reason = updaterjob.StateRollingBack, "the AddOn reconnect timed out: "+clipText(err.Error())
+		return res
 	}
+	// The reconnect acked the expected build on a NEW connection: offer that ack as
+	// proof for the placed file (recorded only when the file embeds that build).
+	w.noteAddonAck(acked, "job "+j.JobID+" addon_reconnect")
 	return res
 }
 

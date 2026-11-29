@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,13 +21,19 @@ import (
 	"testing"
 )
 
-// addonSourceSnapshot pairs the recorded sha256 over ninjascript/*.cs with the
-// VL_BUILD_ID the snapshot was taken at. Bumping the AddOn means BOTH the C#
-// VL_BUILD_ID and these two constants move together.
-const (
-	addonSourceSnapshotBuild = "2026-10-22-d"
-	addonSourceSnapshotSHA   = "c8f71a6556634b8803a168d4563d968d867f56ef34547ac9718a5c4f4b266a8c"
-)
+// addonSourceSnapshots is the APPEND-ONLY list of (VL_BUILD_ID, sha256 over
+// ninjascript/*.cs) pairs, oldest first; the LAST pair is the source as it is now.
+// Bumping the AddOn means: bump VL_BUILD_ID in VLTraderTCPClient.cs and APPEND one
+// pair {new id, new sha}. A build id appears once, so moving the sha under the same
+// id by appending is red (fix/addon-builder-nt8-819-1125 review P1-2: the updater's
+// "the placed AddOn is already the release's build" reads the id, and the install
+// path trusts a build id only when it moved). Editing a recorded pair in place is a
+// change to a value that is already on record: no test can see it, a reviewer must.
+type addonSourceSnapshot struct{ build, sha string }
+
+var addonSourceSnapshots = []addonSourceSnapshot{
+	{build: "2026-10-22-d", sha: "c8f71a6556634b8803a168d4563d968d867f56ef34547ac9718a5c4f4b266a8c"},
+}
 
 const addonSourceDir = "../ninjascript"
 
@@ -64,26 +71,74 @@ func addonBuildIDFromSource() string {
 	return m[1]
 }
 
-// TestAddonSourceSnapshotTracksBuildID — a recorded sha256 of ninjascript/*.cs
-// paired with VL_BUILD_ID. If the .cs text changes without the build id moving,
-// FAIL and tell the author to bump VL_BUILD_ID; if the build id DID move, FAIL
-// and tell the author to record the new sha. Mutant: change a .cs comment
-// without bumping → RED.
+// checkAddonSourceSnapshot is the rule over the list: build ids and shas are each
+// unique; the current source (sum, id) must be the LAST pair; a source that moved while
+// VL_BUILD_ID names an already-recorded build is "bump VL_BUILD_ID", and a new id is
+// "append the pair".
+func checkAddonSourceSnapshot(sum, id string, hist []addonSourceSnapshot) error {
+	if len(hist) == 0 {
+		return fmt.Errorf("no recorded AddOn source snapshot")
+	}
+	ids, shas := map[string]bool{}, map[string]bool{}
+	for _, p := range hist {
+		if ids[p.build] {
+			return fmt.Errorf("build id %q is recorded twice — a build id names exactly one AddOn source: bump VL_BUILD_ID instead of recording a second sha for %q", p.build, p.build)
+		}
+		if shas[p.sha] {
+			return fmt.Errorf("sha %s is recorded twice", p.sha)
+		}
+		ids[p.build], shas[p.sha] = true, true
+	}
+	last := hist[len(hist)-1]
+	if sum == last.sha && id == last.build {
+		return nil // the AddOn source is exactly the last snapshot
+	}
+	for _, p := range hist {
+		if p.build == id {
+			return fmt.Errorf("ninjascript/*.cs changed (sha %s) but VL_BUILD_ID is still %q, recorded with sha %s — bump VL_BUILD_ID in VLTraderTCPClient.cs and APPEND {%q-new, %s}", sum, id, p.sha, id, sum)
+		}
+	}
+	return fmt.Errorf("ninjascript/*.cs changed and VL_BUILD_ID moved to %q — APPEND {build: %q, sha: %q} to addonSourceSnapshots (never edit a recorded pair)", id, id, sum)
+}
+
+// TestAddonSourceSnapshotTracksBuildID — the current ninjascript/*.cs sha256 paired
+// with VL_BUILD_ID must be the last recorded pair. Mutant: change a .cs comment
+// without bumping → RED; change it and append a pair with the SAME id → RED.
 func TestAddonSourceSnapshotTracksBuildID(t *testing.T) {
 	sum, err := addonSourceFilesSHA256()
 	if err != nil {
 		t.Fatalf("cannot hash ninjascript/*.cs: %v", err)
 	}
-	if sum == addonSourceSnapshotSHA {
-		return // the AddOn source is exactly the snapshot
+	if err := checkAddonSourceSnapshot(sum, addonBuildIDFromSource(), addonSourceSnapshots); err != nil {
+		t.Fatal(err)
 	}
-	id := addonBuildIDFromSource()
-	if id == addonSourceSnapshotBuild {
-		t.Fatalf("ninjascript/*.cs changed but VL_BUILD_ID is still %q — bump VL_BUILD_ID in VLTraderTCPClient.cs (and update addonSourceSnapshotSHA to %s)",
-			id, sum)
+}
+
+// TestAddonSourceSnapshotRuleRefusesAMovedShaWithoutABump pins the rule itself on
+// synthetic pairs, so it is red without touching the real source.
+func TestAddonSourceSnapshotRuleRefusesAMovedShaWithoutABump(t *testing.T) {
+	a1 := addonSourceSnapshot{"2026-10-22-d", "s1"}
+	a2 := addonSourceSnapshot{"2026-10-22-d", "s2"} // the same id, a new sha
+	b2 := addonSourceSnapshot{"2026-11-28-a", "s2"}
+	for _, c := range []struct {
+		name    string
+		sum, id string
+		hist    []addonSourceSnapshot
+		ok      bool
+	}{
+		{"unchanged", "s1", a1.build, []addonSourceSnapshot{a1}, true},
+		{"source moved, id not bumped, list untouched", "s2", a1.build, []addonSourceSnapshot{a1}, false},
+		{"source moved, id not bumped, a pair appended with the same id", "s2", a1.build, []addonSourceSnapshot{a1, a2}, false},
+		{"source moved, id bumped, pair appended", "s2", b2.build, []addonSourceSnapshot{a1, b2}, true},
+		{"source moved, id bumped, pair not appended", "s2", b2.build, []addonSourceSnapshot{a1}, false},
+		{"source back to an older snapshot under the new id", "s1", b2.build, []addonSourceSnapshot{a1, b2}, false},
+		{"the same sha recorded twice", "s2", b2.build, []addonSourceSnapshot{{"2026-10-01-a", "s2"}, b2}, false},
+	} {
+		err := checkAddonSourceSnapshot(c.sum, c.id, c.hist)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err %v, want ok=%v", c.name, err, c.ok)
+		}
 	}
-	t.Fatalf("ninjascript/*.cs changed and VL_BUILD_ID moved to %q — record it: addonSourceSnapshotBuild=%q and addonSourceSnapshotSHA=%s",
-		id, id, sum)
 }
 
 // TestAddonSourceForbidsRFormatOnIntegralFields — m373 P0: e.Filled is an int,

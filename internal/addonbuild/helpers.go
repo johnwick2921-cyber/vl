@@ -154,6 +154,10 @@ func BuildIDFromDLL(path string) (string, error) {
 	return buildIDFromBytes(b)
 }
 
+// BuildIDFromBytes is BuildIDFromDLL over bytes already read, so a caller that also
+// hashes the file reads it ONCE (the id and the sha256 then describe the same bytes).
+func BuildIDFromBytes(b []byte) (string, error) { return buildIDFromBytes(b) }
+
 // buildIDFromBytes first scans for the anchored VL_BUILD_ID= marker (m387) and
 // returns that id when exactly one distinct anchored id is found; otherwise it
 // falls back to the raw ASCII / UTF-16LE even/odd scan that returns the ONE

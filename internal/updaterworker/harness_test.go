@@ -467,7 +467,9 @@ func (b *box) expectedAddonBuild() string {
 // fakeAddonDLLText renders a fake compiled DLL whose bytes embed exactly ONE
 // build id (ASCII), the shape addonbuild.BuildIDFromDLL scans.
 func fakeAddonDLLText(id string) string {
-	return "fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n"
+	// A PE image with a CLR header (fakePEImage), so a placed fake build passes the
+	// placed-AddOn proof's shape check like a real compiled DLL.
+	return string(fakePEImage([]byte("fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n")))
 }
 
 // fakeRunWin plays powershell.exe, dotnet.exe and tasklist.exe on Linux

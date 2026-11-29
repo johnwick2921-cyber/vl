@@ -215,6 +215,14 @@ type NT8Decision struct {
 	// is closed, so there is nobody to F5 now.
 	Absent bool `json:"absent,omitempty"`
 	F5Owed bool `json:"f5_owed,omitempty"`
+	// PlacedBuildID and PlacedSha256 are what the nt8_absent decision READ from
+	// bin\Custom\VL.AddOn.dll (its embedded build id and the sha256 of the same
+	// bytes) when it checked whether the placed AddOn is already the release's
+	// proven build; empty when the file was not read (never inferred).
+	// PlacedProof names the proof that skipped the build ("" when not skipped).
+	PlacedBuildID string `json:"placed_build_id,omitempty"`
+	PlacedSha256  string `json:"placed_sha256,omitempty"`
+	PlacedProof   string `json:"placed_proof,omitempty"`
 }
 
 // AddonState persists the one-click AddOn flow's inputs across its steps, so a
