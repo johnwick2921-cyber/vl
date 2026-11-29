@@ -178,6 +178,21 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 		out = NT8ExitResult{Applied: true, Closed: closed, Position: row, Quantity: in.Quantity, RealizedPnL: pnl}
 		return nil
 	})
+	// Trade alerts (2026-11-28): announced only once the transaction COMMITTED
+	// and the receipt was applied — a pending, refused, replayed or rolled-back
+	// receipt is not a fill change of the row.
+	if err == nil && out.Applied {
+		kind, after := PositionReduced, out.Position.Quantity
+		if out.Closed {
+			kind, after = PositionClosed, 0
+		}
+		s.emit(PositionEvent{Kind: kind, PositionID: out.Position.ID, TraderID: out.Position.TraderID,
+			Qty: out.Quantity, Price: in.Price, QtyAfter: after, LegPnL: pnlPtr(out.RealizedPnL),
+			BrokerReason: in.Reason, Writer: "ApplyNT8Exit", AtMs: in.ExitMs,
+			// the transaction above reduced / closed the row AND stamped
+			// pnl_corrected on a close: nothing left to wait for.
+			Settled: true})
+	}
 	return out, err
 }
 

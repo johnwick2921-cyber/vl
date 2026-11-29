@@ -40,7 +40,7 @@ func (w *Worker) decideNT8(ctx context.Context, j updaterjob.Job) updaterjob.NT8
 	// applies again, never grandfathered.
 	if j.DrainPath == drainPathNT8Absent {
 		if b, _ := w.absentGate(ctx, j); b == "" {
-			return w.decideNT8Absent(j)
+			return w.decideNT8Absent(ctx, j)
 		}
 	}
 	d := updaterjob.NT8Decision{Decision: updaterjob.NT8Updated}
@@ -114,10 +114,26 @@ func (w *Worker) decideNT8(ctx context.Context, j updaterjob.Job) updaterjob.NT8
 // content:
 //
 //   - C# unchanged → nt8_skipped, as today;
-//   - C# differs → nt8_updated: the AddOn is BUILT and PLACED, the restart is
-//     skipped (nothing to restart), and the job completes — nothing is owed.
-//     A build failure here is reverted_clean, as on the open path.
-func (w *Worker) decideNT8Absent(j updaterjob.Job) updaterjob.NT8Decision {
+//   - C# differs, the release BUMPED the build id (the old install's own
+//     VL_BUILD_ID is valid and differs from the signed manifest's addon.build_id —
+//     the rule decideNT8's alreadyCompiled and the #206 fold in runner.go use: an
+//     id the release did not bump cannot tell the old C# from the new), and the
+//     PLACED bin\Custom\VL.AddOn.dll is PROVEN to be the manifest's build
+//     (placedAddonProven, addon_proof.go: the embedded id, a PE file with a CLR
+//     header, a sha256 matching a proof for those exact bytes — an AddOn ack of
+//     that build received after NinjaTrader was seen closed with them placed —
+//     made under the NinjaTrader version read now, no one-time move owed,
+//     NinjaTrader not running) → nt8_skipped: nothing is built or placed (owner
+//     order 2026-11-28). Logged with both ids and the proof; the nt8 receipt
+//     names placed_build_id, placed_sha256 (both as READ) and placed_proof —
+//     also after a crash or restart before the nt8 step: they are written with
+//     the decision as the nt8_decision receipt's evidence (advance), and the nt8
+//     step reads them back from it;
+//   - C# differs otherwise (an unbumped id, no proof, any failed read) →
+//     nt8_updated: the AddOn is BUILT and PLACED, the restart is skipped (nothing
+//     to restart), and the job completes — nothing is owed. A build failure here
+//     is reverted_clean, as on the open path.
+func (w *Worker) decideNT8Absent(ctx context.Context, j updaterjob.Job) updaterjob.NT8Decision {
 	d := updaterjob.NT8Decision{Decision: updaterjob.NT8Skipped, Absent: true}
 	reasons := []string{}
 	why := func(format string, a ...any) { reasons = append(reasons, fmt.Sprintf(format, a...)) }
@@ -144,6 +160,28 @@ func (w *Worker) decideNT8Absent(j updaterjob.Job) updaterjob.NT8Decision {
 	}
 	if len(reasons) == 0 {
 		return d // skipped: unchanged, nothing to build
+	}
+	// The ONLY reason is the C# difference (the release re-verified, the install
+	// hashed) AND the release bumped the build id: when the placed DLL is the
+	// manifest's build, proven, there is nothing to build either. Any other
+	// reason, an unbumped id, or any other placed state builds as before.
+	if err == nil && len(reasons) == 1 && d.CSUnchanged != nil && !*d.CSUnchanged {
+		old := w.oldInstallBuildID()
+		bumped := validBuildID(old) && validBuildID(f.AddonBuildID) && old != f.AddonBuildID
+		if bumped {
+			placed, proof, ok, why, _ := w.placedAddonProven(ctx, f.AddonBuildID, "job "+j.JobID+" nt8 decision")
+			if placed.Read {
+				d.PlacedBuildID, d.PlacedSha256 = placed.BuildID, placed.Sha256
+			}
+			if ok {
+				d.PlacedProof = proof
+				w.logf("updater: job %s: NT8 closed — the release's %s differs from the install's (build %q → %q), but the AddOn is not rebuilt: the placed AddOn embeds build %q, the release's addon.build_id is %q (%s, sha256 %s, proven: %s)", j.JobID, ninjascriptGlob, old, f.AddonBuildID, placed.BuildID, f.AddonBuildID, placed.Path, placed.Sha256, proof)
+				return d // skipped: the placed file is already the release's proven build
+			}
+			w.logf("updater: job %s: NT8 closed — the AddOn is built: the placed AddOn is not the release's proven build %q: %s", j.JobID, f.AddonBuildID, why)
+		} else {
+			w.logf("updater: job %s: NT8 closed — the AddOn is built: the release's %s differs but its build id %q was not bumped from the install's %q, so the id cannot tell the two sources apart", j.JobID, ninjascriptGlob, f.AddonBuildID, old)
+		}
 	}
 	// NT8 is closed, so there is nobody to ack — but the AddOn can still be
 	// built and placed now. Route to addon_built; a build refusal ends

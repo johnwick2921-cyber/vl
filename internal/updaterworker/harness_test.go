@@ -82,6 +82,8 @@ type box struct {
 	releaseRoot                    string // VL_RELEASE_DIR (the root b.relDir and the verified running release live under)
 	runningReleaseBuild            string // the build id the VERIFIED running release declares (m355 catch-up source)
 	nt8docs                        string // fake Documents/NinjaTrader 8 (bin/Custom), for the one-click AddOn seam
+	nt8Ver                         string // the NinjaTrader program version the worker reads (the nt8Version seam; boxNT8Version by default)
+	nt8VerErr                      error  // when set, the NinjaTrader version cannot be read
 
 	binName    string // the install binary basename (vl-bin or vl-bin — R5 removes the vl form)
 	relBinName string // the release dir's binary basename (defaults to binName)
@@ -196,6 +198,10 @@ type box struct {
 	friendRestartErr    map[string]error  // name → restart error (consumed once)
 	friendBootErr       map[string]error  // name → boot check error (consumed once)
 	friendNotifications []string          // every Notify text, in order
+
+	// addonConnectedAt is when Start-Process brought the AddOn's connection up
+	// (zero: not tracked); the ack's 5 s tick never predates it.
+	addonConnectedAt time.Time
 }
 
 // rig is one worker on one box.
@@ -331,6 +337,9 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 		refuseBoot:   map[string]bool{}, watchFail: map[string]bool{},
 	}
 	b.data = filepath.Join(b.inst, "data")
+	// review P1-A: every job file this rig leaves behind must read under Release 1's
+	// strict reader (runs before the root's removal: cleanups run last-in first-out).
+	t.Cleanup(func() { checkRelease1ReadsJobFiles(t, b.data) })
 	// m355: the release root is configured NOW (the one resolver), so the
 	// catch-up can resolve the VERIFIED installed release the same way the
 	// worker does on the box (<VL_RELEASE_DIR>/<running revision>).
@@ -449,7 +458,24 @@ func (r *rig) newWorker() *Worker {
 		r.t.Fatal(err)
 	}
 	w.runWin = r.box.fakeRunWin
+	w.nt8Version = r.box.readNT8Version
 	return w
+}
+
+// boxNT8Version is the NinjaTrader program version a rig box runs unless a test changes it.
+const boxNT8Version = "8.1.9.1"
+
+// readNT8Version plays the NinjaTrader.Core.dll FileVersion read (the nt8Version seam).
+func (b *box) readNT8Version() (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nt8VerErr != nil {
+		return "", b.nt8VerErr
+	}
+	if b.nt8Ver == "" {
+		return boxNT8Version, nil
+	}
+	return b.nt8Ver, nil
 }
 
 // expectedAddonBuild is the build id the box's build step produces (m357 A:
@@ -467,7 +493,9 @@ func (b *box) expectedAddonBuild() string {
 // fakeAddonDLLText renders a fake compiled DLL whose bytes embed exactly ONE
 // build id (ASCII), the shape addonbuild.BuildIDFromDLL scans.
 func fakeAddonDLLText(id string) string {
-	return "fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n"
+	// A PE image with a CLR header (fakePEImage), so a placed fake build passes the
+	// placed-AddOn proof's shape check like a real compiled DLL.
+	return string(fakePEImage([]byte("fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n")))
 }
 
 // fakeRunWin plays powershell.exe, dotnet.exe and tasklist.exe on Linux
@@ -592,6 +620,7 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 				b.addonBuildBeforeRestart = b.addonBuild
 				if !b.noReconnect {
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 					if !b.reconnectOldBuild {
 						target := b.manifestBuild
 						if b.catchupBuild != "" {
@@ -609,6 +638,7 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 				if !b.noRollbackReconnect && !b.reconnectSameSeq {
 					b.addonSeq++
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 				}
 			}
 			b.mu.Unlock()
@@ -1250,14 +1280,20 @@ func (b *box) serveApp(w http.ResponseWriter, r *http.Request) {
 func (b *box) ack() *AckView {
 	b.mu.Lock()
 	connected, build, stale, ackJob, lag, wall, seq := b.addonConnected, b.addonBuild, b.ackStale, b.ackJob, b.ackLag, b.wallStep, b.addonSeq
-	down := b.addonDownSince
+	down, connectedAt := b.addonDownSince, b.addonConnectedAt
 	b.mu.Unlock()
 	if !connected || down > 0 {
 		return nil
 	}
 	st := store.ReadMaintenanceHold(b.data)
 	now := b.clock.Now().UTC()
-	recv := now.Truncate(5 * time.Second).Add(-lag)
+	// The 5 s tick never predates the connection it rides (a connection Start-Process
+	// just brought up has not acked before it existed); ackLag still ages it.
+	tick := now.Truncate(5 * time.Second)
+	if tick.Before(connectedAt) {
+		tick = connectedAt.UTC()
+	}
+	recv := tick.Add(-lag)
 	// wallStep shifts ONLY the rendered wall time (the thing the old code
 	// compared); AgeMs keeps measuring the monotonic age of the SAME ack.
 	a := &AckView{Received: recv.Add(wall).Format(time.RFC3339Nano), AgeMs: now.Sub(recv).Milliseconds(), BuildID: build, AcceptSeq: seq}

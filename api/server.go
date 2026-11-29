@@ -408,6 +408,12 @@ Both fields are required. After saving, the user must send /start in Telegram to
 				s.routeWithSchema(protected, "DELETE", "/telegram/binding", "Unbind Telegram account",
 					`No body needed. Clears the Telegram chat_id binding so the user can re-bind with /start.`,
 					s.handleUnbindTelegram)
+				s.routeWithSchema(protected, "GET", "/telegram/trade-alerts", "Get the per-trader Telegram trade alert switches",
+					`Returns: {"env_enabled":<bool, false when TRADE_ALERTS=off>,"env_var":"TRADE_ALERTS","traders":[{"trader_id":"<id>","name":"<string>","enabled":<bool, default true>}]}`,
+					s.handleGetTradeAlerts)
+				s.routeWithSchema(protected, "POST", "/telegram/trade-alerts", "Turn one trader's Telegram trade alerts on or off",
+					`Body: {"trader_id":"<EXACT id from GET /api/traders>","enabled":<bool>}`,
+					s.handleSetTradeAlert)
 			}
 
 			// Strategy management

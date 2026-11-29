@@ -215,6 +215,21 @@ type NT8Decision struct {
 	// is closed, so there is nobody to F5 now.
 	Absent bool `json:"absent,omitempty"`
 	F5Owed bool `json:"f5_owed,omitempty"`
+	// PlacedBuildID and PlacedSha256 are what the nt8_absent decision READ from
+	// bin\Custom\VL.AddOn.dll (its embedded build id and the sha256 of the same
+	// bytes) when it checked whether the placed AddOn is already the release's
+	// proven build; empty when the file was not read (never inferred).
+	// PlacedProof names the proof that skipped the build ("" when not skipped).
+	//
+	// NEVER PERSISTED (json:"-", review P1-A): Release 1 (c6f9c0663) reads job
+	// files with a strict decoder, so a key it does not know makes every job file
+	// carrying it "corrupt" to it — after a rollback its start sweep fails on a
+	// non-terminal job (Updates dead) and its bot 404s the job. These values reach
+	// the job file ONLY as the nt8 receipt's evidence (a free-form map in every
+	// release). release1schema and TestRelease1* pin it.
+	PlacedBuildID string `json:"-"`
+	PlacedSha256  string `json:"-"`
+	PlacedProof   string `json:"-"`
 }
 
 // AddonState persists the one-click AddOn flow's inputs across its steps, so a

@@ -14,4 +14,10 @@ import "vl/store"
 // only on the owner's box.
 //
 // It returns the delivery outcome (m442 N4) so ownerpush can retry a failure.
+//
+// Trade alerts (2026-11-28) are NOT sent through here: a position opened /
+// added to / partly closed / closed goes through NotifyOwnerTrade
+// (trade_alerts.go) from internal/tradealert, a separate channel with its own
+// queue, worker and budget, so a trade message never takes an ops slot and
+// never delays an ops P0.
 func NotifyOwner(st *store.Store, text string) error { return SendOwnerText(st, text) }

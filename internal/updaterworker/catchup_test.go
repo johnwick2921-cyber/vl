@@ -158,7 +158,7 @@ func TestCatchupRebuildsAndRestartsWhenStale(t *testing.T) {
 // new DLL loads the next time NinjaTrader starts.
 func TestCatchupBuildAndPlaceOnlyWhenNT8Closed(t *testing.T) {
 	r := newRig(t, withStaleAddon())
-	r.set(func() { r.addonConnected = false }) // NT8 closed: no hello
+	r.set(func() { r.addonConnected = false; r.nt8Running = false }) // NT8 closed: no hello, no process
 	starts := startCount(r)
 	started, j := r.runCatchup(t)
 	r.noViolations(t)

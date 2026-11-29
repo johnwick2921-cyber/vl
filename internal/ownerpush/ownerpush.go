@@ -45,6 +45,12 @@
 //     many alerts failed, how many were withdrawn as no longer current.
 //   - no secrets: text is scrubbed of long token-like runs and key=value
 //     credentials, and capped at maxTextRunes.
+//
+// TRADE messages are not ops alerts and never ride this channel (2026-11-28):
+// a position opened / added to / partly closed / closed is announced by
+// internal/tradealert, which has its own queue, worker and budget
+// (<=200/hour), so trade traffic can neither use up the budgets above nor
+// sit in this queue ahead of a P0. It reuses only Scrub and ErrNotBound.
 package ownerpush
 
 import (
