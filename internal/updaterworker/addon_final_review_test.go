@@ -450,3 +450,29 @@ func TestCatchupClosedPlaceRecordsAClosureForTheNewBytes(t *testing.T) {
 		t.Fatalf("the latest closure %+v, want sha256 %s from job %s addon_place", last, j.Addon.Sha256, j.JobID)
 	}
 }
+
+// (CH4, re-killed after P3-1) The placed-by-a-job rule acts only when the proof is ALL that
+// is missing: with the bytes exactly what a complete job placed under this NinjaTrader
+// version but the proof records unreadable (the version WAS read), the catch-up is owed.
+// (Before P3-1 the NT8-running case killed this mutant; now an NT8-running check reads no
+// version, so the version guard alone would keep the rule off there.)
+func TestPlacedByAJobDoesNotHideAnUnreadableProofFile(t *testing.T) {
+	r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
+	logs := captureLog(r)
+	writePEDLL(t, placedDLL(r), "2026-09-01-a", "")
+	r.set(func() { r.addonConnected = false; r.nt8Running = false })
+	started, j := r.runCatchup(t)
+	if !started || j.State != updaterjob.StateComplete {
+		t.Fatalf("first catch-up: started %v, %s (error %q)", started, j.State, j.Error)
+	}
+	if err := os.MkdirAll(proofFile(r), 0o700); err != nil { // a proof file that cannot be read
+		t.Fatal(err)
+	}
+	r.clock.Advance(time.Minute)
+	if started, _ := r.runCatchup(t); !started {
+		t.Fatalf("the proof records cannot be read: want owed, never placed by job %s\n%s", j.JobID, logs())
+	}
+	if !strings.Contains(logs(), "the proof records cannot be read") {
+		t.Fatalf("the owed line does not name the unreadable proof file:\n%s", logs())
+	}
+}

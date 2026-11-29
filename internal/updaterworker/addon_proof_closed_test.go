@@ -401,6 +401,8 @@ func TestJobPlacedTheseNeedsACompleteJobOfTheBuildThatPlacedTheBytes(t *testing.
 		{"other bytes", mk(updaterjob.StateComplete, "s2", boxNewBuild, okPlace)},
 		{"another build", mk(updaterjob.StateComplete, "s1", boxOldBuild, okPlace)},
 		{"place skipped", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"skipped": "boot_verified"}})},
+		// the skipped clause on its own (a skipped place never records a version today; M5)
+		{"place skipped, with this version", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"skipped": "boot_verified", "nt8_version": boxNT8Version}})},
 		{"place failed", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: false})},
 		// final review P3-1: placed under another NinjaTrader version, or by a job that recorded none
 		{"placed under another NinjaTrader version", mk(updaterjob.StateComplete, "s1", boxNewBuild, Receipt{Step: "addon_place", OK: true, Evidence: map[string]string{"backup_dir": "b", "nt8_version": "8.1.9.0"}})},
