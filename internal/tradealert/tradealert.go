@@ -166,7 +166,7 @@ func New(cfg Config) *Notifier {
 	if cfg.SendTimeout <= 0 {
 		cfg.SendTimeout = SendTimeoutDefault
 	}
-	if cfg.ComposeDelay < 0 {
+	if cfg.ComposeDelay < 0 { // 0 = compose at once (tests); production passes ComposeDelayDefault
 		cfg.ComposeDelay = 0
 	}
 	if cfg.Now == nil {
@@ -544,7 +544,7 @@ func Wire(st *store.Store, send Sender) *Notifier {
 	if def != nil || st == nil || send == nil {
 		return def
 	}
-	def = New(Config{Store: st, Send: send})
+	def = New(Config{Store: st, Send: send, ComposeDelay: ComposeDelayDefault})
 	st.Position().SetEventSink(def.Enqueue)
 	return def
 }
