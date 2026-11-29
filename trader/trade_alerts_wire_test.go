@@ -83,7 +83,8 @@ func TestTradeAlertProductionFillAndExitNeverWaitOnTelegram(t *testing.T) {
 		d := time.Since(start)
 		t.Logf("%s returned in %s", what, d)
 		if d > wireWriteBudget {
-			t.Fatalf("%s took %s with the trade-alert sender wedged and its queue full (budget %s) — the trading path waited on Telegram", what, d, wireWriteBudget)
+			// Errorf, not Fatalf: every write is timed and reported, not just the first
+			t.Errorf("%s took %s with the trade-alert sender wedged and its queue full (budget %s) — the trading path waited on Telegram", what, d, wireWriteBudget)
 		}
 	}
 

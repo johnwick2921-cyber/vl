@@ -133,7 +133,8 @@ func timed(t *testing.T, what string, f func()) {
 	d := time.Since(start)
 	t.Logf("%s returned in %s", what, d)
 	if d > writeBudget {
-		t.Fatalf("%s took %s with the trade-alert sender wedged and its queue full (budget %s) — the close path waited on Telegram", what, d, writeBudget)
+		// Errorf, not Fatalf: every write is timed and reported, not just the first
+		t.Errorf("%s took %s with the trade-alert sender wedged and its queue full (budget %s) — the close path waited on Telegram", what, d, writeBudget)
 	}
 }
 
