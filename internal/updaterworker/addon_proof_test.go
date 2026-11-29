@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"vl/internal/updaterjob"
 )
@@ -20,9 +21,10 @@ import (
 // on an id STRING found in the placed file (addonbuild.BuildIDFromDLL is a byte scan). A
 // truncated or corrupt file that still carries the id was read as the release's build, and
 // since NinjaTrader cannot load it there is never an ack again: the skip held forever. Now
-// the skip needs the placed file PROVEN loaded: its sha256 equals a sha256 recorded when an
-// AddOn ack with that build arrived while that exact file was placed (or a completed past
-// job placed those bytes and proved the reconnect), it is a PE file with a CLR header, and
+// the skip needs the placed file PROVEN: its sha256 equals a sha256 recorded when an
+// AddOn ack with that build was received after NinjaTrader was seen closed with that exact
+// file placed (round 3, P2-B: addon_proof_closed_test.go), or a completed past job placed
+// those bytes and proved the reconnect; it is a PE file with a CLR header, and
 // NinjaTrader is not running. Anything else: owed, as before. And the install's NT8-closed
 // skip never trusts an id the release did not bump (same id, changed C#).
 //
@@ -138,11 +140,20 @@ func writeProofRecord(t *testing.T, r *rig, id string) {
 	}
 }
 
-// proveByAck runs the production catch-up check WITH an ack naming build id while the
-// placed file is the PE DLL for id: the check is not owed (NT8 runs the release's build)
-// and the ack is recorded as proof for the placed file's sha256.
+// proveByAck plays the life the proof needs, through the production catch-up check
+// (catchupStatus, the call maybeStartCatchup makes): first NinjaTrader CLOSED with no
+// ack while the placed file holds these bytes (the check records that closure for the
+// file's sha256 — review P2-B), then, a minute later, NinjaTrader started and its AddOn
+// acking build id: the check is not owed (NT8 runs the release's build) and the ack —
+// received after the observed closure, so from an NT8 that started on these bytes — is
+// recorded as proof for the placed file's sha256.
 func proveByAck(t *testing.T, r *rig, id string) {
 	t.Helper()
+	r.set(func() { r.addonConnected = false; r.nt8Running = false })
+	if _, err := r.w.catchupStatus(t.Context()); err != nil {
+		t.Fatalf("catch-up check with NT8 closed: %v", err)
+	}
+	r.clock.Advance(time.Minute)
 	r.set(func() { r.addonConnected = true; r.addonBuild = id; r.nt8Running = true })
 	if started, j := r.runCatchup(t); started {
 		t.Fatalf("NT8 runs the release's build %q: no catch-up is owed (started %s, %s)", id, j.JobID, j.State)
@@ -199,7 +210,7 @@ func TestProofAckRecordsThePlacedFileAndTheNoAckSkipUsesIt(t *testing.T) {
 	r.set(func() { r.addonConnected = false; r.nt8Running = false })
 	builds := builderRuns(r)
 	if started, j := r.runCatchup(t); started {
-		t.Fatalf("the placed file was proven loaded (sha %s): no catch-up is owed, got %s (%s)\n%s", sum, j.JobID, j.State, logs())
+		t.Fatalf("the placed file was proven (sha %s): no catch-up is owed, got %s (%s)\n%s", sum, j.JobID, j.State, logs())
 	}
 	if builds() != 0 {
 		t.Fatal("a builder ran")
@@ -489,22 +500,23 @@ func TestProofNoAckDocumentsFolderUnresolvedIsOwed(t *testing.T) {
 	owedLine(t, logs(), "the NinjaTrader Documents folder is not resolved")
 }
 
-// (15) A proof file that does not parse is a read error: owed (fail closed), and no
-// record is appended over it by a later ack.
+// (15) A proof file that cannot be READ (here a directory where the file should be) is
+// owed (fail closed). A line that does not parse is not a read error: it is skipped with
+// a WARN (TestProofTornOrUnknownProofLinesAreSkippedWithAWarning).
 func TestProofNoAckUnreadableProofFileIsOwed(t *testing.T) {
 	r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
 	logs := captureLog(r)
 	writePEDLL(t, placedDLL(r), boxOldBuild, "")
 	proveByAck(t, r, boxOldBuild)
-	f, err := os.OpenFile(proofFile(r), os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := os.Rename(proofFile(r), proofFile(r)+".aside"); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString("{not json\n")
-	_ = f.Close()
+	if err := os.Mkdir(proofFile(r), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	r.set(func() { r.addonConnected = false; r.nt8Running = false })
 	if started, _ := r.runCatchup(t); !started {
-		t.Fatalf("the proof file does not parse: want owed\n%s", logs())
+		t.Fatalf("the proof file cannot be read: want owed\n%s", logs())
 	}
 	owedLine(t, logs(), "the proof records cannot be read")
 }

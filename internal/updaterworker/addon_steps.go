@@ -206,6 +206,10 @@ func restoreMigratedSources(docsDir, jobID string) {
 	}
 }
 
+// addonPlaceDeferredRunning is the error (and job reason) of a catch-up place deferred
+// because NinjaTrader is running without an AddOn ack (review P2-B).
+const addonPlaceDeferredRunning = "NinjaTrader is running without an AddOn ack: the AddOn place is deferred — nothing was placed (the file NinjaTrader loaded stays); the catch-up is owed again at the next check"
+
 // stepAddonPlace MOVEs the old DLL out, copies the new one in, verifies its
 // sha256. Guard: a first install whose Custom.dll still holds the AddOn type is
 // refused BEFORE anything is placed — the sources are migrated out and the job
@@ -310,6 +314,25 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 		if deferred {
 			return "", nil
 		}
+		// review P2-B: a catch-up decided with NinjaTrader closed (no ack) and no
+		// one-time move owed re-checks NOW whether NinjaTrader is running. Running
+		// without an ack (opened since, its AddOn not linked), it has loaded — or is
+		// loading — the CURRENT file: placing under it would leave a file it never
+		// loaded, and a later ack from the old DLL could be taken for the new one.
+		// DEFER: nothing is placed, the job ends reverted_clean, and the catch-up is
+		// owed again at the next check. A failed read fails closed the same way.
+		catchupClosedPlace := j.Catchup && !j.CatchupNT8Open && !migrate
+		if catchupClosedPlace {
+			running, rerr := newNT8Restart(w.winSeam(), addonExe(), w.host.Sleep).isRunning(ctx)
+			if rerr != nil {
+				ev["place_deferred"] = "the NinjaTrader running check failed"
+				return "", fmt.Errorf("whether NinjaTrader is running could not be read before the place (nothing placed; the catch-up is owed again): %w", rerr)
+			}
+			if running {
+				ev["place_deferred"] = "NinjaTrader is running without an AddOn ack"
+				return "", errors.New(addonPlaceDeferredRunning)
+			}
+		}
 		// m355 rule 3 — NEVER DOWNGRADE: a catch-up does not place a build that
 		// is older than what the box runs (the ack) or loads (the placed DLL);
 		// an EQUAL one is placed. Refused here means VL.AddOn.dll is not touched.
@@ -345,6 +368,12 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 				}
 				return "", verr
 			}
+		}
+		if catchupClosedPlace {
+			// placed with NinjaTrader closed: record that closure for the new
+			// bytes (a fresh running check), so the ack of the NT8 started next
+			// can prove them. Never fails the step.
+			w.observeNT8ClosedNow(ctx, "job "+j.JobID+" addon_place")
 		}
 		return b, nil
 	}()
@@ -655,6 +684,10 @@ func (w *Worker) stepNT8Restart(ctx context.Context, j updaterjob.Job) stepResul
 			}
 			ev["migration"] = "rebuilt"
 		}
+		// review P2-B: NinjaTrader is fully exited and the placed file is final:
+		// record that closure for its bytes, so the reconnect's ack (from the NT8
+		// started next) can prove them. Never fails the step.
+		w.observeNT8ClosedNow(ctx, "job "+j.JobID+" nt8_restart")
 		if err := w.startAndVerifyNT8(ctx, r, ev); err != nil {
 			nt8Down = true
 			return err
@@ -711,10 +744,12 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 		wantBuild = j.NT8.ManifestBuildID
 	}
 	oldSeq := j.Addon.OldAcceptSeq
-	var acked *AckView // the ack that proved the reconnect
+	var acked *AckView   // the ack that proved the reconnect
+	var readAt time.Time // when it was read (the updater's clock, before the read)
 	err := func() error {
 		deadline := w.host.Now().Add(nt8ReconnectWait)
 		for {
+			readAt = w.host.Now() // BEFORE the read (noteAddonAck's receipt time errs early)
 			m, merr := w.app.Maintenance(ctx)
 			if merr != nil {
 				return fmt.Errorf("maintenance read: %w", merr)
@@ -740,8 +775,10 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 		return res
 	}
 	// The reconnect acked the expected build on a NEW connection: offer that ack as
-	// proof for the placed file (recorded only when the file embeds that build).
-	w.noteAddonAck(acked, "job "+j.JobID+" addon_reconnect")
+	// proof for the placed file (recorded only when the file embeds that build and
+	// the ack was received after NinjaTrader was seen closed with these bytes — the
+	// restart step records that moment right before it starts NinjaTrader).
+	w.noteAddonAck(acked, readAt, "job "+j.JobID+" addon_reconnect")
 	return res
 }
 

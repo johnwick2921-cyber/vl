@@ -748,7 +748,7 @@ func (w *Worker) stepNT8(ctx context.Context, j updaterjob.Job) stepResult {
 			}
 			if d.PlacedProof != "" {
 				ev["placed_proof"] = d.PlacedProof
-				ev["not_rebuilt"] = "the placed AddOn is the release's build, proven loaded"
+				ev["not_rebuilt"] = "the placed AddOn is the release's build, with a proof for these bytes"
 			}
 		}
 		if d.F5Owed {

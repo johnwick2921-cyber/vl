@@ -120,7 +120,8 @@ func (w *Worker) decideNT8(ctx context.Context, j updaterjob.Job) updaterjob.NT8
 //     id the release did not bump cannot tell the old C# from the new), and the
 //     PLACED bin\Custom\VL.AddOn.dll is PROVEN to be the manifest's build
 //     (placedAddonProven, addon_proof.go: the embedded id, a PE file with a CLR
-//     header, a sha256 matching a proof that NinjaTrader loaded those exact bytes,
+//     header, a sha256 matching a proof for those exact bytes — an AddOn ack of
+//     that build received after NinjaTrader was seen closed with them placed,
 //     no one-time move owed, NinjaTrader not running) → nt8_skipped: nothing is
 //     built or placed (owner order 2026-11-28). Logged with both ids and the
 //     proof; the nt8 receipt names placed_build_id, placed_sha256 (both as READ)
@@ -159,13 +160,13 @@ func (w *Worker) decideNT8Absent(ctx context.Context, j updaterjob.Job) updaterj
 	}
 	// The ONLY reason is the C# difference (the release re-verified, the install
 	// hashed) AND the release bumped the build id: when the placed DLL is the
-	// manifest's build, proven loaded, there is nothing to build either. Any other
+	// manifest's build, proven, there is nothing to build either. Any other
 	// reason, an unbumped id, or any other placed state builds as before.
 	if err == nil && len(reasons) == 1 && d.CSUnchanged != nil && !*d.CSUnchanged {
 		old := w.oldInstallBuildID()
 		bumped := validBuildID(old) && validBuildID(f.AddonBuildID) && old != f.AddonBuildID
 		if bumped {
-			placed, proof, ok, why := w.placedAddonProven(ctx, f.AddonBuildID)
+			placed, proof, ok, why, _ := w.placedAddonProven(ctx, f.AddonBuildID, "job "+j.JobID+" nt8 decision")
 			if placed.Read {
 				d.PlacedBuildID, d.PlacedSha256 = placed.BuildID, placed.Sha256
 			}

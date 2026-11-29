@@ -32,7 +32,7 @@ import (
 //     maintenance ack) or loads (the placed DLL), or that cannot be ranked
 //     against it, is refused and the AddOn is left alone. An EQUAL build is
 //     allowed at the place step: it is re-placed. With no ack, a catch-up whose
-//     placed DLL is already the build, PROVEN loaded, is not even started
+//     placed DLL is already the build, PROVEN, is not even started
 //     (placedAddonProven, addon_proof.go).
 
 // buildIDParts splits a build id into its numeric date and suffix. Build ids

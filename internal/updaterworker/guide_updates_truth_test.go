@@ -45,9 +45,9 @@ func guideMustNotSay(t *testing.T, bad ...string) {
 	}
 }
 
-// NT8 closed, owner order 2026-11-28 + review P1-1: when the placed VL.AddOn.dll is
-// the verified release's build AND proven loaded (here: the first check read an ack
-// with that build while those bytes were placed), NOTHING is rebuilt or re-placed and
+// NT8 closed, owner order 2026-11-28 + review P1-1/P2-B: when the placed VL.AddOn.dll
+// is the verified release's build AND proven (here: a check saw NT8 closed with those
+// bytes placed, a later check read an ack with that build), NOTHING is rebuilt or re-placed and
 // no catch-up job is written; the log names both ids. NT8 open with the same id:
 // nothing is owed either. A placed file that is not the release's build still owes
 // the catch-up, whose record is a catchup-*.json with built_by in addon_build.
@@ -60,10 +60,10 @@ func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if started, _ := r.runCatchup(t); started {
-		t.Fatal("NT8 open and the same build id: no catch-up is owed")
-	}
-	// That check read an ack while the file was placed: its sha256 is now proven.
+	// NT8 seen closed with these bytes placed, then NT8 open with the same build id:
+	// no catch-up is owed, and that ack — received after the closure — proves the
+	// placed sha256 (proveByAck).
+	proveByAck(t, r, boxOldBuild)
 	r.set(func() { r.addonConnected = false; r.nt8Running = false }) // NT8 closed
 	builds := builderRuns(r)
 	if started, j := r.runCatchup(t); started {
@@ -100,8 +100,9 @@ func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) 
 	guideMustSay(t,
 		"so it reads the placed AddOn file",
 		"A build id written inside the file is not enough, because a damaged copy can still carry it.",
-		"only when that file is proven loaded by NinjaTrader",
-		"its sha256 is one the updater recorded when the AddOn last answered with that build while those exact bytes were placed (data/updater/addon-proof.jsonl)",
+		"when the updater has a proof for that exact file",
+		"its sha256 is one the updater recorded when the AddOn answered with that build AFTER the updater had seen NinjaTrader closed with those exact bytes in place (data/updater/addon-proof.jsonl; the moments NinjaTrader was seen closed are in data/updater/addon-nt8-closed.jsonl)",
+		"it does not say the AddOn loaded without an error",
 		"and NinjaTrader is not running",
 		"the updater log says “catch-up not owed”, names both ids and the proof, and the update does not need NinjaTrader open",
 		"no proof yet, NinjaTrader.Custom.dll still holding the AddOn (the one-time move is owed), NinjaTrader running with its AddOn not linked",
@@ -117,7 +118,10 @@ func TestCatchupNT8ClosedSkipsAnEqualPlacedBuildAndTheGuideSaysSo(t *testing.T) 
 		"nothing touches the AddOn again",
 		"When that id is the installed release’s build, nothing is owed",
 		"the install that brings it is still run by the old updater",
-		"the build stops with one line that names it)")
+		"the build stops with one line that names it)",
+		"proven loaded by NinjaTrader",
+		"while those exact bytes were placed (data/updater/addon-proof.jsonl)",
+		"keeps rebuilding at each updater start until")
 }
 
 // The AddOn build runs UNDER the maintenance hold: a build that fails has installed and

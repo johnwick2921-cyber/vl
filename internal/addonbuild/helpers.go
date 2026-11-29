@@ -129,6 +129,25 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// copyFileExcl is copyFile into a file that must NOT exist yet (O_EXCL): it never
+// writes over anything.
+func copyFileExcl(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 // buildIDRe matches the VL_BUILD_ID value shape: YYYY-MM-DD-<suffix>. The .cs
 // declares `private const string VL_BUILD_ID = "2026-10-21-c";`; in the compiled
 // DLL the literal sits in the .NET user-string heap as UTF-16LE, so the raw

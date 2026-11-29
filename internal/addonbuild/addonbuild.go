@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -599,20 +600,75 @@ func clipBuildOut(out []byte) string {
 // VL.AddOn.dll is absent. On every failure AFTER the old DLL was moved out, Place
 // returns that backup directory TOGETHER with the error, so the caller can record
 // it and its revert can move the old DLL back.
+//
+// Review round 3 P3-4 — crash leftovers: a temp left in bin\Custom by a crashed
+// place of this job is MOVED into the job's rejected-addon dir before anything else;
+// every reject gets a name of its own (never renamed over an earlier one); a re-run
+// of the job's place never moves a file over the job's backup of the old DLL (the
+// DLL in place already the job's build: the earlier place finished, its backup is
+// returned; anything else: refused, nothing moved); a re-run after the old DLL was
+// moved out but before the new one was in place returns that backup.
 func Place(c Config, dll, sha, jobID string) (backupDir string, err error) {
 	destDir := filepath.Join(c.DocsDir, "bin", "Custom")
 	if !isDir(destDir) {
 		return "", fmt.Errorf("%w: %q", ErrNoDocsDir, c.DocsDir)
 	}
 	destDll := filepath.Join(destDir, "VL.AddOn.dll")
+	jobBackup := filepath.Join(c.DocsDir, "vl-addon-backups", jobID)
+	backupDll := filepath.Join(jobBackup, "VL.AddOn.dll")
+	// The temp name ends in neither .dll nor .exe: NT8 never loads it.
+	tmp := filepath.Join(destDir, ".VL.AddOn."+jobID+".placing")
+	// reject MOVES the temp aside into the job's backup dir under a name no earlier
+	// reject of this job holds (review round 3 P3-4: never renamed over one).
+	reject := func() error {
+		if !isFile(tmp) {
+			return nil
+		}
+		dir := filepath.Join(jobBackup, "rejected-addon")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		for n := 1; n < 1000; n++ {
+			name := "VL.AddOn.dll.placing"
+			if n > 1 {
+				name += "." + strconv.Itoa(n)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+				return os.Rename(tmp, filepath.Join(dir, name))
+			}
+		}
+		return errors.New("addonbuild: no free name for the rejected temp")
+	}
+	// A crash between the temp copy and the rename leaves the temp: MOVE it aside
+	// first (never written over, never deleted).
+	if isFile(tmp) {
+		if err := reject(); err != nil {
+			return "", fmt.Errorf("addonbuild: move the leftover %s aside: %w", tmp, err)
+		}
+	}
 
 	backupDir = ""
-	if isFile(destDll) {
-		backupDir = filepath.Join(c.DocsDir, "vl-addon-backups", jobID)
+	switch {
+	case isFile(destDll) && isFile(backupDll):
+		// This job already moved an old DLL out (a re-run after a crash). NEVER move
+		// another file over that backup: when the DLL in place already is this job's
+		// verified build, the earlier run finished its place — return its backup;
+		// anything else is refused with every file left where it is.
+		if got, herr := sha256File(destDll); herr == nil && got == sha {
+			return jobBackup, nil
+		}
+		// "" (not the backup dir): the caller must not revert over a file it did
+		// not place — every file stays where it is and the error names both.
+		return "", fmt.Errorf("addonbuild: %s already holds this job's backup and %s is not the job's build: refusing to move it over the backup (nothing moved)", backupDll, destDll)
+	case isFile(backupDll):
+		// The earlier run moved the old DLL out and stopped before the new one was
+		// in place: that backup is this place's backup.
+		backupDir = jobBackup
+	case isFile(destDll):
+		backupDir = jobBackup
 		if err := os.MkdirAll(backupDir, 0o755); err != nil {
 			return "", fmt.Errorf("addonbuild: mkdir backup: %w", err)
 		}
-		backupDll := filepath.Join(backupDir, "VL.AddOn.dll")
 		if err := os.Rename(destDll, backupDll); err != nil {
 			return "", fmt.Errorf("addonbuild: move old dll: %w", err)
 		}
@@ -627,32 +683,25 @@ func Place(c Config, dll, sha, jobID string) (backupDir string, err error) {
 		}
 	}
 
-	// The temp name ends in neither .dll nor .exe: NT8 never loads it.
-	tmp := filepath.Join(destDir, ".VL.AddOn."+jobID+".placing")
-	reject := func() {
-		if !isFile(tmp) {
-			return
-		}
-		dir := filepath.Join(c.DocsDir, "vl-addon-backups", jobID, "rejected-addon")
-		if os.MkdirAll(dir, 0o755) == nil {
-			_ = os.Rename(tmp, filepath.Join(dir, "VL.AddOn.dll.placing"))
-		}
-	}
-	if err := copyFile(dll, tmp); err != nil {
-		reject()
+	if err := copyFileExcl(dll, tmp); err != nil {
+		_ = reject()
 		return backupDir, fmt.Errorf("addonbuild: copy new dll: %w", err)
 	}
 	got, err := sha256File(tmp)
 	if err != nil {
-		reject()
+		_ = reject()
 		return backupDir, fmt.Errorf("addonbuild: sha256: %w", err)
 	}
 	if got != sha {
-		reject()
+		_ = reject()
 		return backupDir, fmt.Errorf("addonbuild: sha256 mismatch: got %s want %s", got, sha)
 	}
+	if isFile(destDll) {
+		_ = reject()
+		return backupDir, fmt.Errorf("addonbuild: %s appeared during the place: not renamed over", destDll)
+	}
 	if err := os.Rename(tmp, destDll); err != nil {
-		reject()
+		_ = reject()
 		return backupDir, fmt.Errorf("addonbuild: rename the verified dll into place: %w", err)
 	}
 	return backupDir, nil

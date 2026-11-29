@@ -88,7 +88,7 @@ func noAckSkipLine(id string) []string {
 }
 
 // (a) no ack + NinjaTrader closed + the placed DLL is the verified release's build,
-// proven loaded by an earlier ack → NOT owed: no job, no builder run, the placed file
+// proven by an earlier ack → NOT owed: no job, no builder run, the placed file
 // untouched, one log line naming both ids. (NinjaTrader open with its AddOn not linked
 // is owed: TestProofNoAckNT8RunningIsOwedEvenWhenProven.)
 func TestCatchupNoAckPlacedEqualIsNotOwed(t *testing.T) {
@@ -181,7 +181,9 @@ func TestCatchupNoAckPlacedNotTheReleaseIsStillOwed(t *testing.T) {
 			r := newRig(t, withVerifiedRunningRelease(boxOldBuild))
 			logs := captureLog(r)
 			c.place(t, placedDLL(r))
-			r.set(func() { r.addonConnected = false })
+			// NT8 closed: no hello and no process (review P2-B: the catch-up's place
+			// re-checks the process and defers under a running NT8).
+			r.set(func() { r.addonConnected = false; r.nt8Running = false })
 			starts := startCount(r) // startCount replaces runWin: wrap it first
 			builds := builderRuns(r)
 			started, j := r.runCatchup(t)
@@ -226,7 +228,7 @@ func TestCatchupNoAckPlacedNewerOrUnrankableIsRefusedAtPlaceAsBefore(t *testing.
 			logs := captureLog(r)
 			writeFakeDLL(t, placedDLL(r), placed)
 			before := fileSHA(t, placedDLL(r))
-			r.set(func() { r.addonConnected = false })
+			r.set(func() { r.addonConnected = false; r.nt8Running = false }) // NT8 closed
 			started, j := r.runCatchup(t)
 			r.noViolations(t)
 			if !started {
@@ -327,7 +329,7 @@ func TestCatchupWithAckIgnoresThePlacedDLL(t *testing.T) {
 
 // The install's NT8-closed path (decideNT8Absent): the release's ninjascript differs
 // from the install's and its build id was bumped, and the placed DLL is the release's
-// build, proven loaded (a proof record: writeProofRecord) → the decision is
+// build, proven (a proof record: writeProofRecord) → the decision is
 // nt8_skipped, no builder runs, the placed file is untouched, the job completes, the
 // nt8 receipt names the placed id and sha256 as read, and the log says why.
 func TestInstallNT8ClosedPlacedEqualSkipsTheBuild(t *testing.T) {

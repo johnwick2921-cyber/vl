@@ -196,6 +196,10 @@ type box struct {
 	friendRestartErr    map[string]error  // name → restart error (consumed once)
 	friendBootErr       map[string]error  // name → boot check error (consumed once)
 	friendNotifications []string          // every Notify text, in order
+
+	// addonConnectedAt is when Start-Process brought the AddOn's connection up
+	// (zero: not tracked); the ack's 5 s tick never predates it.
+	addonConnectedAt time.Time
 }
 
 // rig is one worker on one box.
@@ -331,6 +335,9 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 		refuseBoot:   map[string]bool{}, watchFail: map[string]bool{},
 	}
 	b.data = filepath.Join(b.inst, "data")
+	// review P1-A: every job file this rig leaves behind must read under Release 1's
+	// strict reader (runs before the root's removal: cleanups run last-in first-out).
+	t.Cleanup(func() { checkRelease1ReadsJobFiles(t, b.data) })
 	// m355: the release root is configured NOW (the one resolver), so the
 	// catch-up can resolve the VERIFIED installed release the same way the
 	// worker does on the box (<VL_RELEASE_DIR>/<running revision>).
@@ -594,6 +601,7 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 				b.addonBuildBeforeRestart = b.addonBuild
 				if !b.noReconnect {
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 					if !b.reconnectOldBuild {
 						target := b.manifestBuild
 						if b.catchupBuild != "" {
@@ -611,6 +619,7 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 				if !b.noRollbackReconnect && !b.reconnectSameSeq {
 					b.addonSeq++
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 				}
 			}
 			b.mu.Unlock()
@@ -1252,14 +1261,20 @@ func (b *box) serveApp(w http.ResponseWriter, r *http.Request) {
 func (b *box) ack() *AckView {
 	b.mu.Lock()
 	connected, build, stale, ackJob, lag, wall, seq := b.addonConnected, b.addonBuild, b.ackStale, b.ackJob, b.ackLag, b.wallStep, b.addonSeq
-	down := b.addonDownSince
+	down, connectedAt := b.addonDownSince, b.addonConnectedAt
 	b.mu.Unlock()
 	if !connected || down > 0 {
 		return nil
 	}
 	st := store.ReadMaintenanceHold(b.data)
 	now := b.clock.Now().UTC()
-	recv := now.Truncate(5 * time.Second).Add(-lag)
+	// The 5 s tick never predates the connection it rides (a connection Start-Process
+	// just brought up has not acked before it existed); ackLag still ages it.
+	tick := now.Truncate(5 * time.Second)
+	if tick.Before(connectedAt) {
+		tick = connectedAt.UTC()
+	}
+	recv := tick.Add(-lag)
 	// wallStep shifts ONLY the rendered wall time (the thing the old code
 	// compared); AgeMs keeps measuring the monotonic age of the SAME ack.
 	a := &AckView{Received: recv.Add(wall).Format(time.RFC3339Nano), AgeMs: now.Sub(recv).Milliseconds(), BuildID: build, AcceptSeq: seq}
