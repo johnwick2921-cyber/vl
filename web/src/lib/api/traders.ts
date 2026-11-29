@@ -350,17 +350,46 @@ export const traderApi = {
     return result.data!
   },
 
+  /**
+   * REAL ACCOUNT (2026-11-29): a non-SIM account needs `confirmRealAccount` =
+   * the account name the owner typed; the server binds it only on an exact
+   * match. A SIM pick sends no confirmation.
+   */
   async selectAccount(
     traderId: string,
-    accountName: string
+    accountName: string,
+    confirmRealAccount?: string
   ): Promise<{ message: string }> {
+    const body: { account: string; confirm_real_account?: string } = {
+      account: accountName,
+    }
+    if (confirmRealAccount !== undefined) {
+      body.confirm_real_account = confirmRealAccount
+    }
     const result = await httpClient.post<{ message: string }>(
       `${API_BASE}/account/select?trader_id=${traderId}`,
-      { account: accountName }
+      body
     )
     if (!result.success) {
       throwApiError(
         result.message || 'Failed to select account',
+        result.errorKey,
+        result.errorParams,
+        result.statusCode
+      )
+    }
+    return result.data!
+  },
+
+  /** REAL ACCOUNT (2026-11-29): stop new real entries now; exits keep working. */
+  async stopRealEntries(traderId: string): Promise<{ message: string }> {
+    const result = await httpClient.post<{ message: string }>(
+      `${API_BASE}/account/real/stop?trader_id=${traderId}`,
+      {}
+    )
+    if (!result.success) {
+      throwApiError(
+        result.message || 'Failed to stop real entries',
         result.errorKey,
         result.errorParams,
         result.statusCode

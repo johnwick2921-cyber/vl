@@ -17,7 +17,10 @@ interface AccountSelectorProps {
 
 /**
  * AccountSelector - Displays all accounts in a dropdown
- * SIM accounts are selectable, live accounts are greyed out and disabled
+ * SIM accounts are selectable. A non-SIM account carries a red REAL badge and
+ * (REAL ACCOUNT, 2026-11-29) can be chosen only when the bot has real accounts
+ * on, through a dialog whose confirm button stays disabled until the account
+ * name is typed exactly. A confirmed real account shows "Stop real entries".
  * Current account is highlighted with a checkmark
  */
 export function AccountSelector({
@@ -29,6 +32,11 @@ export function AccountSelector({
   const [isSelecting, setIsSelecting] = useState(false)
   const [triggerRect, setTriggerRect] = useState<DOMRect | null>(null)
   const [dropdownPos, setDropdownPos] = useState({ top: 0, left: 0, width: 0 })
+  // REAL ACCOUNT (2026-11-29): the non-SIM account being confirmed, and what
+  // the owner has typed so far. The confirm button needs typed === realPick.
+  const [realPick, setRealPick] = useState<string | null>(null)
+  const [typedName, setTypedName] = useState('')
+  const [isStopping, setIsStopping] = useState(false)
 
   // Fetch accounts
   const {
@@ -58,6 +66,8 @@ export function AccountSelector({
   // numbers must be labeled with `current` to avoid masquerading as this trader's.
   const currentAccount = accountsData?.current || ''
   const accounts = accountsData?.accounts || []
+  const realOn = accountsData?.real_accounts_on === true
+  const realState = accountsData?.real
 
   // Memoize ref callback to prevent infinite setState loop
   const handleTriggerRef = useCallback((el: HTMLButtonElement | null) => {
@@ -96,7 +106,10 @@ export function AccountSelector({
     }
   }, [isOpen, triggerRect])
 
-  const handleSelectAccount = async (accountName: string) => {
+  const handleSelectAccount = async (
+    accountName: string,
+    confirmRealAccount?: string
+  ) => {
     if (accountName === selectedAccount) {
       setIsOpen(false)
       return
@@ -104,8 +117,16 @@ export function AccountSelector({
 
     setIsSelecting(true)
     try {
-      await api.selectAccount(traderId, accountName)
-      notify.success(`Account switched to ${accountName}`)
+      if (confirmRealAccount === undefined) {
+        await api.selectAccount(traderId, accountName)
+      } else {
+        await api.selectAccount(traderId, accountName, confirmRealAccount)
+      }
+      notify.success(
+        confirmRealAccount === undefined
+          ? `Account switched to ${accountName}`
+          : `REAL account ${accountName} confirmed for this trader`
+      )
       await mutate()
       onAccountChanged?.()
     } catch (err) {
@@ -115,6 +136,39 @@ export function AccountSelector({
     } finally {
       setIsSelecting(false)
       setIsOpen(false)
+    }
+  }
+
+  const openRealConfirm = (accountName: string) => {
+    setIsOpen(false)
+    setTypedName('')
+    setRealPick(accountName)
+  }
+
+  const closeRealConfirm = () => {
+    setRealPick(null)
+    setTypedName('')
+  }
+
+  const confirmReal = async () => {
+    if (!realPick || typedName !== realPick) return
+    const name = realPick
+    closeRealConfirm()
+    await handleSelectAccount(name, typedName)
+  }
+
+  const handleStopRealEntries = async () => {
+    setIsStopping(true)
+    try {
+      await api.stopRealEntries(traderId)
+      notify.success('Real entries stopped — exits keep working')
+      await mutate()
+    } catch (err) {
+      notify.error(
+        err instanceof Error ? err.message : 'Failed to stop real entries'
+      )
+    } finally {
+      setIsStopping(false)
     }
   }
 
@@ -195,6 +249,93 @@ export function AccountSelector({
           </div>
         )}
 
+      {/* REAL ACCOUNT (2026-11-29): the trader's real-account state. The stop
+          button works while the trader runs: it turns new entries off at once
+          and keeps exits. */}
+      {realState && (
+        <div className="mt-1 px-2 py-1 rounded bg-red-600/10 border border-red-600/40 text-[11px] leading-tight text-red-400 flex items-center gap-2">
+          <span className="flex-1">
+            REAL account{' '}
+            <span className="font-semibold">{realState.account}</span>
+            {realState.state === 'confirmed'
+              ? ' — real money, entries on'
+              : ' — exits only (new entries stopped)'}
+          </span>
+          {realState.state === 'confirmed' && (
+            <button
+              type="button"
+              onClick={handleStopRealEntries}
+              disabled={isStopping}
+              className="px-2 py-0.5 rounded bg-red-600 text-white font-semibold hover:bg-red-500 disabled:opacity-60"
+            >
+              Stop real entries
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* REAL ACCOUNT confirm dialog: the button stays disabled until the
+          account name is typed exactly. */}
+      {realPick &&
+        typeof document !== 'undefined' &&
+        document.body &&
+        ReactDOM.createPortal(
+          <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/60 px-4">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="real-account-confirm-title"
+              className="w-full max-w-md rounded border border-red-600/60 bg-[#0B0E11] p-4 shadow-xl"
+            >
+              <h2
+                id="real-account-confirm-title"
+                className="text-base font-semibold text-red-400"
+              >
+                Trade REAL money on {realPick}?
+              </h2>
+              <p className="mt-2 text-sm text-vl-neo-text-main">
+                This trader will place real orders with real money on{' '}
+                <span className="font-semibold">{realPick}</span>. Entries need
+                the Studio contract cap and daily $ loss limit set; exits are
+                never blocked. You can stop real entries at any time.
+              </p>
+              <label
+                htmlFor="real-account-confirm-input"
+                className="mt-3 block text-xs text-vl-neo-text-muted"
+              >
+                Type the account name to confirm
+              </label>
+              <input
+                id="real-account-confirm-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={typedName}
+                onChange={(e) => setTypedName(e.target.value)}
+                className="mt-1 w-full rounded border border-vl-neo-gold/30 bg-vl-neo-bg/30 px-2 py-1 text-sm text-vl-neo-text-main font-mono"
+              />
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeRealConfirm}
+                  className="px-3 py-1.5 rounded border border-vl-neo-gold/20 text-sm text-vl-neo-text-main hover:bg-vl-neo-bg/50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmReal}
+                  disabled={typedName !== realPick || isSelecting}
+                  className="px-3 py-1.5 rounded bg-red-600 text-sm font-semibold text-white hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Trade real account
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {/* Dropdown Menu — Portal to body to escape parent overflow */}
       {isOpen &&
         typeof document !== 'undefined' &&
@@ -214,45 +355,56 @@ export function AccountSelector({
                 Waiting for accounts...
               </div>
             ) : (
-              accounts.map((account) => (
-                <button
-                  key={account.name}
-                  onClick={() => {
-                    if (account.is_sim && !isSelecting) {
-                      handleSelectAccount(account.name)
+              accounts.map((account) => {
+                const selectable = account.is_sim || realOn
+                return (
+                  <button
+                    key={account.name}
+                    onClick={() => {
+                      if (isSelecting) return
+                      if (account.is_sim) {
+                        handleSelectAccount(account.name)
+                      } else if (realOn && account.name !== selectedAccount) {
+                        openRealConfirm(account.name)
+                      }
+                    }}
+                    disabled={!selectable || isSelecting}
+                    title={
+                      !account.is_sim
+                        ? realOn
+                          ? 'REAL account — real money. You will be asked to type its name to confirm.'
+                          : 'Real accounts are switched off on this bot (VL_REAL_ACCOUNTS is not "on")'
+                        : ''
                     }
-                  }}
-                  disabled={!account.is_sim || isSelecting}
-                  title={
-                    !account.is_sim
-                      ? 'Live accounts are not selectable — only SIM accounts can be auto-traded'
-                      : ''
-                  }
-                  className={cn(
-                    'w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors border-b border-vl-neo-bg/30 last:border-b-0',
-                    account.is_sim
-                      ? cn(
-                          'text-vl-neo-text-main hover:bg-vl-neo-bg/50 cursor-pointer',
-                          account.name === selectedAccount
-                            ? 'bg-vl-neo-gold/10 text-vl-neo-gold'
-                            : ''
-                        )
-                      : 'text-vl-neo-text-muted opacity-50 cursor-not-allowed bg-vl-neo-bg/20'
-                  )}
-                >
-                  <span className="flex-1 text-left truncate">
-                    {account.name}
-                    {!account.is_sim && (
-                      <span className="text-xs ml-2 opacity-70">
-                        (live — not selectable for auto-trade)
-                      </span>
+                    className={cn(
+                      'w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors border-b border-vl-neo-bg/30 last:border-b-0',
+                      selectable
+                        ? cn(
+                            'text-vl-neo-text-main hover:bg-vl-neo-bg/50 cursor-pointer',
+                            account.name === selectedAccount
+                              ? 'bg-vl-neo-gold/10 text-vl-neo-gold'
+                              : ''
+                          )
+                        : 'text-vl-neo-text-muted opacity-50 cursor-not-allowed bg-vl-neo-bg/20'
                     )}
-                  </span>
-                  {account.name === selectedAccount && (
-                    <Check className="w-4 h-4 text-vl-neo-gold shrink-0" />
-                  )}
-                </button>
-              ))
+                  >
+                    <span className="flex-1 text-left truncate">
+                      {account.name}
+                      {!account.is_sim && (
+                        <span
+                          data-testid={`real-badge-${account.name}`}
+                          className="ml-2 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold tracking-wide"
+                        >
+                          REAL
+                        </span>
+                      )}
+                    </span>
+                    {account.name === selectedAccount && (
+                      <Check className="w-4 h-4 text-vl-neo-gold shrink-0" />
+                    )}
+                  </button>
+                )
+              })
             )}
           </div>,
           document.body
