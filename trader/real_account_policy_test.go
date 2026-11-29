@@ -153,3 +153,24 @@ func TestSeedRealAccountAuthFromStore(t *testing.T) {
 		}
 	}
 }
+
+// The boot line ships OFF and names the stored bindings.
+func TestRealAccountsBootLine(t *testing.T) {
+	t.Setenv("VL_REAL_ACCOUNTS", "")
+	t.Setenv("VL_REAL_MAX_CONTRACTS", "")
+	if got := RealAccountsBootLine(nil); got != "real_accounts=off confirmed=[] exits_only=[] max_contracts=1" {
+		t.Fatalf("boot line = %q", got)
+	}
+	st, err := store.New(t.TempDir() + "/b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.RealAccountAuth().Confirm("t1", "LTE1", "LTE1")
+	_ = st.RealAccountAuth().Confirm("t2", "LTE2", "LTE2")
+	_ = st.RealAccountAuth().SetState("t2", store.RealAccountExitsOnly)
+	t.Setenv("VL_REAL_ACCOUNTS", "on")
+	if got := RealAccountsBootLine(st); got != "real_accounts=on confirmed=[t1->LTE1] exits_only=[t2->LTE2] max_contracts=1" {
+		t.Fatalf("boot line = %q", got)
+	}
+}

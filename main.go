@@ -454,6 +454,9 @@ func main() {
 	if err := traderManager.LoadTradersFromStore(st); err != nil {
 		logger.Fatalf("❌ Failed to load traders: %v", err)
 	}
+	// REAL ACCOUNT (2026-11-29): READ state — the kill switch (ships OFF; real
+	// entries need VL_REAL_ACCOUNTS=on) and the owner's stored confirmations.
+	logger.Infof("💵 real accounts: %s", trader.RealAccountsBootLine(st))
 
 	// Display loaded trader information
 	traders, err := st.Trader().List("default")
