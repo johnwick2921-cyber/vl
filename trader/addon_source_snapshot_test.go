@@ -1,0 +1,171 @@
+// m337 — the AddOn source is snapshotted against VL_BUILD_ID.
+//
+// The class-6 hole this closes: #45 shipped a source change to
+// ninjascript/VLTraderTCPClient.cs (m227 bug-hunt #4: order_update de-dupe keys
+// on state+filled) WITHOUT bumping VL_BUILD_ID, so the #43 and #45 AddOns
+// reported the same build id and a bot could print match=yes against the older
+// DLL. This pin records a sha256 over every ninjascript/*.cs file PAIRED with
+// the VL_BUILD_ID the snapshot was taken at: if the .cs text changes without the
+// build id moving, the test fails and tells the author to bump it.
+package trader
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"testing"
+)
+
+// addonSourceSnapshots is the APPEND-ONLY list of (VL_BUILD_ID, sha256 over
+// ninjascript/*.cs) pairs, oldest first; the LAST pair is the source as it is now.
+// Bumping the AddOn means: bump VL_BUILD_ID in VLTraderTCPClient.cs and APPEND one
+// pair {new id, new sha}. A build id appears once, so moving the sha under the same
+// id by appending is red (fix/addon-builder-nt8-819-1125 review P1-2: the updater's
+// "the placed AddOn is already the release's build" reads the id, and the install
+// path trusts a build id only when it moved). Editing a recorded pair in place is a
+// change to a value that is already on record: no test can see it, a reviewer must.
+type addonSourceSnapshot struct{ build, sha string }
+
+var addonSourceSnapshots = []addonSourceSnapshot{
+	{build: "2026-10-22-d", sha: "c8f71a6556634b8803a168d4563d968d867f56ef34547ac9718a5c4f4b266a8c"},
+}
+
+const addonSourceDir = "../ninjascript"
+
+// addonSourceFilesSHA256 hashes every ninjascript/*.cs file in lexical order,
+// concatenated raw. The set is globbed, so an ADDED or REMOVED .cs also moves
+// the hash — the snapshot covers the whole AddOn source, not one file.
+func addonSourceFilesSHA256() (string, error) {
+	matches, err := filepath.Glob(addonSourceDir + "/*.cs")
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(matches)
+	h := sha256.New()
+	for _, path := range matches {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// addonBuildIDFromSource reads VL_BUILD_ID straight out of the C# source so the
+// pin cannot go green on a typo in a restated copy (A24).
+func addonBuildIDFromSource() string {
+	b, err := os.ReadFile(addonSourceDir + "/VLTraderTCPClient.cs")
+	if err != nil {
+		return ""
+	}
+	m := regexp.MustCompile(`VL_BUILD_ID\s*=\s*"([^"]+)"`).FindStringSubmatch(string(b))
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// checkAddonSourceSnapshot is the rule over the list: build ids and shas are each
+// unique; the current source (sum, id) must be the LAST pair; a source that moved while
+// VL_BUILD_ID names an already-recorded build is "bump VL_BUILD_ID", and a new id is
+// "append the pair".
+func checkAddonSourceSnapshot(sum, id string, hist []addonSourceSnapshot) error {
+	if len(hist) == 0 {
+		return fmt.Errorf("no recorded AddOn source snapshot")
+	}
+	ids, shas := map[string]bool{}, map[string]bool{}
+	for _, p := range hist {
+		if ids[p.build] {
+			return fmt.Errorf("build id %q is recorded twice — a build id names exactly one AddOn source: bump VL_BUILD_ID instead of recording a second sha for %q", p.build, p.build)
+		}
+		if shas[p.sha] {
+			return fmt.Errorf("sha %s is recorded twice", p.sha)
+		}
+		ids[p.build], shas[p.sha] = true, true
+	}
+	last := hist[len(hist)-1]
+	if sum == last.sha && id == last.build {
+		return nil // the AddOn source is exactly the last snapshot
+	}
+	for _, p := range hist {
+		if p.build == id {
+			return fmt.Errorf("ninjascript/*.cs changed (sha %s) but VL_BUILD_ID is still %q, recorded with sha %s — bump VL_BUILD_ID in VLTraderTCPClient.cs and APPEND {%q-new, %s}", sum, id, p.sha, id, sum)
+		}
+	}
+	return fmt.Errorf("ninjascript/*.cs changed and VL_BUILD_ID moved to %q — APPEND {build: %q, sha: %q} to addonSourceSnapshots (never edit a recorded pair)", id, id, sum)
+}
+
+// TestAddonSourceSnapshotTracksBuildID — the current ninjascript/*.cs sha256 paired
+// with VL_BUILD_ID must be the last recorded pair. Mutant: change a .cs comment
+// without bumping → RED; change it and append a pair with the SAME id → RED.
+func TestAddonSourceSnapshotTracksBuildID(t *testing.T) {
+	sum, err := addonSourceFilesSHA256()
+	if err != nil {
+		t.Fatalf("cannot hash ninjascript/*.cs: %v", err)
+	}
+	if err := checkAddonSourceSnapshot(sum, addonBuildIDFromSource(), addonSourceSnapshots); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAddonSourceSnapshotRuleRefusesAMovedShaWithoutABump pins the rule itself on
+// synthetic pairs, so it is red without touching the real source.
+func TestAddonSourceSnapshotRuleRefusesAMovedShaWithoutABump(t *testing.T) {
+	a1 := addonSourceSnapshot{"2026-10-22-d", "s1"}
+	a2 := addonSourceSnapshot{"2026-10-22-d", "s2"} // the same id, a new sha
+	b2 := addonSourceSnapshot{"2026-11-28-a", "s2"}
+	for _, c := range []struct {
+		name    string
+		sum, id string
+		hist    []addonSourceSnapshot
+		ok      bool
+	}{
+		{"unchanged", "s1", a1.build, []addonSourceSnapshot{a1}, true},
+		{"source moved, id not bumped, list untouched", "s2", a1.build, []addonSourceSnapshot{a1}, false},
+		{"source moved, id not bumped, a pair appended with the same id", "s2", a1.build, []addonSourceSnapshot{a1, a2}, false},
+		{"source moved, id bumped, pair appended", "s2", b2.build, []addonSourceSnapshot{a1, b2}, true},
+		{"source moved, id bumped, pair not appended", "s2", b2.build, []addonSourceSnapshot{a1}, false},
+		{"source back to an older snapshot under the new id", "s1", b2.build, []addonSourceSnapshot{a1, b2}, false},
+		{"the same sha recorded twice", "s2", b2.build, []addonSourceSnapshot{{"2026-10-01-a", "s2"}, b2}, false},
+	} {
+		err := checkAddonSourceSnapshot(c.sum, c.id, c.hist)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err %v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+// TestAddonSourceForbidsRFormatOnIntegralFields — m373 P0: e.Filled is an int,
+// so `e.Filled.ToString("R", …)` throws a FormatException on EVERY order_update
+// ("R" is float/double-only), which starved Go of order_update frames since the
+// #45 boot (47× "order_update frame failed: Format specifier was invalid" in the
+// NT8 log). The double/float uses of "R" in the JSON value emitter (v is double /
+// v is float f) are LEGITIMATE and must stay. MUTANT: restore `.Filled.ToString("R"`
+// (or `.Quantity.ToString("R"`) → this test RED.
+func TestAddonSourceForbidsRFormatOnIntegralFields(t *testing.T) {
+	forbidden := []string{
+		`.Filled.ToString("R"`,
+		`.Quantity.ToString("R"`,
+	}
+	matches, err := filepath.Glob(addonSourceDir + "/*.cs")
+	if err != nil {
+		t.Fatalf("glob ninjascript/*.cs: %v", err)
+	}
+	for _, path := range matches {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		for _, pat := range forbidden {
+			if bytes.Contains(b, []byte(pat)) {
+				t.Fatalf("%s contains %q — an int/long field formatted with \"R\" throws FormatException; drop the \"R\" (m373)", path, pat)
+			}
+		}
+	}
+}

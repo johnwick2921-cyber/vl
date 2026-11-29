@@ -31,6 +31,7 @@ type Store struct {
 	aiCharge          *AIChargeStore
 	plan              *PlanStore
 	levelState        *LevelStateStore
+	pepDay            *PepDayStore
 	sessionProfile    *SessionProfileStore
 	barHistory        *BarHistoryStore
 	armedOrders       *ArmedOrderStore
@@ -38,6 +39,8 @@ type Store struct {
 	tradeExcursions   *TradeExcursionStore
 	nt8OrderSnapshots *NT8OrderSnapshotStore
 	ntAccountsLast    *NTAccountLastStore
+	ntPositionsLast   *NTPositionsLastStore
+	tradeAlertSetting *TradeAlertSettingStore
 	acceptedRisk      *AcceptedRiskStore
 	plannerRejected   *PlannerRejectedStore
 	plannerReadFacts  *PlannerReadFactsStore
@@ -203,6 +206,9 @@ func (s *Store) initTables() error {
 	if err := s.LevelState().initTables(); err != nil {
 		return fmt.Errorf("failed to initialize level_state tables: %w", err)
 	}
+	if err := s.PepDay().initTables(); err != nil {
+		return fmt.Errorf("failed to initialize pep_days tables: %w", err)
+	}
 	if err := s.SessionProfile().initTables(); err != nil {
 		return fmt.Errorf("failed to initialize session_profiles tables: %w", err)
 	}
@@ -248,8 +254,14 @@ func (s *Store) initTables() error {
 	if err := s.NTAccountsLast().Migrate(); err != nil {
 		return fmt.Errorf("failed to initialize nt_accounts_last table: %w", err)
 	}
+	if err := s.NTPositionsLast().Migrate(); err != nil {
+		return fmt.Errorf("failed to initialize nt_positions_last table: %w", err)
+	}
 	if err := s.TradeExcursions().Migrate(); err != nil {
 		return fmt.Errorf("failed to initialize trade_excursions table: %w", err)
+	}
+	if err := s.TradeAlertSettings().Migrate(); err != nil {
+		return fmt.Errorf("failed to initialize trade_alert_settings table: %w", err)
 	}
 	// E4 (wave 1A, 2026-09-02) — retire the never-computed mae/mfe zeros on
 	// trader_positions. Idempotent: a second boot matches nothing.
@@ -524,6 +536,28 @@ func (s *Store) NTAccountsLast() *NTAccountLastStore {
 		s.ntAccountsLast = NewNTAccountLastStore(s.gdb)
 	}
 	return s.ntAccountsLast
+}
+
+// NTPositionsLast is the AddOn's last positions frame per account, persisted
+// (m433). Evidence for the installation gate's broker-quiet rule only.
+func (s *Store) NTPositionsLast() *NTPositionsLastStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ntPositionsLast == nil {
+		s.ntPositionsLast = NewNTPositionsLastStore(s.gdb)
+	}
+	return s.ntPositionsLast
+}
+
+// TradeAlertSettings is the per-trader switch for the Telegram trade alerts
+// (internal/tradealert, 2026-11-28). No row = ON.
+func (s *Store) TradeAlertSettings() *TradeAlertSettingStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tradeAlertSetting == nil {
+		s.tradeAlertSetting = NewTradeAlertSettingStore(s.gdb)
+	}
+	return s.tradeAlertSetting
 }
 
 func (s *Store) TradeExcursions() *TradeExcursionStore {
