@@ -192,10 +192,15 @@ func (at *AutoTrader) deadManEscalate(now time.Time) {
 	}
 	at.deadMan.markStuckAlerted()
 	episode := fmt.Sprintf("%d", esc.BlockedSinceMs)
-	at.emitAlert("P0", "dead_man_reconcile_stuck", "deadman-stuck-"+at.id+"-"+episode,
-		"dead-man reconcile stuck — NEW entries blocked",
-		fmt.Sprintf("trader %s: entries blocked since %s (%d consecutive failed reconcile probes) — an order snapshot may have stopped arriving; manage by hand",
-			at.id, kernel.ClockCT(time.UnixMilli(esc.BlockedSinceMs)), esc.FailedProbes))
+	title := "dead-man reconcile stuck — NEW entries blocked"
+	body := fmt.Sprintf("trader %s: entries blocked since %s (%d consecutive failed reconcile probes) — an order snapshot may have stopped arriving; manage by hand",
+		at.id, kernel.ClockCT(time.UnixMilli(esc.BlockedSinceMs)), esc.FailedProbes)
+	// Fix A' (fix/nt8-link-down-alert-1129): with the NT8 TCP link DOWN the
+	// cause is the link, not a snapshot (11-25: NT8 was simply not open).
+	if t, b, down := at.deadManLinkDownWording(time.UnixMilli(esc.BlockedSinceMs)); down {
+		title, body = t, b
+	}
+	at.emitAlert("P0", "dead_man_reconcile_stuck", "deadman-stuck-"+at.id+"-"+episode, title, body)
 }
 
 // HealthDeadMan is the /api/health `dead_man` field for THIS trader (READ
@@ -814,6 +819,7 @@ type AutoTrader struct {
 	feedDownLastEpisode string
 	feedDownReminded    int
 	feedDownReminderKey string
+	linkDownEpisode     string // fix/nt8-link-down-alert-1129: the nt8-link-down spell this trader raised on a calendar-closed day ("" outside one; feedEpisodeMu)
 	feedLagMu           sync.Mutex
 	feedLagEnteredAt    time.Time // zero = outside the band
 	feedLagSaid         bool      // the WARN already fired for this episode

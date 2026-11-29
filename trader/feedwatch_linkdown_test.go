@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vl/internal/ownerpush"
+	"vl/market"
 	"vl/store"
 )
 
@@ -275,5 +276,86 @@ func TestDeadManEscalationLinkUpKeepsSnapshotWording(t *testing.T) {
 	}
 	if !strings.Contains(body, "an order snapshot may have stopped arriving") || strings.Contains(body, "not connected") {
 		t.Fatalf("a link-UP stuck reconcile keeps the snapshot wording: %q", body)
+	}
+}
+
+// A link that comes back while the holiday closure lasts ends the spell (its
+// reminder is withdrawn); a NEW drop is a new spell with its own row and push.
+func TestLinkDownSpellEndsWhenTheLinkReturnsAndReArms(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+
+	now = ctTimeAt(t, "2026-11-25", "18:30")
+	withLinkState(t, true, time.Time{})
+	at.checkFeedDown(now)
+	at.feedEpisodeMu.Lock()
+	ep, since := at.linkDownEpisode, at.feedDownSince
+	at.feedEpisodeMu.Unlock()
+	if ep != "" || !since.IsZero() {
+		t.Fatalf("link back while closed must end the spell: episode=%q since=%v", ep, since)
+	}
+
+	second := ctTimeAt(t, "2026-11-25", "18:40")
+	withLinkState(t, false, second)
+	now = ctTimeAt(t, "2026-11-25", "18:51")
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 2 {
+		t.Fatalf("a new drop is a new spell: want 2 rows, got %d", n)
+	}
+	if n := countContaining(rec.all(), "NT8 NOT CONNECTED"); n != 2 {
+		t.Fatalf("a new spell pushes again: got %d: %q", n, rec.all())
+	}
+}
+
+// A spell still on at the reopen continues as FEED DOWN (no nt8-link-down in the
+// open session), and the BACK names when the link first went down.
+func TestLinkDownSpellCarriesIntoTheReopenFeedDown(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+
+	now = ctTimeAt(t, "2026-11-26", "17:11") // the calendar reopens Thu 17:00
+	at.checkFeedDown(now)
+	if n := feedAlerts(t, st, "feed-down"); n != 1 {
+		t.Fatalf("the reopen with the link still down wants FEED DOWN, got %d", n)
+	}
+	if n := len(linkDownRows(t, st)); n != 1 {
+		t.Fatalf("no second nt8-link-down in the open session, got %d", n)
+	}
+
+	now = ctTimeAt(t, "2026-11-26", "17:20")
+	withLinkState(t, true, time.Time{})
+	withProvider(t, []market.Kline{{OpenTime: now.UnixMilli() - 30_000 - 60_000}})
+	at.checkFeedDown(now)
+	flush()
+	var back string
+	for _, m := range rec.all() {
+		if strings.Contains(m, "BACK") {
+			back = m
+		}
+	}
+	if !strings.Contains(back, "down since 11-25 18:05 CT") {
+		t.Fatalf("the BACK must name the holiday start: %q (all %q)", back, rec.all())
+	}
+}
+
+// The production link read judges nothing it cannot read: a non-NT trader, or no
+// concrete TCPTrader, is known=false (the closed branch stays quiet, the
+// dead-man keeps its snapshot wording).
+func TestNtLinkStateFnUnknownWithoutATCPTrader(t *testing.T) {
+	for _, at := range []*AutoTrader{nil, {exchange: "binance"}, {exchange: "ninjatrader"}} {
+		if _, _, known := ntLinkStateFn(at); known {
+			t.Fatalf("no TCPTrader must read unknown: %+v", at)
+		}
 	}
 }
