@@ -174,3 +174,16 @@ func TestRealAccountsBootLine(t *testing.T) {
 		t.Fatalf("boot line = %q", got)
 	}
 }
+
+// One kind of refusal is one push per day: the numbers in a reason (a frame
+// age, a size) do not make a new dedupe key.
+func TestRealRefusalKeyIgnoresNumbers(t *testing.T) {
+	a := realRefusalKey("the positions frame is not fresh (12s old, need ≤ 1m15s)")
+	b := realRefusalKey("the positions frame is not fresh (80s old, need ≤ 1m15s)")
+	if a != b || a != "the positions frame is not fresh" {
+		t.Fatalf("keys %q / %q", a, b)
+	}
+	if realRefusalKey("exits only — new entries are stopped for this real account") == realRefusalKey("real accounts are switched off (VL_REAL_ACCOUNTS is not \"on\")") {
+		t.Fatal("different refusals must keep different keys")
+	}
+}

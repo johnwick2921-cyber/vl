@@ -35,7 +35,7 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 	})
 	nt.SetRealRefusalSink(func(account, what, reason string) {
 		day := time.Now().In(kernel.CTLocation()).Format("2006-01-02")
-		at.emitAlert("P0", alertKindRealRefused, account+"|"+day+"|"+reason,
+		at.emitAlert("P0", alertKindRealRefused, account+"|"+day+"|"+realRefusalKey(reason),
 			fmt.Sprintf("REAL account %s: entry refused", account),
 			fmt.Sprintf("%s refused on the REAL account %s: %s. Nothing was sent. Exits keep working.", what, account, reason))
 	})
@@ -48,6 +48,18 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 		return
 	}
 	applyRealAccountRow(nt.GetServer(), at.id, nt.BoundAccount(), row, at.logInfof)
+}
+
+// realRefusalKey is the stable part of a refusal reason (the text before the
+// first number or parenthesis), so one kind of refusal is pushed once per CT
+// day even when its numbers (a frame age, a size) change every cycle. A P0 is
+// exempt from the push budgets, so the dedupe key is the only brake.
+func realRefusalKey(reason string) string {
+	cut := len(reason)
+	if i := strings.IndexAny(reason, "0123456789("); i >= 0 {
+		cut = i
+	}
+	return strings.TrimSpace(reason[:cut])
 }
 
 // applyRealAccountRow puts one stored row into the server's set. Only an active
