@@ -14,7 +14,8 @@ import (
 
 // versionResource is a VS_VERSIONINFO block holding only its VS_FIXEDFILEINFO with file
 // version a.b.c.d (the layout Windows writes: 6-byte header, the UTF-16 key, 2 bytes of
-// padding, the 52-byte fixed info).
+// padding, the 52-byte fixed info). Its PRODUCT version is a.(b+1).c.(d+1), so a reader
+// that took the product version would read another number.
 func versionResource(a, b, c, d uint16) []byte {
 	var buf bytes.Buffer
 	key := utf16LEBytes("VS_VERSION_INFO\x00")
@@ -25,7 +26,7 @@ func versionResource(a, b, c, d uint16) []byte {
 	_ = binary.Write(&buf, binary.LittleEndian, []uint32{
 		vsFixedFileInfoSig, 0x00010000,
 		uint32(a)<<16 | uint32(b), uint32(c)<<16 | uint32(d), // file version
-		uint32(a)<<16 | uint32(b), uint32(c)<<16 | uint32(d), // product version
+		uint32(a)<<16 | uint32(b+1), uint32(c)<<16 | uint32(d+1), // product version (differs on purpose)
 		0x3f, 0, 0x40004, 2, 0, 0, 0,
 	})
 	return buf.Bytes()

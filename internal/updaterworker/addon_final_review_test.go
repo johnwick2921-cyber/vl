@@ -193,7 +193,8 @@ func TestNinjaTraderVersionIsReadFromTheBuildsBinFolder(t *testing.T) {
 	}
 }
 
-// fixedVersionInfo is a VS_VERSIONINFO block with only its fixed file info (file version a.b.c.d).
+// fixedVersionInfo is a VS_VERSIONINFO block with only its fixed file info (file version
+// a.b.c.d; the product version a.(b+1).c.(d+1) differs on purpose).
 func fixedVersionInfo(a, b, c, d uint16) []byte {
 	var buf bytes.Buffer
 	key := utf16.Encode([]rune("VS_VERSION_INFO\x00"))
@@ -201,7 +202,7 @@ func fixedVersionInfo(a, b, c, d uint16) []byte {
 	_ = binary.Write(&buf, binary.LittleEndian, key)
 	buf.Write([]byte{0, 0})
 	_ = binary.Write(&buf, binary.LittleEndian, []uint32{0xFEEF04BD, 0x00010000,
-		uint32(a)<<16 | uint32(b), uint32(c)<<16 | uint32(d), uint32(a)<<16 | uint32(b), uint32(c)<<16 | uint32(d), 0x3f, 0, 0x40004, 2, 0, 0, 0})
+		uint32(a)<<16 | uint32(b), uint32(c)<<16 | uint32(d), uint32(a)<<16 | uint32(b+1), uint32(c)<<16 | uint32(d+1), 0x3f, 0, 0x40004, 2, 0, 0, 0})
 	return buf.Bytes()
 }
 
