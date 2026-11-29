@@ -106,9 +106,9 @@ export const guards: GuideSection = {
       head: ['Gate', 'Kind', 'What it does'],
       rows: [
         [
-          'SIM lock (isAccountTradeable)',
+          'SIM lock (isAccountTradeable) + real-account gate',
           'HARD',
-          'Refuses non-SIM accounts at account routing — the bot cannot go live.',
+          'Refuses non-SIM accounts at account routing. The ONE exception (2026-11-29, ships OFF): one real account per trader, and only one in the whole bot, that the owner confirmed by typing its name in the account picker, with VL_REAL_ACCOUNTS=on. Exits on it are never blocked. See "Real account" below.',
         ],
         [
           'Feed down / dead-man / freeze / boot integrity',
@@ -349,6 +349,22 @@ export const guards: GuideSection = {
     {
       kind: 'p',
       text: 'Risk guardrails: the daily loss limit is OFF unless you turn it on in Strategy Studio → Risk Control — TWO switches must be on: the master (guardrails_enabled) arms the whole block, and the Daily loss limit row\u2019s toggle (daily_loss_enabled) arms this leg, with the dollar amount in that row\u2019s $ field. Both are OFF today, so the configured $450 limit is DECORATIVE and enforces nothing until both move; a switch never saved reads OFF too (since release #22). The desk strip DAY line says exactly that, in those words. When both are ON and the bot\u2019s own day P&L (realized + open, manual trades excluded) reaches −limit, every path refuses new entries, the 60-second beat cancels resting entry orders and flattens the bot\u2019s positions, and the gate stays latched until 17:00 CT. Max daily trades and the profit target (each with its own toggle) refuse on every path too, mentor included. Min confidence gates AI decisions only — it does not apply to mentor mode. The master also arms the daily profit/trade limits, the blackout window and the consistency rule (those last two are checked on the AI decision cycle only). Max contracts/order and the notional cap are NOT under the master: they are always on and have no toggle (the old max_contracts_enabled / notional_cap_enabled fields are parse-only). MENTOR MODE: max_contracts_per_order is NOT applied to mentor entries — a mentor-mode trader sizes from its own table (mentor_base_contracts …, hard cap mentor_max_contracts, default 20), so the per-order cap below is decorative for the mentor. The re-entry cooldown is deliberately OUTSIDE the master, like the consecutive-loss breaker: 0 = OFF until a strategy value is saved, and a saved value enforces regardless of the master switch. The consecutive-loss breaker is also outside all of this and works regardless. Would-have-tripped counters are visible in the dashboard. SIM lock: every account list is filtered to SIM; the bot cannot route to a live NT account — do not try.',
+    },
+    {
+      kind: 'h',
+      text: 'Real account (one per trader, owner-confirmed, ships OFF)',
+    },
+    {
+      kind: 'p',
+      text: 'Since 2026-11-29 (AddOn 2026-11-29-r) the bot can trade ONE real NinjaTrader account, on one trader. It ships OFF: the boot line reads “💵 real accounts: real_accounts=off confirmed=[] exits_only=[] max_contracts=1” until the owner sets VL_REAL_ACCOUNTS=on by hand (only the exact word on enables it; the same line names every confirmed and exits-only binding as trader->account). To bind it: stop the trader, open the account picker, choose the row with the red REAL badge, type the account name exactly and press “Trade real account”. The server refuses unless the typed name matches exactly, VL_REAL_ACCOUNTS=on, NT_ALLOWED_ACCOUNTS is set and names the account, no other real account is held anywhere in the bot, and BOTH the old and the new account are flat with no working orders.',
+    },
+    {
+      kind: 'p',
+      text: 'Every real ENTRY is refused, named, with an owner push (real-account-refused), unless ALL of these hold: VL_REAL_ACCOUNTS=on; the account is this trader’s bound, confirmed account with entries on; it is on NT_ALLOWED_ACCOUNTS; the AddOn acked the current real-account set on this connection (real_account_auth_ack); the AddOn build proves 2026-11-29-r; NinjaTrader’s positions frame for the account is fresh (≤ 75 s) and flat — a real entry never adds to or flips a position; the size is a whole number from 1 to VL_REAL_MAX_CONTRACTS (default 1) and the AddOn’s max_qty; and the Studio limits are EXPLICIT: guardrails_enabled ON, daily_loss_enabled ON, daily_loss_limit_usd above 0 (no env fallback), and the cap the mode really reads set above 0 — mentor_max_contracts for a mentor trader (the default 20 does not count), pep_contracts for pep, max_contracts_per_order otherwise (the default 2 does not count). A size over the cap is REFUSED, never resized. The broker’s own account P&L (realized + open, from the balance frame) at or past −daily_loss_limit_usd also refuses. Inside the AddOn a second wall refuses a real entry with no stop, above max_qty, or while the account is not flat; the AddOn’s active account and account_select stay SIM-only, so a real order must name its account.',
+    },
+    {
+      kind: 'p',
+      text: 'EXITS are never blocked: closes, stop moves, bracket edits and cancels carry no account gate, and the kill switch, the ack and the limits are never read for an exit. A standalone protective stop on the real account (the rescue after an NT8 restart lost the brackets) is placed only while NinjaTrader shows a position on that side, so it can never open one. “Stop real entries” (next to the picker) turns new real entries off at once, also while the trader runs, and keeps exits (exits_only, owner push real-account-off). Switching back to SIM while the real account still holds a position does the same and refuses the switch with “flatten first”; once flat, the switch goes through and the binding is released. An NT8 restart starts the AddOn with NO real account (SIM-only) until the bot re-sends the set on reconnect. Update accepts the confirmed real account only while it is flat with no working orders. The SIM-only rule text in the CLAUDE.md files is the owner’s to edit by hand.',
     },
     { kind: 'h', text: 'WHEN A PLAN IS REJECTED: THE REPAIR RETRY (class 44)' },
     {

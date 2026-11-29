@@ -34,7 +34,7 @@ export const buttons: GuideSection = {
           label: 'Account selector',
           api: 'dashboard AccountSelector',
           sideEffects:
-            'Switches the account the bot routes to — SIM only (isAccountTradeable).',
+            'Switches the account the bot routes to — SIM, or (2026-11-29, ships OFF) the one REAL account confirmed by typing its name (red REAL badge; needs VL_REAL_ACCOUNTS=on, both accounts flat). A confirmed real account shows “Stop real entries”, which works while the trader runs and keeps exits.',
           budget: 'None.',
           undo: 'Switch back — only while the trader is stopped (the selector is disabled while it runs).',
           useWhen: 'Checking which SIM account is bound.',

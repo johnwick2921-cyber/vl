@@ -812,3 +812,61 @@ pairs.
 - The exit-drive record for the signal is kept while any leg is live; it is
   dropped when the last leg exits.
 
+
+## Real account (2026-11-29) — build `2026-11-29-r`
+
+ONE owner-confirmed real (non-SIM) account per trader, one in the whole bot.
+Ships OFF on the Go side (`VL_REAL_ACCOUNTS=on` enables real entries). The
+frames are additive: `PROTOCOL_VERSION` is unchanged.
+
+### `real_account_auth` (Go server → C# AddOn)
+
+```json
+{"type":"real_account_auth","payload":{"seq":7,"accounts":[{"account":"LTE05060792090002","trader_id":"t1","entries":true,"max_qty":1}]}}
+```
+
+- Sent on EVERY connect and reconnect, right AFTER `account_register` (the real
+  account is also in that allow-list, and the AddOn checks both) and before the
+  queued-signal flush; and again on every change.
+- The FULL set each time: it REPLACES the AddOn's set. An EMPTY `accounts` list
+  is legal and revokes every entry right (unlike `account_register`).
+- `seq` rises on every change; the AddOn ignores a `seq` older than the one it holds.
+- `entries` = new entries allowed (Go: state confirmed AND `VL_REAL_ACCOUNTS=on`);
+  `false` = exits only. `max_qty` = the AddOn refuses a real entry above it.
+- There is no exit flag: a listed account may always be exited. An account
+  dropped from the list is kept EXITS-ONLY while it holds a position or a
+  working order.
+- Strict parse: a malformed payload (seq ≤ 0, missing account/trader_id,
+  non-bool entries, non-integer max_qty, duplicate account) is refused whole and
+  changes nothing.
+
+### `real_account_auth_ack` (C# AddOn → Go server)
+
+```json
+{"type":"real_account_auth_ack","payload":{"seq":7,"accounts":["LTE05060792090002"]}}
+```
+
+The AddOn acks the set Go sent. Go counts the ack only on the current
+connection, for the current `seq`, with exactly the names it sent; a change or a
+disconnect retires it. No real entry is sent before the ack.
+
+### What the AddOn does with the set
+
+- Entry: the ACTIVE account guard stays SIM-only; a real entry must NAME its
+  account. The named target passes `IsSimAccount || AllowsEntry`, then the
+  second wall: a stop present, `1 ≤ qty ≤ max_qty`, the account flat. The
+  session-account check (`IsSessionAccount`) still applies.
+- Close: a non-SIM account is closed only when the frame NAMED it and it is listed.
+- Protective stop: a named listed account, reduce-only (a position on the same
+  side must be open).
+- Streams: positions, balances, order snapshots and position updates include
+  listed accounts.
+- `account_select` stays SIM-only.
+
+### Compatibility
+
+- An OLDER AddOn has no handler: the dispatch else-branch logs `unknown frame
+  type real_account_auth` and ignores it — SIM-only. It never acks, so Go never
+  sends a real entry (and Go also requires `FarSideProven(build, 2026-11-29-r)`).
+- An OLDER Go never sends the frame: a NEW AddOn's set stays empty — SIM-only.
+- An AddOn restart (NT8 restart) starts with an empty set until Go re-sends.
