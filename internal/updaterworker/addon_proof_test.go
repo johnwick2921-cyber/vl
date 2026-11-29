@@ -342,8 +342,10 @@ func TestProofPastJobPlaceAndReconnectProveThePlacedFile(t *testing.T) {
 	if started, k := r.runCatchup(t); started {
 		t.Fatalf("job %s placed these bytes and proved the reconnect: nothing is owed, got %s (%s)\n%s", j.JobID, k.JobID, k.State, logs())
 	}
-	if !strings.Contains(logs(), "job "+j.JobID) {
-		t.Fatalf("the not-owed line does not name the proving job %s:\n%s", j.JobID, logs())
+	// The PROOF names the job (round 3: the catch-up's placed-by-a-job rule would also
+	// skip these bytes, but says "not yet seen loaded" — it must not be what skipped).
+	if !strings.Contains(logs(), "proven: job "+j.JobID+" placed these bytes and proved the reconnect") || strings.Contains(logs(), "not yet seen loaded") {
+		t.Fatalf("the not-owed line does not name job %s as the PROOF:\n%s", j.JobID, logs())
 	}
 }
 
