@@ -189,6 +189,7 @@ type Notifier struct {
 	enqPanics atomic.Int64      // Enqueue panics (atomic: counted with no lock in the recover)
 	wake      chan struct{}
 	stop      chan struct{}
+	done      chan struct{} // closed when the worker goroutine returns
 	once      sync.Once
 }
 
@@ -226,6 +227,7 @@ func New(cfg Config) *Notifier {
 		lastQty: map[int64]float64{},
 		wake:    make(chan struct{}, 1),
 		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	safe.GoNamed("trade-alerts", n.worker)
 	return n
@@ -335,13 +337,23 @@ func (n *Notifier) Flush(timeout time.Duration) bool {
 	return false
 }
 
-// Close stops the worker (tests).
+// Close stops the worker and waits (bounded) for it to return, so nothing it
+// queued runs after Close: no log line, no store read. Only tests call it; the
+// production notifier lives as long as the process.
 func (n *Notifier) Close() {
 	if n == nil {
 		return
 	}
 	n.once.Do(func() { close(n.stop) })
+	select {
+	case <-n.done:
+	case <-time.After(closeWait):
+		logger.Warnf("📨 trade alert: worker did not stop within %s of Close", closeWait)
+	}
 }
+
+// closeWait bounds Close: a send in flight ends at its own deadline.
+const closeWait = 10 * time.Second
 
 // worker runs the drain loop and restarts it after a panic: counted
 // (WorkerRestarts), logged ERROR, after restartPause. More than
@@ -349,6 +361,7 @@ func (n *Notifier) Close() {
 // a worker that panics on every pass must not spin. Trading never waits on
 // any of it (Enqueue does not need the worker).
 func (n *Notifier) worker() {
+	defer close(n.done)
 	var restarts []time.Time
 	resumed := false
 	for {
@@ -417,6 +430,11 @@ func (n *Notifier) drain() {
 		hook()
 	}
 	for {
+		select { // stopped: handle nothing more (Close waits for this)
+		case <-n.stop:
+			return
+		default:
+		}
 		now := n.cfg.Now() // outside the lock: a panicking clock cannot leave it held
 		n.mu.Lock()
 		if len(n.q) == 0 {
