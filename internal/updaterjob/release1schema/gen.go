@@ -8,6 +8,9 @@
 //
 //	git show c6f9c0663:internal/updaterjob/job.go | go run gen.go c6f9c0663 > schema.go
 //
+// (No keyless composite literal here: the repo's MaintenanceHold census type-checks
+// this ignored file with its directory's package, where its types do not resolve.)
+//
 // Never edit schema.go by hand: it stands for a released reader, so it changes
 // only if that released reader changes (it cannot — it is released).
 package main
@@ -88,7 +91,7 @@ func main() {
 		}
 		ts.Name.Name = "R1" + ts.Name.Name
 		var b bytes.Buffer
-		if err := format.Node(&b, token.NewFileSet(), &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{ts}}); err != nil {
+		if err := format.Node(&b, token.NewFileSet(), &ast.GenDecl{Tok: token.TYPE, Specs: append(make([]ast.Spec, 0, 1), ts)}); err != nil {
 			panic(err)
 		}
 		out.Write(b.Bytes())
