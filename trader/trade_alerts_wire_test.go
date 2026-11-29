@@ -60,9 +60,17 @@ func TestTradeAlertProductionFillAndExitNeverWaitOnTelegram(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the worker never reached the sender")
 	}
+	// fill the queue from parallel goroutines and wait for it to be full, so
+	// the setup stays seconds long even under a mutant whose Enqueue sleeps
+	var fill sync.WaitGroup
 	for i := 0; i < tradealert.QueueCapDefault+50; i++ {
-		n.Enqueue(store.PositionEvent{Kind: store.PositionAdded, PositionID: wedge.ID, QtyAfter: float64(i + 3), Writer: "fill-the-queue"})
+		fill.Add(1)
+		go func(i int) {
+			defer fill.Done()
+			n.Enqueue(store.PositionEvent{Kind: store.PositionAdded, PositionID: wedge.ID, QtyAfter: float64(i + 3), Writer: "fill-the-queue"})
+		}(i)
 	}
+	fill.Wait()
 	before := n.Stats()
 	if before.Queued != tradealert.QueueCapDefault {
 		t.Fatalf("queue not full: %+v", before)
