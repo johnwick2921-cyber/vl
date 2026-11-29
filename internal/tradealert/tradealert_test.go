@@ -70,7 +70,9 @@ func addTrader(t *testing.T, st *store.Store, id, name string) {
 
 func newNotifier(t *testing.T, st *store.Store, f *fakeSender, mod ...func(*Config)) *Notifier {
 	t.Helper()
-	cfg := Config{Store: st, Send: f.send, Enabled: func() bool { return true }}
+	// no send spacing in the fixture (TestTradeAlertTradeSendsAreSpaced... pins
+	// the production 1 s default)
+	cfg := Config{Store: st, Send: f.send, Enabled: func() bool { return true }, MinSendGap: -1}
 	for _, m := range mod {
 		m(&cfg)
 	}

@@ -740,8 +740,11 @@ func (s *PositionStore) ClosePositionFully(id int64, exitPrice float64, exitOrde
 		"updated_at":          time.Now().UTC().UnixMilli(),
 	})
 	if res.Error == nil && res.RowsAffected > 0 && wasOpen {
+		// Not Settled: pnl_corrected was just reset to NULL here and the caller
+		// (the NT8 legacy close, the AI fill poll) stamps it afterwards — the
+		// observer composes after its delay. AtMs is the exit time handed in.
 		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, TraderID: pos.TraderID, Qty: pos.Quantity,
-			Price: exitPrice, QtyAfter: 0, Writer: "ClosePositionFully"})
+			Price: exitPrice, QtyAfter: 0, Writer: "ClosePositionFully", AtMs: exitTimeMs})
 	}
 	return res.Error
 }

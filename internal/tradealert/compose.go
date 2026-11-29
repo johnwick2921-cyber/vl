@@ -239,7 +239,12 @@ func levels(st *store.Store, row *store.TraderPosition) (stop, target, note stri
 func adoptedNote(row *store.TraderPosition) string {
 	switch strings.TrimSpace(row.Source) {
 	case "reconcile":
-		return "adopted from NT8 by the reconcile (no order of the bot's matched it)"
+		// The ONE writer of Source="reconcile" (trader/ninjatrader/reconcile.go,
+		// untracked positions) materializes the row when NT8 holds a position
+		// and the account-scoped AND the trader-scoped open-row lookups both
+		// found no row — it never looks at orders, so the message says what was
+		// checked: no open row.
+		return "adopted from NT8 by the reconcile (NT8 held it and the bot had no open row for it)"
 	case "snapshot":
 		return "adopted from the broker's position list at start"
 	}

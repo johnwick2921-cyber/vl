@@ -188,7 +188,10 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 		}
 		s.emit(PositionEvent{Kind: kind, PositionID: out.Position.ID, TraderID: out.Position.TraderID,
 			Qty: out.Quantity, Price: in.Price, QtyAfter: after, LegPnL: pnlPtr(out.RealizedPnL),
-			BrokerReason: in.Reason, Writer: "ApplyNT8Exit", AtMs: in.ExitMs})
+			BrokerReason: in.Reason, Writer: "ApplyNT8Exit", AtMs: in.ExitMs,
+			// the transaction above reduced / closed the row AND stamped
+			// pnl_corrected on a close: nothing left to wait for.
+			Settled: true})
 	}
 	return out, err
 }

@@ -65,9 +65,24 @@ type PositionEvent struct {
 	// BrokerReason is the broker's own word for an exit ("sl", "tp", "exit"),
 	// "" when the writer had none.
 	BrokerReason string
+	// Settled: the writer committed every column the observer reads —
+	// pnl_corrected included — in the SAME transaction as this change, so the
+	// message may be composed at once. Only ApplyNT8Exit sets it. Every other
+	// close / partial close (the legacy close path stamps pnl_corrected a few
+	// statements AFTER ClosePositionFully; the reconcile closes) is composed
+	// after the observer's compose delay, re-reading the row then.
+	Settled bool
 	// Writer names the store method that wrote it (logs and tests only).
 	Writer string
-	AtMs   int64
+	// AtMs is the FILL's time when the writer knows it: Create /
+	// CreateOpenPosition the entry time, ClosePositionFully the exit time it
+	// is handed, ApplyNT8Exit the receipt's exit time. 0 = the writer does not
+	// know it (ReducePositionQuantity, ClosePosition, ClosePositionUnresolved,
+	// UpdatePositionQuantityAndPrice, SetPositionQuantityAndPrice) and emit
+	// stamps the WALL time of the commit — the message then shows when the
+	// row was written, which for those writers is within the fill's poll /
+	// reconcile pass, not the broker's fill time.
+	AtMs int64
 }
 
 // SetEventSink installs the observer of this PositionStore's fill changes and

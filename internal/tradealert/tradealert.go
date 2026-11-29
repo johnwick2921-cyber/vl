@@ -15,12 +15,24 @@
 // GUARANTEES, each pinned in tradealert_test.go:
 //   - SEPARATE from the ops channel: its own queue, its own worker, its own
 //     budget (PerHourDefault/hour). A trade message never uses an ops slot
-//     (<=3/hour per kind, <=30/hour total) and never waits behind, or delays,
-//     an ops P0 — the two share nothing but the Telegram sender function.
+//     (<=3/hour per kind, <=30/hour total) and never sits in the ops queue.
+//     Both reach the SAME bot and chat, so the trade worker spaces its own
+//     sends >= MinSendGapDefault apart (it never waits on, or spaces, an ops
+//     send — the ops worker is not touched).
 //   - never blocks the caller: Enqueue is a mutex-guarded append to a bounded
-//     queue; when it is full the OLDEST waiting trade message is dropped
+//     queue (the lock is released by a defer, so a panic inside cannot leave
+//     it held); when it is full the OLDEST waiting trade message is dropped
 //     (counted, WARN), the newest kept. The store calls it right after the
 //     commit, so the order / close path never waits on Telegram.
+//   - compose delay: an OPEN, and a close / partial close from any writer that
+//     did not commit pnl_corrected in the same transaction (every writer but
+//     store.ApplyNT8Exit — PositionEvent.Settled), is composed
+//     ComposeDelayDefault after the fill, re-reading the row then, so the
+//     broker's stop / target and the close path's pnl_corrected stamp have
+//     landed.
+//   - the worker survives a panic: a panic anywhere in a drain pass restarts
+//     it (counted, ERROR), at most workerRestartMax times an hour; past that it
+//     stops (WorkerStopped, ERROR) instead of spinning.
 //   - no dedupe: every committed fill change is its own message (a real fill
 //     is never folded into another one).
 //   - a failed send is retried with backoff (30 s, 1, 2, 4 min; at most
@@ -44,6 +56,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vl/internal/friendmode"
@@ -64,14 +77,26 @@ const (
 	// shorter HTTP timeout, this is the worker's own backstop.
 	SendTimeoutDefault = 20 * time.Second
 	// ComposeDelayDefault: an OPEN is composed this long after the fill so the
-	// stop / target the broker accepted and the plan stamp have landed.
+	// stop / target the broker accepted and the plan stamp have landed; so is
+	// a close / partial close whose writer did not stamp pnl_corrected in the
+	// same transaction (the legacy close path stamps it a few statements after
+	// the close write).
 	ComposeDelayDefault = 3 * time.Second
+	// MinSendGapDefault spaces the trade worker's sends: the ops alerts go
+	// through the same bot to the same chat, and Telegram limits a chat to
+	// about one message a second.
+	MinSendGapDefault = time.Second
 
 	maxAttempts      = 5
 	retryBackoffBase = 30 * time.Second
 	retryBackoffMax  = 5 * time.Minute
 	retryCap         = 64
 	tickEvery        = 5 * time.Second
+
+	// workerRestartMax bounds the worker restarts in a rolling hour; one more
+	// panic past it stops the worker (WorkerStopped) instead of spinning.
+	workerRestartMax     = 10
+	workerRestartDefault = time.Second
 )
 
 // EnvVar is the environment kill switch.
@@ -99,9 +124,17 @@ type Config struct {
 	PerHour      int
 	SendTimeout  time.Duration
 	ComposeDelay time.Duration
-	Now          func() time.Time
+	// MinSendGap spaces consecutive trade sends (wall clock). 0 =
+	// MinSendGapDefault; negative = no spacing (tests).
+	MinSendGap time.Duration
+	Now        func() time.Time
 	// Enabled overrides the friend-instance refusal (tests). nil = production.
 	Enabled func() bool
+
+	// tests only (same package): drainHook runs at the top of every drain
+	// pass; restartPause replaces workerRestartDefault.
+	drainHook    func()
+	restartPause time.Duration
 }
 
 // Stats are the trade channel's counters. Counters record, never infer.
@@ -118,6 +151,9 @@ type Stats struct {
 	SkippedEnvOff    int   `json:"skipped_env_off"`
 	SkippedUnbound   int   `json:"skipped_unbound"`
 	ComposeErrors    int   `json:"compose_errors"`
+	EnqueuePanics    int64 `json:"enqueue_panics"`
+	WorkerRestarts   int   `json:"worker_restarts"`
+	WorkerStopped    bool  `json:"worker_stopped"`
 	Queued           int   `json:"queued"`
 	RetryHeld        int   `json:"retry_held"`
 	LastSentUnix     int64 `json:"last_sent_unix,omitempty"`
@@ -149,6 +185,8 @@ type Notifier struct {
 	dropLog   time.Time         // last queue-full WARN (coalesced: one line per minute)
 	dropSince int               // drops since that WARN
 	lastQty   map[int64]float64 // last open size seen per position (for "+N" on a cumulative add)
+	lastSend  time.Time         // wall time the previous send returned (MinSendGap)
+	enqPanics atomic.Int64      // Enqueue panics (atomic: counted with no lock in the recover)
 	wake      chan struct{}
 	stop      chan struct{}
 	once      sync.Once
@@ -169,6 +207,14 @@ func New(cfg Config) *Notifier {
 	if cfg.ComposeDelay < 0 { // 0 = compose at once (tests); production passes ComposeDelayDefault
 		cfg.ComposeDelay = 0
 	}
+	if cfg.MinSendGap == 0 {
+		cfg.MinSendGap = MinSendGapDefault
+	} else if cfg.MinSendGap < 0 {
+		cfg.MinSendGap = 0
+	}
+	if cfg.restartPause <= 0 {
+		cfg.restartPause = workerRestartDefault
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -185,33 +231,63 @@ func New(cfg Config) *Notifier {
 	return n
 }
 
-// Enqueue is the position-event sink. It never blocks (a mutex-guarded append)
-// and never panics into the caller. A full queue drops the OLDEST waiting
-// message, counted and logged.
+// Enqueue is the position-event sink. It never blocks (a mutex-guarded append,
+// the lock released by a defer) and never panics into the caller: a panic is
+// recovered, counted (EnqueuePanics) and logged, and that one event is lost. A
+// full queue drops the OLDEST waiting message, counted and logged.
 func (n *Notifier) Enqueue(ev store.PositionEvent) {
 	if n == nil || n.cfg.Send == nil {
 		return
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			logger.Errorf("📨 trade alert: enqueue panicked: %v — ignored", r)
+			n.enqPanics.Add(1) // atomic: never takes the lock on the panic path
+			logger.Errorf("📨 trade alert: enqueue panicked on %s pos=%d: %v — that message is lost, the position write stands", ev.Kind, ev.PositionID, r)
 		}
 	}()
-	delay := time.Duration(0)
-	if ev.Kind == store.PositionOpened {
-		delay = n.cfg.ComposeDelay
+	dropped, logDrop, since, total := n.push(ev, n.composeDelay(ev))
+	if logDrop {
+		// counted on every drop (stats.dropped_queue_full); the WARN is coalesced
+		// to one line a minute so a flood cannot also flood the log.
+		logger.Warnf("📨 trade alert: queue full (%d) — dropped %d oldest waiting message(s) to keep the newest (latest: %s pos=%d); total dropped %d", n.cfg.QueueCap, since, dropped.ev.Kind, dropped.ev.PositionID, total)
 	}
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// composeDelay: an OPEN waits for the broker's stop / target; a close or
+// partial close waits for its pnl_corrected stamp unless the writer committed
+// it in the same transaction (Settled — store.ApplyNT8Exit). An ADD is
+// composed at once.
+func (n *Notifier) composeDelay(ev store.PositionEvent) time.Duration {
+	switch ev.Kind {
+	case store.PositionOpened:
+		return n.cfg.ComposeDelay
+	case store.PositionClosed, store.PositionReduced:
+		if ev.Settled {
+			return 0
+		}
+		return n.cfg.ComposeDelay
+	}
+	return 0
+}
+
+// push appends under the lock, released by a defer: a panic in here (the
+// clock, an append) can never leave the notifier locked.
+func (n *Notifier) push(ev store.PositionEvent, delay time.Duration) (dropped *queued, logDrop bool, since, total int) {
 	n.mu.Lock()
+	defer n.mu.Unlock()
+	readyAt := n.cfg.Now().Add(delay)
 	n.stats.Enqueued++
-	var dropped *queued
 	if len(n.q) >= n.cfg.QueueCap {
 		d := n.q[0]
 		dropped = &d
 		n.q = append(n.q[:0:0], n.q[1:]...)
 		n.stats.DroppedQueueFull++
 	}
-	n.q = append(n.q, queued{ev: ev, readyAt: n.cfg.Now().Add(delay)})
-	logDrop, since := false, 0
+	n.q = append(n.q, queued{ev: ev, readyAt: readyAt})
 	if dropped != nil {
 		n.dropSince++
 		if wall := time.Now(); wall.Sub(n.dropLog) >= time.Minute {
@@ -219,16 +295,7 @@ func (n *Notifier) Enqueue(ev store.PositionEvent) {
 			n.dropLog, n.dropSince = wall, 0
 		}
 	}
-	n.mu.Unlock()
-	if logDrop {
-		// counted on every drop (stats.dropped_queue_full); the WARN is coalesced
-		// to one line a minute so a flood cannot also flood the log.
-		logger.Warnf("📨 trade alert: queue full (%d) — dropped %d oldest waiting message(s) to keep the newest (latest: %s pos=%d); total dropped %d", n.cfg.QueueCap, since, dropped.ev.Kind, dropped.ev.PositionID, n.Stats().DroppedQueueFull)
-	}
-	select {
-	case n.wake <- struct{}{}:
-	default:
-	}
+	return dropped, logDrop, since, n.stats.DroppedQueueFull
 }
 
 // Stats returns a copy of the counters.
@@ -241,6 +308,7 @@ func (n *Notifier) Stats() Stats {
 	st := n.stats
 	st.Queued = len(n.q)
 	st.RetryHeld = len(n.retry)
+	st.EnqueuePanics = n.enqPanics.Load()
 	return st
 }
 
@@ -275,13 +343,67 @@ func (n *Notifier) Close() {
 	n.once.Do(func() { close(n.stop) })
 }
 
+// worker runs the drain loop and restarts it after a panic: counted
+// (WorkerRestarts), logged ERROR, after restartPause. More than
+// workerRestartMax restarts in a rolling hour stops it (WorkerStopped, ERROR):
+// a worker that panics on every pass must not spin. Trading never waits on
+// any of it (Enqueue does not need the worker).
 func (n *Notifier) worker() {
-	t := time.NewTicker(tickEvery)
-	defer t.Stop()
+	var restarts []time.Time
+	resumed := false
 	for {
+		stopped, r := n.runWorker(resumed)
+		if stopped {
+			return
+		}
+		resumed = true
+		wall := time.Now()
+		live := restarts[:0]
+		for _, at := range restarts {
+			if wall.Sub(at) < time.Hour {
+				live = append(live, at)
+			}
+		}
+		restarts = live
+		n.mu.Lock()
+		n.busy = false // a pass that panicked never cleared it
+		if len(restarts) >= workerRestartMax {
+			n.stats.WorkerStopped = true
+			n.mu.Unlock()
+			logger.Errorf("📨 trade alert: worker panicked again (%v) after %d restarts within an hour — STOPPED: no trade message is sent until the bot restarts; trading is unaffected", r, len(restarts))
+			return
+		}
+		restarts = append(restarts, wall)
+		n.stats.WorkerRestarts++
+		count := n.stats.WorkerRestarts
+		n.mu.Unlock()
+		logger.Errorf("📨 trade alert: worker panicked: %v — restarting in %s (restart %d, %d in the last hour; stops past %d)", r, n.cfg.restartPause, count, len(restarts), workerRestartMax)
 		select {
 		case <-n.stop:
 			return
+		case <-time.After(n.cfg.restartPause):
+		}
+	}
+}
+
+// runWorker is one life of the drain loop: (true, nil) on Close, (false, r)
+// on a panic. A restarted life drains at once (the wake that queued the
+// pending events was consumed by the life that panicked).
+func (n *Notifier) runWorker(drainFirst bool) (stopped bool, rec interface{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			stopped, rec = false, r
+		}
+	}()
+	t := time.NewTicker(tickEvery)
+	defer t.Stop()
+	if drainFirst {
+		n.drain()
+	}
+	for {
+		select {
+		case <-n.stop:
+			return true, nil
 		case <-n.wake:
 		case <-t.C:
 		}
@@ -291,14 +413,17 @@ func (n *Notifier) worker() {
 
 // drain handles every ready event, then every due retry.
 func (n *Notifier) drain() {
+	if hook := n.cfg.drainHook; hook != nil {
+		hook()
+	}
 	for {
+		now := n.cfg.Now() // outside the lock: a panicking clock cannot leave it held
 		n.mu.Lock()
 		if len(n.q) == 0 {
 			n.mu.Unlock()
 			break
 		}
 		head := n.q[0]
-		now := n.cfg.Now()
 		if now.Before(head.readyAt) {
 			n.mu.Unlock()
 			// wait out the compose delay of the head (bounded by the config),
@@ -422,35 +547,41 @@ func (n *Notifier) budgetLocked(now time.Time) bool {
 // attempt sends one message (first try or retry) under the budget and a
 // deadline, and files a failure for a backed-off retry.
 func (n *Notifier) attempt(m retryMsg) {
-	n.mu.Lock()
 	now := n.cfg.Now()
+	n.mu.Lock()
 	if !n.budgetLocked(now) {
 		n.stats.DroppedBudget++
 		n.mu.Unlock()
 		logger.Warnf("📨 trade alert: hourly budget (%d) spent — message dropped: %s", n.cfg.PerHour, firstLine(m.text))
 		return
 	}
+	last := n.lastSend
 	n.mu.Unlock()
+	if !n.spaceAfter(last) {
+		return // Close while spacing
+	}
 	err := n.sendWithDeadline(m.text)
+	end := n.cfg.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.lastSend = time.Now()
 	switch {
 	case err == nil:
 		n.stats.Sent++
-		n.stats.LastSentUnix = n.cfg.Now().Unix()
+		n.stats.LastSentUnix = end.Unix()
 		logger.Infof("📨 trade alert: SENT (attempt %d) %s", m.attempts+1, firstLine(m.text))
 	case errors.Is(err, ownerpush.ErrNotBound):
 		n.stats.SkippedUnbound++
 	default:
 		n.stats.Failed++
-		n.stats.LastFailUnix = n.cfg.Now().Unix()
+		n.stats.LastFailUnix = end.Unix()
 		m.attempts++
 		if m.attempts >= maxAttempts {
 			n.stats.GaveUp++
 			logger.Errorf("📨 trade alert: SEND FAILED %d times — given up: %s (%s)", m.attempts, firstLine(m.text), ownerpush.Scrub(err.Error()))
 			return
 		}
-		m.notBefore = n.cfg.Now().Add(backoff(m.attempts))
+		m.notBefore = end.Add(backoff(m.attempts))
 		if len(n.retry) >= retryCap {
 			n.retry = append(n.retry[:0:0], n.retry[1:]...)
 			n.stats.DroppedRetryFull++
@@ -458,6 +589,24 @@ func (n *Notifier) attempt(m retryMsg) {
 		}
 		n.retry = append(n.retry, m)
 		logger.Warnf("📨 trade alert: SEND FAILED (attempt %d): %s — retry in %s (%s)", m.attempts, firstLine(m.text), backoff(m.attempts), ownerpush.Scrub(err.Error()))
+	}
+}
+
+// spaceAfter waits (on the trade worker only) until MinSendGap has passed
+// since the previous trade send returned; false = the notifier was closed.
+func (n *Notifier) spaceAfter(last time.Time) bool {
+	if n.cfg.MinSendGap <= 0 || last.IsZero() {
+		return true
+	}
+	wait := n.cfg.MinSendGap - time.Since(last)
+	if wait <= 0 {
+		return true
+	}
+	select {
+	case <-n.stop:
+		return false
+	case <-time.After(wait):
+		return true
 	}
 }
 
@@ -473,8 +622,8 @@ func backoff(failures int) time.Duration {
 }
 
 func (n *Notifier) retryDue() {
-	n.mu.Lock()
 	now := n.cfg.Now()
+	n.mu.Lock()
 	var due, keep []retryMsg
 	for _, m := range n.retry {
 		if now.Before(m.notBefore) {
@@ -569,7 +718,7 @@ func BootLine(st *store.Store) string {
 	if !EnvEnabled() {
 		state = "off (" + EnvVar + "=" + os.Getenv(EnvVar) + ")"
 	}
-	line := fmt.Sprintf("trade_alerts=%s · position opened / added / partly closed / closed -> the owner's bound Telegram chat, one message per fill change, own budget <=%d/hour and own queue (%d, full = drop oldest) separate from the ops alerts · failed sends retried %d times with backoff · per-trader switch in the Telegram dialog", state, PerHourDefault, QueueCapDefault, maxAttempts-1)
+	line := fmt.Sprintf("trade_alerts=%s · position opened / added / partly closed / closed -> the owner's bound Telegram chat, one message per fill change, own budget <=%d/hour and own queue (%d, full = drop oldest) separate from the ops alerts (same chat; trade sends spaced >=%s) · failed sends retried %d times with backoff · worker restarts after a panic (<=%d/hour) · per-trader switch in the Telegram dialog", state, PerHourDefault, QueueCapDefault, MinSendGapDefault, maxAttempts-1, workerRestartMax)
 	if st == nil {
 		return line + " · traders: n/a (no store)"
 	}
