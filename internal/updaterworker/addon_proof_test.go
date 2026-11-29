@@ -301,8 +301,9 @@ func TestProofNoAckMoveCheckErrorIsOwed(t *testing.T) {
 
 // (8) A COMPLETED past job that placed exactly these bytes (addon_place) and proved the
 // reconnect with the build (addon_reconnect) is proof too: here a catch-up with NT8 open
-// rebuilds, places, restarts and reconnects; the ack-written record is moved aside (the
-// job file alone must prove it); with no ack and NT8 closed nothing is owed.
+// rebuilds, places, restarts and reconnects; the reconnect's ack records the placed sha
+// (checked), then the proof file is moved aside (the job file alone must prove it); with
+// no ack and NT8 closed nothing is owed.
 func TestProofPastJobPlaceAndReconnectProveThePlacedFile(t *testing.T) {
 	r := newRig(t, withStaleAddon()) // release boxNewBuild, NT8 runs boxOldBuild
 	logs := captureLog(r)
@@ -313,6 +314,15 @@ func TestProofPastJobPlaceAndReconnectProveThePlacedFile(t *testing.T) {
 	}
 	if got := fileSHA(t, placedDLL(r)); got != j.Addon.Sha256 {
 		t.Fatalf("placed sha %s, the job placed %s", got, j.Addon.Sha256)
+	}
+	reconnectProof := false
+	for _, rec := range proofRecords(t, r) {
+		if rec["sha256"] == j.Addon.Sha256 && rec["build_id"] == boxNewBuild && strings.Contains(rec["source"], "job "+j.JobID+" addon_reconnect") {
+			reconnectProof = true
+		}
+	}
+	if !reconnectProof {
+		t.Fatalf("the reconnect's ack (build %q) recorded no proof for the placed sha %s: %+v", boxNewBuild, j.Addon.Sha256, proofRecords(t, r))
 	}
 	if err := os.Rename(proofFile(r), proofFile(r)+".aside"); err != nil {
 		t.Fatalf("the reconnect wrote no proof record to move aside: %v", err)
