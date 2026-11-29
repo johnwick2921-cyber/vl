@@ -11,6 +11,9 @@ package trader
 //     closed) read OPEN, so checkFeedDown raised a P0 FEED DOWN (an owner-push
 //     kind) at ~17:10; and Thu 11-26 evening (trading date 11-27, shortened —
 //     CME reopens 17:00) read CLOSED.
+//   - 2026-11-29 (owner ruling: CME real hours): 11-26 is SHORTENED 12:00, not
+//     closed, so the Wed 11-25 evening is a trading session in BOTH gates; the
+//     closed-evening case is now pinned on the eve of Good Friday 2027.
 //
 // Production call sites: admitEntry (mentor arm), checks.JudgeSeries with the
 // shipped data-truth calendar, checkFeedDown, ownerPushKind.
@@ -55,6 +58,12 @@ func TestThanksgivingEveTradingAndDataGatesAgree(t *testing.T) {
 		t.Fatalf("control: an ordinary Wed 20:00 CT with a 3h evening hole must block, got %v %q", b, why)
 	}
 
+	// Wed 11-25 evening — trading date 11-26 Thanksgiving. Owner ruling
+	// 2026-11-29 (CME real hours, replacing the 2026-09-07 FULL CLOSURE): CME
+	// opens 17:00 Wed and halts equity at 12:00 Thu, so this evening is a
+	// TRADING session. The arm passes the CME gate, and the data gate now
+	// catches the same 3-hour hole an ordinary evening would (before, the gate
+	// refused every arm and the data gate called every minute "not expected").
 	day := time.Date(2026, 11, 25, 0, 0, 0, 0, ct)
 	for _, hhmm := range [][2]int{{17, 0}, {17, 15}, {20, 0}, {23, 59}} {
 		now := day.Add(time.Duration(hhmm[0])*time.Hour + time.Duration(hhmm[1])*time.Minute)
@@ -62,11 +71,35 @@ func TestThanksgivingEveTradingAndDataGatesAgree(t *testing.T) {
 			t.Errorf("%s: IsCMEOpen=%v but IsCMETradingExpected=%v — the trading and data gates disagree",
 				now.Format("2006-01-02 15:04"), kernel.IsCMEOpen(now), kernel.IsCMETradingExpected(now))
 		}
-		r, refused := at.admitEntry(admitIntent{Path: admitArm, MentorArm: true, Symbol: "MNQ", Action: "open_long", Now: now, Key: "l12"})
-		if !refused || !strings.HasPrefix(r, "cme_closed") || !strings.Contains(r, "Thanksgiving") {
-			t.Errorf("%s CT (trading date 11-26 = Thanksgiving, FULL CLOSURE): a mentor arm must be refused cme_closed naming the holiday, got refused=%v %q",
+		if !kernel.IsCMEOpen(now) {
+			t.Errorf("%s CT (Thanksgiving eve, CME 17:00 open): IsCMEOpen=false", now.Format("2006-01-02 15:04"))
+		}
+		if r, refused := at.admitEntry(admitIntent{Path: admitArm, MentorArm: true, Symbol: "MNQ", Action: "open_long", Now: now, Key: "l12"}); refused && strings.HasPrefix(r, "cme_closed") {
+			t.Errorf("%s CT (Thanksgiving eve, CME open): a mentor arm must pass the CME gate, got %q", now.Format("2006-01-02 15:04"), r)
+		}
+	}
+	if b, why := checks.JudgeSeries(spec, eveningHoleBars(day), day.Add(20*time.Hour), open); !b {
+		t.Errorf("Wed 11-25 20:00 CT (Thanksgiving eve, CME open) with a 3h evening hole must block like any evening, got %v %q", b, why)
+	}
+
+	// A trading date CME DOES close keeps its evening shut: Thu 2027-03-25,
+	// the eve of Good Friday 2027 (CME: 03-25 16:00 closed, next open Sun
+	// 03-28 17:00).
+	gf := time.Date(2027, 3, 25, 0, 0, 0, 0, ct)
+	for _, hhmm := range [][2]int{{17, 0}, {20, 0}, {23, 59}} {
+		now := gf.Add(time.Duration(hhmm[0])*time.Hour + time.Duration(hhmm[1])*time.Minute)
+		if kernel.IsCMEOpen(now) != kernel.IsCMETradingExpected(now) {
+			t.Errorf("%s: IsCMEOpen=%v but IsCMETradingExpected=%v — the trading and data gates disagree",
+				now.Format("2006-01-02 15:04"), kernel.IsCMEOpen(now), kernel.IsCMETradingExpected(now))
+		}
+		r, refused := at.admitEntry(admitIntent{Path: admitArm, MentorArm: true, Symbol: "MNQ", Action: "open_long", Now: now, Key: "gf"})
+		if !refused || !strings.HasPrefix(r, "cme_closed") || !strings.Contains(r, "Good Friday") {
+			t.Errorf("%s CT (trading date 2027-03-26 = Good Friday, CME closed): a mentor arm must be refused cme_closed naming the holiday, got refused=%v %q",
 				now.Format("2006-01-02 15:04"), refused, r)
 		}
+	}
+	if b, why := checks.JudgeSeries(spec, eveningHoleBars(gf), gf.Add(20*time.Hour), open); b {
+		t.Errorf("Thu 2027-03-25 20:00 CT (Good Friday eve, CME closed): the evening is not expected, so no hole may block, got %v %q", b, why)
 	}
 }
 

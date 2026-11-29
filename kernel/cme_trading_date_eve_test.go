@@ -23,11 +23,16 @@ func TestEveningFollowsTradingDateCalendarRow(t *testing.T) {
 		reasonHas  string // when closed
 		nextOpenAt time.Time
 	}{
-		// Wed 11-25 evening → trading date 11-26 Thanksgiving, a FULL CLOSURE.
-		{"Wed 11-25 17:00 (Thanksgiving eve)", evCT(2026, 11, 25, 17, 0), false, "Thanksgiving Day", evCT(2026, 11, 26, 17, 0)},
-		{"Wed 11-25 23:59 (Thanksgiving eve)", evCT(2026, 11, 25, 23, 59), false, "Thanksgiving Day", evCT(2026, 11, 26, 17, 0)},
-		// Thanksgiving day itself, then the 17:00 reopen for the shortened 11-27.
-		{"Thu 11-26 10:00 (Thanksgiving)", evCT(2026, 11, 26, 10, 0), false, "holiday", evCT(2026, 11, 26, 17, 0)},
+		// Wed 11-25 evening → trading date 11-26 Thanksgiving, SHORTENED 12:00
+		// (owner ruling 2026-11-29: CME real hours — "11-25 17:00 open (td
+		// 11-27); 11-26 12:00 preopen, 17:00 open"). It replaces the 2026-09-07
+		// FULL CLOSURE ruling that kept this evening shut while MNQ traded.
+		{"Wed 11-25 17:00 (Thanksgiving eve)", evCT(2026, 11, 25, 17, 0), true, "", time.Time{}},
+		{"Wed 11-25 23:59 (Thanksgiving eve)", evCT(2026, 11, 25, 23, 59), true, "", time.Time{}},
+		// Thanksgiving morning trades; CME halts equity at 12:00, reopens 17:00
+		// for the shortened 11-27.
+		{"Thu 11-26 10:00 (Thanksgiving morning)", evCT(2026, 11, 26, 10, 0), true, "", time.Time{}},
+		{"Thu 11-26 12:00 (Thanksgiving halt)", evCT(2026, 11, 26, 12, 0), false, "early close 12:00", evCT(2026, 11, 26, 17, 0)},
 		{"Thu 11-26 17:00 (11-27 session)", evCT(2026, 11, 26, 17, 0), true, "", time.Time{}},
 		{"Thu 11-26 23:00 (11-27 session)", evCT(2026, 11, 26, 23, 0), true, "", time.Time{}},
 		// Christmas Eve: FINAL 12:15 close, no Thursday evening session.
@@ -36,12 +41,17 @@ func TestEveningFollowsTradingDateCalendarRow(t *testing.T) {
 		// New Year's Eve: a normal day, closed evening into 2027-01-01.
 		{"Thu 12-31 13:00", evCT(2026, 12, 31, 13, 0), true, "", time.Time{}},
 		{"Thu 12-31 17:15", evCT(2026, 12, 31, 17, 15), false, "New Year's Day", evCT(2027, 1, 3, 17, 0)},
-		// Sunday evenings before the 2027 Monday holidays.
-		{"Sun 2027-01-17 19:00 (MLK)", evCT(2027, 1, 17, 19, 0), false, "MLK Day", evCT(2027, 1, 18, 17, 0)},
-		{"Sun 2027-02-14 19:00 (Presidents)", evCT(2027, 2, 14, 19, 0), false, "Presidents Day", evCT(2027, 2, 15, 17, 0)},
-		{"Sun 2027-05-30 19:00 (Memorial)", evCT(2027, 5, 30, 19, 0), false, "Memorial Day", evCT(2027, 5, 31, 17, 0)},
-		{"Sun 2027-07-04 19:00 (Jul-4 observed)", evCT(2027, 7, 4, 19, 0), false, "Independence Day", evCT(2027, 7, 5, 17, 0)},
-		{"Sun 2027-09-05 19:00 (Labor)", evCT(2027, 9, 5, 19, 0), false, "Labor Day", evCT(2027, 9, 6, 17, 0)},
+		// Sunday evenings before the 2027 Monday holidays OPEN (CME: "17:00
+		// open" on the Sunday; the Monday halts at 12:00).
+		{"Sun 2027-01-17 19:00 (MLK)", evCT(2027, 1, 17, 19, 0), true, "", time.Time{}},
+		{"Sun 2027-02-14 19:00 (Presidents)", evCT(2027, 2, 14, 19, 0), true, "", time.Time{}},
+		{"Sun 2027-05-30 19:00 (Memorial)", evCT(2027, 5, 30, 19, 0), true, "", time.Time{}},
+		{"Sun 2027-07-04 19:00 (Jul-4 observed)", evCT(2027, 7, 4, 19, 0), true, "", time.Time{}},
+		{"Sun 2027-09-05 19:00 (Labor)", evCT(2027, 9, 5, 19, 0), true, "", time.Time{}},
+		{"Mon 2027-01-18 12:30 (MLK halt)", evCT(2027, 1, 18, 12, 30), false, "early close 12:00", evCT(2027, 1, 18, 17, 0)},
+		// The evenings before the dates CME DOES close stay shut, naming the day.
+		{"Thu 2027-03-25 17:15 (Good Friday eve)", evCT(2027, 3, 25, 17, 15), false, "Good Friday", evCT(2027, 3, 28, 17, 0)},
+		{"Thu 2027-12-23 17:15 (Christmas observed eve)", evCT(2027, 12, 23, 17, 15), false, "Christmas", evCT(2027, 12, 26, 17, 0)},
 		// Ordinary controls stay open.
 		{"Wed 11-18 20:00 (ordinary)", evCT(2026, 11, 18, 20, 0), true, "", time.Time{}},
 		{"Sun 11-29 17:00 (ordinary reopen)", evCT(2026, 11, 29, 17, 0), true, "", time.Time{}},
@@ -73,8 +83,11 @@ func TestEveningFollowsTradingDateCalendarRow(t *testing.T) {
 	if st := SessionStateAt(evCT(2026, 11, 26, 18, 0)); st.Date != "2026-11-27" || st.Class != SessionShortened {
 		t.Errorf("SessionStateAt(Thu 11-26 18:00) = %s %s, want 2026-11-27 shortened (the session it belongs to)", st.Date, st.Class)
 	}
-	if st := SessionStateAt(evCT(2026, 11, 26, 10, 0)); st.Date != "2026-11-26" || st.Class != SessionClosed {
-		t.Errorf("SessionStateAt(Thu 11-26 10:00) = %s %s, want 2026-11-26 closed (daytime unchanged)", st.Date, st.Class)
+	if st := SessionStateAt(evCT(2026, 11, 26, 10, 0)); st.Date != "2026-11-26" || st.Class != SessionShortened || CloseHHMMCT(st.Close) != "12:00" {
+		t.Errorf("SessionStateAt(Thu 11-26 10:00) = %s %s, want 2026-11-26 shortened 12:00 (CME real hours)", st.Date, st.Class)
+	}
+	if st := SessionStateAt(evCT(2026, 11, 25, 20, 0)); st.Date != "2026-11-26" || st.Class != SessionShortened {
+		t.Errorf("SessionStateAt(Wed 11-25 20:00) = %s %s, want 2026-11-26 shortened (the session it belongs to)", st.Date, st.Class)
 	}
 }
 
