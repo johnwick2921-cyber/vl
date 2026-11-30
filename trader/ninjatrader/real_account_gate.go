@@ -19,6 +19,8 @@ package ninjatrader
 //  2. the account is the trader's bound account AND confirmed for THIS trader
 //     (the typed-name confirmation, sent to the AddOn as real_account_auth)
 //  3. entries are on for it (not exits_only)
+//     3b. the CME trading date's calendar row is "normal", and no early close
+//     is within 30 min (RealCalendarRefusal, release/combined-1130)
 //  4. NT_ALLOWED_ACCOUNTS is set and names it (required for a real account)
 //  5. the AddOn acked the current set on the current connection
 //  6. the AddOn build proves MinAddonBuildRealAccount (the second wall)
@@ -38,6 +40,7 @@ import (
 	"time"
 
 	"vl/config"
+	"vl/kernel"
 	ntwire "vl/provider/ninjatrader"
 )
 
@@ -47,6 +50,55 @@ import (
 // telemetry.ErrorAnnounceFunc) that other tests' fill goroutines read: the
 // -race gate caught exactly that on 288d3cd2c (TestRealAccountOpenWithBracket…).
 var realAllowedAccounts = func() []string { return config.Get().AllowedNTAccounts }
+
+// realGateNow is the clock the real-entry gate judges the CME calendar at
+// (release/combined-1130). A seam so the gate's tests judge a CME date at a
+// clock they control; production reads the wall clock.
+var realGateNow = time.Now
+
+// realEarlyCloseLead: no new real entry in the last 30 minutes before ANY
+// early close (release/combined-1130).
+const realEarlyCloseLead = 30 * time.Minute
+
+// RealCalendarRefusal is the CME-calendar leg of the real-entry gate
+// (release/combined-1130, owner rule): a real ENTRY is sent only on a trading
+// date whose calendar row is "normal". A shortened / early-close date, a
+// holiday morning (Good Friday 2026 halts 08:15), a closure, an evening that
+// belongs to such a date (the row is the TRADING date's, CMETradingDateKey),
+// an unreadable close and a year the calendar does not cover all refuse —
+// unknown is never read as normal. Inside the last 30 minutes before any
+// early close the refusal names that instead. Exits never read this (the
+// early-close flat on a real account must pass); SIM never reaches it.
+// "" = a normal date.
+func RealCalendarRefusal(now time.Time) string {
+	for _, probe := range []time.Time{now, now.Add(realEarlyCloseLead)} {
+		st := kernel.SessionStateAt(probe)
+		if st.Class == kernel.SessionShortened && st.HasClose && !now.Before(st.Close.Add(-realEarlyCloseLead)) {
+			return fmt.Sprintf("CME early close at %s CT (%s, trading date %s) — no new real-account entries in the last 30 min before an early close",
+				kernel.CloseHHMMCT(st.Close), st.Name, st.Date)
+		}
+	}
+	st := kernel.SessionStateAt(now)
+	if !st.YearCovered {
+		return fmt.Sprintf("the CME session calendar does not cover trading date %s — a real entry needs a normal CME session, and an unchecked year is not one", st.Date)
+	}
+	if st.Class == kernel.SessionNormal {
+		return ""
+	}
+	what := strings.ToUpper(string(st.Class))
+	switch {
+	case st.Class == kernel.SessionShortened && st.HasClose:
+		what += ", closes " + kernel.CloseHHMMCT(st.Close) + " CT"
+	case st.CloseUnreadable:
+		what += ", close time unreadable"
+	}
+	name := st.Name
+	if name == "" {
+		name = "calendar row"
+	}
+	return fmt.Sprintf("trading date %s is not a normal CME session (%s: %s) — no new real-account entries on a shortened, early-close or holiday date",
+		st.Date, name, what)
+}
 
 // realPositionsFreshFor is how old the positions frame of a real account may
 // be when an entry is judged. The AddOn re-sends every account's positions on
@@ -149,6 +201,9 @@ func (t *TCPTrader) realEntryRefusal(name string, qty float64) string {
 	}
 	if !auth.Entries {
 		return "exits only — new entries are stopped for this real account"
+	}
+	if why := RealCalendarRefusal(realGateNow()); why != "" {
+		return why
 	}
 	allowed := false
 	for _, a := range realAllowedAccounts() {

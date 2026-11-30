@@ -37,6 +37,9 @@ func newRealGateFixture(t *testing.T) *realGateFixture {
 	t.Setenv("VL_REAL_ACCOUNTS", "on")
 	t.Setenv("VL_REAL_MAX_CONTRACTS", "")
 	setAllowList(t, "Sim101,LTE1")
+	// The calendar leg (release/combined-1130) is judged at a clock the test
+	// controls: an ordinary Tuesday, so no row depends on the day the suite runs.
+	setRealGateClock(t, realCalAt(t, 2026, 12, 1, 10, 0))
 	srv := ntwire.NewTCPServer(nil)
 	srv.SetAccountsList([]ntwire.AccountInfo{{Name: "Sim101", IsSim: true}, {Name: "LTE1", IsSim: false}, {Name: "LTE2", IsSim: false}}, "Sim101")
 	if err := srv.SetRealAccountAuthFor("t1", &ntwire.RealAccountAuthEntry{Account: "LTE1", Entries: true, MaxQty: 1}); err != nil {
