@@ -584,7 +584,14 @@ func TestClosedMarketIsNotAHole(t *testing.T) {
 	}{
 		{"daily break Tue 16:00–17:00", ct(2026, 10, 13, 15, 55), ct(2026, 10, 13, 15, 59), ct(2026, 10, 13, 17, 0), ct(2026, 10, 13, 17, 2)},
 		{"weekend Fri 16:00 → Sun 17:00", ct(2026, 10, 9, 15, 56), ct(2026, 10, 9, 15, 59), ct(2026, 10, 11, 17, 0), ct(2026, 10, 11, 17, 1)},
-		{"Good Friday closed (Thu → Sun)", ct(2026, 4, 2, 15, 56), ct(2026, 4, 2, 15, 59), ct(2026, 4, 5, 17, 0), ct(2026, 4, 5, 17, 1)},
+		// The pin was "Good Friday 2026 closed (Thu → Sun)" until the owner ruling
+		// 2026-11-29 (CME real hours): CME traded Good Friday 2026 to 08:15, so
+		// its Thursday evening is an open session now. The holiday closes below
+		// are CME's real ones, and lie in the past (the wire refuses bars from
+		// the future, so Good Friday 2027 is pinned in the unit test below).
+		{"Good Friday 2026 08:15 close → Sun", ct(2026, 4, 3, 8, 11), ct(2026, 4, 3, 8, 14), ct(2026, 4, 5, 17, 0), ct(2026, 4, 5, 17, 1)},
+		{"Thanksgiving 2026 halt Thu 12:00 → 17:00", ct(2026, 11, 26, 11, 56), ct(2026, 11, 26, 11, 59), ct(2026, 11, 26, 17, 0), ct(2026, 11, 26, 17, 1)},
+		{"July 3 2026 12:00 close → Sun", ct(2026, 7, 3, 11, 56), ct(2026, 7, 3, 11, 59), ct(2026, 7, 5, 17, 0), ct(2026, 7, 5, 17, 1)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -623,10 +630,15 @@ func TestFindBarHolesThresholdAndCalendar(t *testing.T) {
 	if got := findBarHoles([]int64{m(ct(2026, 10, 14, 15, 50)), m(ct(2026, 10, 14, 17, 10))}, 3, open); len(got) != 1 || got[0].OpenMissing != 19 {
 		t.Fatalf("a hole straddling the break counts only its open minutes: %+v", got)
 	}
-	// Thu 04-02 15:59 then Sun 04-05 17:00 — Good Friday is closed, and so is
-	// the Thursday evening session that would have belonged to it
-	if got := findBarHoles([]int64{m(ct(2026, 4, 2, 15, 59)), m(ct(2026, 4, 5, 17, 0))}, 3, open); len(got) != 0 {
+	// Thu 2027-03-25 15:59 then Sun 03-28 17:00 — Good Friday 2027 is closed
+	// (CME), and so is the Thursday evening session that would have belonged to it
+	if got := findBarHoles([]int64{m(ct(2027, 3, 25, 15, 59)), m(ct(2027, 3, 28, 17, 0))}, 3, open); len(got) != 0 {
 		t.Fatalf("a holiday close (by trading date) is not missing: %+v", got)
+	}
+	// Good Friday 2026 traded Thu 17:00 → Fri 08:15 (CME; owner ruling
+	// 2026-11-29): the same gap there IS 915 open minutes missing.
+	if got := findBarHoles([]int64{m(ct(2026, 4, 2, 15, 59)), m(ct(2026, 4, 5, 17, 0))}, 3, open); len(got) != 1 || got[0].OpenMissing != 915 {
+		t.Fatalf("Good Friday 2026 (CME 08:15 close) Thu 17:00 → Fri 08:14 is expected: %+v", got)
 	}
 	// …while an ordinary Thursday evening IS expected: 10-15 17:00 → 17:30
 	if got := findBarHoles([]int64{m(ct(2026, 10, 15, 17, 0)), m(ct(2026, 10, 15, 17, 30))}, 3, open); len(got) != 1 || got[0].OpenMissing != 29 {
@@ -744,18 +756,23 @@ func TestSendWindowCatchesEveryTickerPhase(t *testing.T) {
 
 func TestHoleOutsideTheReplayWindowIsRetired(t *testing.T) {
 	f := newGHFixture(t)
-	f.stream(ct(2026, 10, 9, 10, 0), ct(2026, 10, 9, 10, 5))   // Fri 10-09
+	// m444 review round 2: a hole older than the STANDARD replay is asked for
+	// DEEPLY; only one older than the deepest ask (8640 1m bars, ~6 sessions) is
+	// retired — Fri 09-25 → Wed 10-14 is ~13 sessions.
+	f.stream(ct(2026, 9, 25, 10, 0), ct(2026, 9, 25, 10, 5))   // Fri 09-25
 	f.stream(ct(2026, 10, 14, 7, 48), ct(2026, 10, 14, 7, 49)) // Wed 10-14
 	waitFor(t, "the tracker to open the Fri→Wed hole", func() bool { return len(f.holes()) == 1 })
 	det := f.clk.Now()
 	f.tr.tick(det.Add(61 * time.Second))
-	f.noNewReRequest(0, "a hole beyond the 2000-bar replay reach is never asked for")
-	if hs := f.holes(); len(hs) != 0 {
-		t.Fatalf("the hole must be retired: %+v\n%s", hs, f.sink.dump())
+	f.noNewReRequest(0, "a hole beyond even the deepest ask is never asked for")
+	// m444: a retired hole STAYS LISTED (state "retired") — dropping it let the
+	// persistent gap audit re-find and re-announce it on every pass.
+	if hs := f.holes(); len(hs) != 1 || hs[0].State != holeStateRetired {
+		t.Fatalf("the hole must be retired and stay listed: %+v\n%s", hs, f.sink.dump())
 	}
-	if f.sink.count("bars hole RETIRED: MNQ 1m 10-09 10:06–10-14 07:48 CT on MNQ 12-26 — outside NT8's replay window: a re-request replays the last 2000 1m bars") != 1 ||
+	if f.sink.count("bars hole RETIRED: MNQ 1m 09-25 10:06–10-14 07:48 CT on MNQ 12-26 — older than the bot can ask NT8 for: the standard re-request replays the last 2000 1m bars, a deep one at most 4800") != 1 ||
 		f.sink.count("so this hole stays") != 1 {
-		t.Fatalf("the retirement must be said once, naming the replay window:\n%s", f.sink.dump())
+		t.Fatalf("the retirement must be said once, naming both reaches:\n%s", f.sink.dump())
 	}
 	if d := f.delta(); d.Refused != 1 || d.Unfilled != 0 || d.Rerequests != 0 {
 		t.Fatalf("refused +%d unfilled +%d sent +%d — retired once, counted, never sent", d.Refused, d.Unfilled, d.Rerequests)
@@ -786,8 +803,9 @@ func (c *countingHoleStore) reads() int { c.mu.Lock(); defer c.mu.Unlock(); retu
 // TestSlowRetriesAreCappedInTotal — after the four scheduled attempts, at most
 // barHoleSlowCapTotal (8) slow re-requests per hole, IN TOTAL (the old cap was
 // 24 per session-day, reset at every 17:00 roll — forever). The spent line is
-// said once, and a spent hole is never read from the store again (#23 review
-// P3-5: the cap is checked before any measure).
+// said once, and a spent hole is never RE-REQUESTED again (#23 review P3-5).
+// m445: it is re-MEASURED from the store at most once a minute so the gate can
+// resume when a history reload refills it (TestSpentHoleIsRemeasuredAndResumes).
 func TestSlowRetriesAreCappedInTotal(t *testing.T) {
 	f := newGHFixture(t)
 	f.addon.setAnswer(func(int, ntwire.BarsSubscribePayload) { f.answerEmpty() })
@@ -821,13 +839,19 @@ func TestSlowRetriesAreCappedInTotal(t *testing.T) {
 	if len(hs) != 1 || hs[0].State != holeStateUnfilled || hs[0].NextAttemptAt != nil {
 		t.Fatalf("a spent hole stays listed as unfilled with no next attempt: %+v", hs)
 	}
+	// m445: never RE-REQUESTED again (the noNewReRequest above) — but the
+	// data-integrity gate re-MEASURES it from the store, at most once a minute
+	// (remeasureRetired), so a history reload that refills it lifts the pause.
+	// The reads are rate-limited: four ticks inside ONE minute read once.
 	reads := cs.reads()
-	for k := 11; k <= 14; k++ {
-		f.tr.tick(unfilledAt.Add(time.Duration(k) * 15 * time.Minute))
+	base := unfilledAt.Add(11 * 15 * time.Minute)
+	for k := 0; k < 4; k++ {
+		f.tr.tick(base.Add(time.Duration(k) * 10 * time.Second))
 	}
-	if got := cs.reads(); got != reads {
-		t.Fatalf("a spent hole must not be re-read from the store: %d window reads → %d", reads, got)
+	if got := cs.reads(); got != reads+1 {
+		t.Fatalf("a spent hole is re-measured at most once a minute: %d window reads → %d (want +1)", reads, got)
 	}
+	f.noNewReRequest(4+8, "a spent hole is measured, never re-requested")
 }
 
 // ── CTO fold 2 (10-14) — a hole OLDER than the boot is found ──────────────
@@ -836,6 +860,7 @@ func TestSlowRetriesAreCappedInTotal(t *testing.T) {
 // key looked back only to the stored bar just before the first live minute,
 // so a hole further back in the session was never judged. The boot scan reads
 // back to the session open (17:00 CT) and tracks what it finds like any hole.
+// m445 (review D2): it now reaches the deep integrity window's start.
 
 func TestBootScanFindsAHoleOlderThanTheBoot(t *testing.T) {
 	f := newGHFixture(t)
@@ -859,7 +884,7 @@ func TestBootScanFindsAHoleOlderThanTheBoot(t *testing.T) {
 	if hs[0].From != ct(2026, 10, 14, 3, 44).Format(time.RFC3339) || hs[0].To != ct(2026, 10, 14, 7, 48).Format(time.RFC3339) || hs[0].MissingMin != 244 {
 		t.Fatalf("boot scan hole = %+v, want [03:44, 07:48) CT, 244 open min", hs[0])
 	}
-	if f.sink.count("🕳 boot hole scan: MNQ 1m on MNQ 12-26 10-13 17:00 → 10-14 09:01 · from the session open (inside the bars_back 2000 replay window) · 1 hole(s) (10-14 03:44–07:48 CT, 244 open min) — tracked like a live hole") != 1 {
+	if f.sink.count("🕳 boot hole scan: MNQ 1m on MNQ 12-26 09-18 11:01 → 10-14 09:01 · from the deepest integrity window (24720 open min back) · 1 hole(s) (10-14 03:44–07:48 CT, 244 open min) — tracked like a live hole") != 1 {
 		t.Fatalf("the boot scan must say once what it covered and found:\n%s", f.sink.dump())
 	}
 	if d := f.delta(); d.Detected != 1 {

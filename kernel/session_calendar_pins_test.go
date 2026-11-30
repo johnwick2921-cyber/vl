@@ -46,11 +46,25 @@ func TestE3_NormalDayIsTheWeeklyRuleAlone(t *testing.T) {
 }
 
 // E4 — a date present but UNCLASSIFIABLE is closed AND named, never silently
-// normal. Driven through the real data: the five unestablished rows.
+// normal. Since the owner ruling 2026-11-29 (CME real hours) the shipped
+// calendar carries NO unestablished row — every 2026/2027 date is copied from
+// CME's published hours — so the mechanism is pinned on a FIXTURE row swapped in
+// for the test, and the shipped count is pinned at zero.
 func TestE4_UnestablishedIsClosedAndNamed(t *testing.T) {
-	n := SessionCalendarUnestablishedCount()
-	if n == 0 {
-		t.Fatalf("E4: fixture — the calendar must carry unestablished rows to pin this")
+	if n := SessionCalendarUnestablishedCount(); n != 0 {
+		t.Errorf("E4: the shipped calendar must carry 0 unestablished rows (all sourced from CME), got %d", n)
+	}
+	saved := sessionCal
+	t.Cleanup(func() { sessionCal = saved })
+	fixture := sessionCalendarFile{CoveredYears: saved.CoveredYears}
+	fixture.Dates = append(fixture.Dates, saved.Dates...)
+	fixture.Dates = append(fixture.Dates, SessionDay{
+		Date: "2026-08-19", Class: SessionClosed, Name: "E4 fixture day",
+		Source: "UNESTABLISHED — test fixture", Unestablished: true,
+	})
+	sessionCal = fixture
+	if SessionCalendarUnestablishedCount() != 1 {
+		t.Fatalf("E4: fixture — want exactly one unestablished row")
 	}
 	for _, d := range sessionCal.Dates {
 		if !d.Unestablished {

@@ -253,6 +253,10 @@ func shortID(s string) string {
 // resolved snapshot interval. ONE definition of stale, reused (A24).
 func snapshotMaxAge() time.Duration { return 2 * OrderSnapshotInterval() }
 
+// SnapshotMaxAge is snapshotMaxAge for callers outside the package (the API's
+// real-account flat checks, 2026-11-29 review P2-4): one book law, one number.
+func SnapshotMaxAge() time.Duration { return snapshotMaxAge() }
+
 // cancelConfirmTimeout is how long a requested cancel may go unconfirmed before
 // it is called out and re-requested. [I] PROVISIONAL — owner-set default,
 // resolved from the environment so it can be moved without a build.

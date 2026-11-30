@@ -25,6 +25,7 @@ import (
 	"vl/provider/ninjatrader"
 	"vl/telemetry"
 	"vl/trader"
+	ntTrader "vl/trader/ninjatrader"
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -564,30 +565,44 @@ func (s *Server) handleUpdatesStatus(c *gin.Context) {
 	// close as a clean EOF). No dial when install is not enabled — a
 	// configuration-only answer carries false, never a guess.
 	workerListening := false
+	installState := ""
 	if enabled {
 		if wc, err := updaterwire.DialWorkerBounded(trader.MaintenanceDataDir(), workerProbeTimeout); err == nil {
-			_ = wc.Close()
 			workerListening = true
+			installState = workerInstallState(wc)
+			_ = wc.Close()
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"enrolled":          true,
 		"manifest_verifier": verifier,
 		"install_enabled":   enabled,
 		"worker_listening":  workerListening,
-	})
+	}
+	// m420b/B4: affirm update_available / latest_tag ONLY from a fresh cached
+	// check, install_state ONLY when the worker answered; otherwise the keys
+	// are ABSENT and the badge reads Unknown (never a fabricated verdict).
+	if avail, tag, ok := s.updCheck.fresh(time.Now()); ok {
+		body["update_available"] = avail
+		body["latest_tag"] = tag
+	}
+	if installState != "" {
+		body["install_state"] = installState
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // handleUpdatesReadiness — GET /api/updates/readiness (W-ADDON-ONE-CLICK).
 // Behind the same updates gate as every other route here. Returns the
-// pre-update checklist the page shows BEFORE the owner presses Update, read
-// from the live box (auto-detected NT8 Documents folder, a powershell probe,
+// pre-update checklist for a caller to read BEFORE pressing Update (no page
+// calls it and Update does not read it), read from the live box (auto-detected NT8 Documents folder, a powershell probe,
 // Config.xml, and the AddOns folder). Read-only; never touches the bot or NT8.
 func (s *Server) handleUpdatesReadiness(c *gin.Context) {
 	items := updatereadiness.Check(c.Request.Context(), updatereadiness.Config{
 		Run:        updatereadiness.RunViaExec(10 * time.Second),
 		Accounts:   s.liveAccounts,
 		AddOnBuild: s.liveAddOnBuild,
+		RealFlat:   s.realAccountFlat,
 	})
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -621,6 +636,24 @@ func (s *Server) liveAccounts(ctx context.Context) (updatereadiness.AccountsInfo
 		info.Accounts = append(info.Accounts, updatereadiness.Account{Name: a.Name, IsSim: a.IsSim})
 	}
 	return info, nil
+}
+
+// realAccountFlat (2026-11-29) reports that `name` is a trader's
+// owner-confirmed real account binding and NT8 shows it flat with no working
+// orders — the one non-SIM account the readiness accounts item accepts.
+func (s *Server) realAccountFlat(name string) bool {
+	for _, id := range s.traderManager.GetTraderIDs() {
+		at, err := s.traderManager.GetTrader(id)
+		if err != nil || at == nil {
+			continue
+		}
+		if nt, ok := at.GetUnderlyingTrader().(*ntTrader.TCPTrader); ok && nt.BoundAccount() == name {
+			if ok, _ := nt.RealAccountFlatForUpdate(name, id, trader.SnapshotMaxAge()); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // liveAddOnBuild feeds the readiness "AddOn build in NT8 vs release" item with
@@ -662,12 +695,15 @@ func (s *Server) handleUpdatesCheck(c *gin.Context) {
 	case "off":
 		c.JSON(http.StatusOK, gin.H{"checked": false, "reason": "no release source in this build"})
 	case "rate_limited":
+		s.updCheck.note(resp.State, checkDetail{}, time.Now())
 		c.JSON(http.StatusOK, gin.H{"checked": false, "reason": "rate limited, try later"})
 	case "up_to_date":
 		d := checkDetailFrom(resp.Detail)
+		s.updCheck.note(resp.State, d, time.Now())
 		c.JSON(http.StatusOK, updatescheck.UpToDate(d.detail()))
 	case "verified_ready":
 		d := checkDetailFrom(resp.Detail)
+		s.updCheck.note(resp.State, d, time.Now())
 		c.JSON(http.StatusOK, updatescheck.VerifiedReady(d.detail()))
 	case "error":
 		d := checkDetailFrom(resp.Detail)

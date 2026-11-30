@@ -24,16 +24,25 @@ func TestIsCMEOpen(t *testing.T) {
 		{"Mon daily break 4:30pm CT", time.Date(2026, 6, 15, 16, 30, 0, 0, chicago), false},
 		{"Saturday closed", time.Date(2026, 6, 20, 12, 0, 0, 0, chicago), false},
 		{"New Year's Day", time.Date(2026, 1, 1, 10, 0, 0, 0, chicago), false},
-		{"MLK Day 2026 — UNESTABLISHED, closed under C4", time.Date(2026, 1, 19, 10, 0, 0, 0, chicago), false},
-		{"Presidents Day 2026 — UNESTABLISHED, closed under C4", time.Date(2026, 2, 16, 10, 0, 0, 0, chicago), false},
-		{"Good Friday 2026 (Apr 3)", time.Date(2026, 4, 3, 10, 0, 0, 0, chicago), false},
-		{"Memorial Day 2026 — UNESTABLISHED, closed under C4", time.Date(2026, 5, 25, 10, 0, 0, 0, chicago), false},
-		{"Juneteenth 2026 — UNESTABLISHED, closed under C4", time.Date(2026, 6, 19, 10, 0, 0, 0, chicago), false},
+		// 2026-11-29 (owner ruling: CME real hours) — the UNESTABLISHED-closed
+		// rows resolved from CME's published hours: equity halts 12:00 CT.
+		{"MLK Day 2026 — CME SHORTENED 12:00, morning trades", time.Date(2026, 1, 19, 10, 0, 0, 0, chicago), true},
+		{"MLK Day 2026 — after the 12:00 CT halt", time.Date(2026, 1, 19, 12, 30, 0, 0, chicago), false},
+		{"Presidents Day 2026 — CME SHORTENED 12:00, morning trades", time.Date(2026, 2, 16, 10, 0, 0, 0, chicago), true},
+		{"Presidents Day 2026 — after the 12:00 CT halt", time.Date(2026, 2, 16, 12, 30, 0, 0, chicago), false},
+		{"Good Friday 2026 (Apr 3) — CME 08:15 close, trades before it", time.Date(2026, 4, 3, 8, 0, 0, 0, chicago), true},
+		{"Good Friday 2026 (Apr 3) — after the 08:15 CT close", time.Date(2026, 4, 3, 10, 0, 0, 0, chicago), false},
+		{"Memorial Day 2026 — CME SHORTENED 12:00, morning trades", time.Date(2026, 5, 25, 10, 0, 0, 0, chicago), true},
+		{"Memorial Day 2026 — after the 12:00 CT halt", time.Date(2026, 5, 25, 12, 30, 0, 0, chicago), false},
+		{"Juneteenth 2026 — CME 12:00 close, morning trades", time.Date(2026, 6, 19, 10, 0, 0, 0, chicago), true},
+		{"Juneteenth 2026 — after the 12:00 CT close", time.Date(2026, 6, 19, 12, 30, 0, 0, chicago), false},
 		{"Independence Day 2026 (Jul 4) — falls SATURDAY, closed by the weekly rule", time.Date(2026, 7, 4, 10, 0, 0, 0, chicago), false},
-		{"Independence Day observed 2026 (Jul 3) — UNESTABLISHED, closed under C4", time.Date(2026, 7, 3, 10, 0, 0, 0, chicago), false},
+		{"Independence Day observed 2026 (Jul 3) — CME 12:00 close, morning trades", time.Date(2026, 7, 3, 10, 0, 0, 0, chicago), true},
+		{"Independence Day observed 2026 (Jul 3) — after the 12:00 CT close", time.Date(2026, 7, 3, 12, 30, 0, 0, chicago), false},
 		{"Labor Day 2026 (Sep 7) — SHORTENED, before close (THE DAY THIS WAVE WAS BORN)", time.Date(2026, 9, 7, 10, 0, 0, 0, chicago), true},
 		{"Labor Day 2026 — after its 12:00 CT close", time.Date(2026, 9, 7, 12, 30, 0, 0, chicago), false},
-		{"Thanksgiving 2026 (Nov 26)", time.Date(2026, 11, 26, 10, 0, 0, 0, chicago), false},
+		{"Thanksgiving 2026 (Nov 26) — CME SHORTENED 12:00 (was a full closure by the 2026-09-07 ruling)", time.Date(2026, 11, 26, 10, 0, 0, 0, chicago), true},
+		{"Thanksgiving 2026 (Nov 26) — after the 12:00 CT halt", time.Date(2026, 11, 26, 12, 30, 0, 0, chicago), false},
 		{"Day after Thanksgiving 2026 — SHORTENED, before its SOURCED 12:15 close", time.Date(2026, 11, 27, 12, 10, 0, 0, chicago), true},
 		{"Day after Thanksgiving 2026 — after 12:15 CT (not 12:00: the sourced time won the fold)", time.Date(2026, 11, 27, 12, 20, 0, 0, chicago), false},
 		{"Christmas Eve 2026 — SHORTENED, before its SOURCED 12:15 close", time.Date(2026, 12, 24, 12, 10, 0, 0, chicago), true},
@@ -144,5 +153,39 @@ func TestNextCMEOpen(t *testing.T) {
 				t.Errorf("NextCMEOpen(%v) returned %v which is not open", tc.from, got.In(chicago))
 			}
 		})
+	}
+}
+
+// m427/1: IsCMEOpen flips mid-hour on an early-close day (2026-11-27 12:15 CT).
+// NextCMEOpen / CMEOpenSpanStart must agree with it to the minute, and the
+// ordinary 17:00 reopen must still be exact.
+func TestM427EarlyCloseMinuteEdges(t *testing.T) {
+	ch := CTLocation()
+	d := func(y int, m time.Month, dd, h, mi, s, ns int) time.Time {
+		return time.Date(y, m, dd, h, mi, s, ns, ch)
+	}
+	lastOpen := d(2026, 11, 27, 12, 14, 59, 999_000_000)
+	firstClosed := d(2026, 11, 27, 12, 15, 0, 0)
+	if !IsCMEOpen(lastOpen) || IsCMEOpen(firstClosed) {
+		t.Fatalf("premise: 12:14:59.999 open=%v 12:15:00 open=%v", IsCMEOpen(lastOpen), IsCMEOpen(firstClosed))
+	}
+	sun := d(2026, 11, 29, 17, 0, 0, 0)
+	for _, from := range []time.Time{firstClosed, d(2026, 11, 27, 12, 40, 0, 0), d(2026, 11, 28, 9, 0, 0, 0)} {
+		if got := NextCMEOpen(from); !got.Equal(sun) {
+			t.Errorf("NextCMEOpen(%v) = %v want %v", from, got.In(ch), sun)
+		}
+	}
+	// Open span ending on the early close starts at the same instant seen from
+	// the last open millisecond and from a minute earlier.
+	a, b := CMEOpenSpanStart(lastOpen), CMEOpenSpanStart(lastOpen.Add(-time.Minute))
+	if !a.Equal(b) || !IsCMEOpen(a) || IsCMEOpen(a.Add(-time.Minute)) {
+		t.Errorf("span start at early-close edge: a=%v b=%v", a.In(ch), b.In(ch))
+	}
+	// The 17:00 reopen (Sunday evening) is exact from inside the span.
+	if got := CMEOpenSpanStart(d(2026, 11, 29, 17, 30, 0, 0)); !got.Equal(sun) {
+		t.Errorf("span start after reopen = %v want %v", got.In(ch), sun)
+	}
+	if got := CMEOpenSpanStart(d(2026, 11, 29, 17, 0, 0, 0)); !got.Equal(sun) {
+		t.Errorf("span start at 17:00:00 = %v want %v", got.In(ch), sun)
 	}
 }

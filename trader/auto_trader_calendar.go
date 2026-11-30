@@ -190,7 +190,12 @@ func (at *AutoTrader) currentT1Windows(now time.Time) []kernel.CTWindow {
 	reg := at.sessionRegistry(now) // W8
 	sess, ok := reg.ActiveSession(now)
 	if !ok {
-		return nil
+		// m308 — no active session (between windows, or every session off):
+		// the red-news T1 blackout is session-INDEPENDENT, so read the windows
+		// for the trade date with NO session currency filter — the strategy's
+		// t1_currencies alone decides what is HARD. The mentor (SWING4H) is
+		// session-independent, so a blackout must not vanish between sessions.
+		return at.t1WindowsFor(plannerTradeDateCT(now), nil)
 	}
 	return at.t1WindowsFor(plannerTradeDateCT(now), sess)
 }
@@ -200,8 +205,18 @@ func (at *AutoTrader) currentT1Windows(now time.Time) []kernel.CTWindow {
 // will enforce (no-trade-band wave, 2026-09-02). A read authors ASIA while NY
 // is still the active session, so "the session at now" is the wrong key there.
 func (at *AutoTrader) t1WindowsFor(tradeDate string, sess *kernel.SessionDef) []kernel.CTWindow {
-	if at.store == nil || sess == nil {
+	if at.store == nil {
 		return nil
+	}
+	// m308 — sess may be nil: the session-INDEPENDENT read (no active session).
+	// The session only scopes the event currency filter (EventsForSession) and
+	// names the log lines. With no session: NO currency filter and the logs say
+	// "(no session)".
+	name := "(no session)"
+	sessionScoped := false
+	if sess != nil {
+		name = sess.Name
+		sessionScoped = true
 	}
 	slice, err := at.store.Calendar().GetSlice(tradeDate)
 	if err == nil && slice != nil {
@@ -213,7 +228,7 @@ func (at *AutoTrader) t1WindowsFor(tradeDate string, sess *kernel.SessionDef) []
 			// which once per trade date.
 			if len(evs) == 0 {
 				if at.firstFor(&at.lastCalEmptyDate, tradeDate) {
-					at.logInfof("📅 calendar: %s fetched — no events scheduled (no T1 blackout for %s)", tradeDate, sess.Name)
+					at.logInfof("📅 calendar: %s fetched — no events scheduled (no T1 blackout for %s)", tradeDate, name)
 				}
 				return nil
 			}
@@ -222,25 +237,25 @@ func (at *AutoTrader) t1WindowsFor(tradeDate string, sess *kernel.SessionDef) []
 			// rest are advisory lines the plan-write path renders (plannerT1Lines)
 			// and this gate never sees. An event WITHOUT a currency fails closed
 			// to hard and is named once per trade date.
-			split := kernel.SplitT1(sessionPlannerEvents(evs, sess.Name), at.t1Currencies())
+			split := kernel.SplitT1(plannerEventsScoped(evs, name, sessionScoped), at.t1Currencies())
 			if len(split.Uncurrencied) > 0 && at.firstFor(&at.lastT1NoCurrencyWarn, tradeDate) {
 				for _, title := range split.Uncurrencied {
 					at.logWarnf("⚠️ T1 event without currency treated as hard: %s (%s %s, t1_currencies=%s)",
-						title, tradeDate, sess.Name, kernel.T1CurrencySetLabel(at.t1Currencies()))
+						title, tradeDate, name, kernel.T1CurrencySetLabel(at.t1Currencies()))
 				}
 			}
-			return at.widenT1Windows(split.Hard, tradeDate, sess)
+			return at.widenT1Windows(split.Hard, tradeDate, name)
 		}
 	}
 	// P0.6 fail-closed: no slice (or undecodable) → date-aware fallback.
 	if at.firstFor(&at.lastCalFailClosedAlert, tradeDate) {
 		at.emitAlert("P0", "calendar-slice-missing",
-			fmt.Sprintf("calendar-fail-closed:%s:%s", tradeDate, sess.Name),
+			fmt.Sprintf("calendar-fail-closed:%s:%s", tradeDate, name),
 			"Calendar slice missing",
 			fmt.Sprintf("No stored calendar slice for %s — session %s is now BLACKED OUT around the fallback times (fail-closed). Fix the calendar feed; this alert repeats daily until the slice exists.",
-				tradeDate, sess.Name))
+				tradeDate, name))
 	}
-	return at.widenT1Windows(at.calendarFallbackWindows(tradeDate, sess), tradeDate, sess)
+	return at.widenT1Windows(at.calendarFallbackWindows(tradeDate, name, sessionScoped), tradeDate, name)
 }
 
 // calendarFallbackWindows is the DATE-AWARE static fallback (P1, CTO 2026-10-05):
@@ -249,13 +264,14 @@ func (at *AutoTrader) t1WindowsFor(tradeDate string, sess *kernel.SessionDef) []
 //
 //	(a) a date the static file COVERS → that date's own static events (the
 //	    existing ±T1BlackoutMinutes split);
-//	(b) a non-trading date (CME closed — Saturday, or Sunday under the 17:00 CT
-//	    session-day mapping in kernel/mentor/day_gate.go tradingDayKey, or a
-//	    holiday) → NO windows, logged as such;
+//	(b) a non-trading date (no minute of it trades — Saturday, Sunday under the
+//	    17:00 CT session-day mapping in kernel/mentor/day_gate.go tradingDayKey,
+//	    or a FULL closure; a shortened day such as Good Friday 2026 or a 12:00
+//	    holiday trades its morning and is NOT one) → NO windows, logged as such;
 //	(c) any other uncovered TRADING date → ONE conservative window: the standard
 //	    07:30 CT T1 print [07:20, 07:35) (mentorNewsPreWindow / mentorNewsPostWindow),
 //	    logged as such — not September's list.
-func (at *AutoTrader) calendarFallbackWindows(tradeDate string, sess *kernel.SessionDef) []kernel.CTWindow {
+func (at *AutoTrader) calendarFallbackWindows(tradeDate, name string, sessionScoped bool) []kernel.CTWindow {
 	loc := kernel.CTLocation()
 	// (a) covered: only that date's static events.
 	static := calendarStaticLoader()
@@ -266,15 +282,20 @@ func (at *AutoTrader) calendarFallbackWindows(tradeDate string, sess *kernel.Ses
 		}
 	}
 	if len(day) > 0 {
-		split := kernel.SplitT1(sessionPlannerEvents(day, sess.Name), at.t1Currencies())
+		split := kernel.SplitT1(plannerEventsScoped(day, name, sessionScoped), at.t1Currencies())
 		at.logWarnf("📅 calendar FAIL-CLOSED: no slice for %s — the static file covers this date; using its %d event(s) (%d window(s))",
 			tradeDate, len(day), len(split.Hard))
 		return split.Hard
 	}
-	// (b) non-trading date → no windows.
+	// (b) non-trading date → no windows. integ P3-1: "non-trading" means NO
+	// minute of that trading date trades. The old noon probe
+	// (CMEClosedReason(12:00)) read every 12:00-halt holiday and Good Friday
+	// 2026 (halt 08:15) as closed, and dropped the 07:30 print window on days CME
+	// trades their mornings (Good Friday 2026-04-03 07:30 is the NFP print).
 	if d, err := time.ParseInLocation("2006-01-02", tradeDate, loc); err == nil {
-		noon := time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, loc)
-		if closed, reason := kernel.CMEClosedReason(noon); closed {
+		if !tradingDateTrades(d) {
+			noon := time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, loc)
+			_, reason := kernel.CMEClosedReason(noon)
 			at.logInfof("📅 calendar FAIL-CLOSED: no slice for %s and it is a non-trading day (%s) — no news windows",
 				tradeDate, reason)
 			return nil
@@ -286,17 +307,34 @@ func (at *AutoTrader) calendarFallbackWindows(tradeDate string, sess *kernel.Ses
 	return []kernel.CTWindow{{Start: 7*60 + 20, End: 7*60 + 35, Label: "standard 07:30 CT T1 print (fallback, uncovered date)"}}
 }
 
+// tradingDateTrades reports whether ANY minute of the CME trading date d (its
+// session runs from the previous day's 17:00 CT to d's 16:00 CT close) is one
+// the calendar expects to trade (kernel.IsCMETradingExpected). A shortened day
+// trades (Good Friday 2026 to 08:15, a 12:00-halt holiday to noon); a full
+// closure, a Saturday and a Sunday do not.
+func tradingDateTrades(d time.Time) bool {
+	loc := kernel.CTLocation()
+	start := time.Date(d.Year(), d.Month(), d.Day()-1, 17, 0, 0, 0, loc)
+	end := time.Date(d.Year(), d.Month(), d.Day(), 16, 0, 0, 0, loc)
+	for m := start; m.Before(end); m = m.Add(time.Minute) {
+		if kernel.IsCMETradingExpected(m) {
+			return true
+		}
+	}
+	return false
+}
+
 // widenT1Windows is the F6 clock-drift widening shared by the live and the
 // fallback paths (CLASS 145: capped by kernel.ClockWidenCapMinutes).
-func (at *AutoTrader) widenT1Windows(windows []kernel.CTWindow, tradeDate string, sess *kernel.SessionDef) []kernel.CTWindow {
+func (at *AutoTrader) widenT1Windows(windows []kernel.CTWindow, tradeDate, name string) []kernel.CTWindow {
 	if drift, ok := clockHoldDriftFn(at.futuresSymbol()); ok {
 		if _, widen := kernel.ClockHoldDecision(drift, true, kernel.ClockWarnMs(), kernel.C2ToleranceMs()); widen > 0 {
 			windows = kernel.WidenCTWindows(windows, drift)
 			if at.firstFor(&at.lastClockWidenLog, tradeDate) {
 				at.logWarnf("🕰 clock-hold: T1 no-trade windows widened by %dm (|drift| %dms, cap %dm) for %s %s (F6)",
-					kernel.ClockWidenMinutes(drift), widen, kernel.ClockWidenCapMinutes, tradeDate, sess.Name)
+					kernel.ClockWidenMinutes(drift), widen, kernel.ClockWidenCapMinutes, tradeDate, name)
 				if note := kernel.ClockDriftStaleNote(drift); note != "" {
-					at.logWarnf("🕰 clock-hold: %s — %s %s (CLASS 145)", note, tradeDate, sess.Name)
+					at.logWarnf("🕰 clock-hold: %s — %s %s (CLASS 145)", note, tradeDate, name)
 				}
 			}
 		}
@@ -308,9 +346,20 @@ func (at *AutoTrader) widenT1Windows(windows []kernel.CTWindow, tradeDate string
 // (session-sliced, CT time). Shared by the gate + the planner input + the plan
 // no-trade injection so all three agree.
 func sessionPlannerEvents(evs []calendar.Event, session string) []kernel.PlannerCalendarEvent {
+	return plannerEventsScoped(evs, session, true)
+}
+
+// plannerEventsScoped maps stored calendar.Events to PlannerCalendarEvents.
+// scoped: apply the session currency filter (EventsForSession). Unscoped (the
+// m308 session-independent read — no active session) includes EVERY event, and
+// the strategy's t1_currencies alone then decides what is HARD.
+func plannerEventsScoped(evs []calendar.Event, name string, scoped bool) []kernel.PlannerCalendarEvent {
+	if scoped {
+		evs = calendar.EventsForSession(evs, name)
+	}
 	loc := kernel.CTLocation()
-	var out []kernel.PlannerCalendarEvent
-	for _, e := range calendar.EventsForSession(evs, session) {
+	out := make([]kernel.PlannerCalendarEvent, 0, len(evs))
+	for _, e := range evs {
 		out = append(out, kernel.PlannerCalendarEvent{
 			TimeCT: e.Time.In(loc).Format("15:04"), Currency: e.Currency,
 			Title: e.Title, Impact: string(e.Impact),

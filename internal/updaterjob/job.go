@@ -146,6 +146,18 @@ type Transition struct {
 	Receipts int `json:"receipts"`
 }
 
+// AddonProven reports whether the job has moved PAST boot_verified — a
+// transition to worker_swapped or complete exists. Once proven, the AddOn must
+// never be touched again (m343: no late revert or catch-up overwrite).
+func (j Job) AddonProven() bool {
+	for _, t := range j.Transitions {
+		if t.State == StateWorkerSwapped || t.State == StateComplete {
+			return true
+		}
+	}
+	return false
+}
+
 // Receipt mirrors activation.Receipt field for field — names, types, order
 // and JSON tags (TestReceiptTagsMatchActivationGolden) — so the worker can
 // convert one into the other directly and the job file carries the library's
@@ -203,6 +215,21 @@ type NT8Decision struct {
 	// is closed, so there is nobody to F5 now.
 	Absent bool `json:"absent,omitempty"`
 	F5Owed bool `json:"f5_owed,omitempty"`
+	// PlacedBuildID and PlacedSha256 are what the nt8_absent decision READ from
+	// bin\Custom\VL.AddOn.dll (its embedded build id and the sha256 of the same
+	// bytes) when it checked whether the placed AddOn is already the release's
+	// proven build; empty when the file was not read (never inferred).
+	// PlacedProof names the proof that skipped the build ("" when not skipped).
+	//
+	// NEVER PERSISTED (json:"-", review P1-A): Release 1 (c6f9c0663) reads job
+	// files with a strict decoder, so a key it does not know makes every job file
+	// carrying it "corrupt" to it — after a rollback its start sweep fails on a
+	// non-terminal job (Updates dead) and its bot 404s the job. These values reach
+	// the job file ONLY as the nt8 receipt's evidence (a free-form map in every
+	// release). release1schema and TestRelease1* pin it.
+	PlacedBuildID string `json:"-"`
+	PlacedSha256  string `json:"-"`
+	PlacedProof   string `json:"-"`
 }
 
 // AddonState persists the one-click AddOn flow's inputs across its steps, so a
@@ -225,9 +252,27 @@ type AddonState struct {
 	// Restarted records that nt8_restart actually restarted NT8 (so rollback
 	// knows to restart it again with the old DLL restored).
 	Restarted bool `json:"restarted,omitempty"`
+	// StoppedNT8 records that nt8_restart STOPPED NinjaTrader (graceful close
+	// then a confirmed full exit). The revert path uses it: once the updater
+	// stopped NT8, a revert that restores the old AddOn must ALSO bring NT8
+	// back up (or loudly alert the owner) — the restore alone leaves NT8 closed
+	// (m246, the owner's #43 Update left NinjaTrader down).
+	StoppedNT8 bool `json:"stopped_nt8,omitempty"`
 	// OldAcceptSeq is the AddOn connection's accept_seq before the restart — a
 	// NEW accept_seq proves a new connection on reconnect.
 	OldAcceptSeq uint64 `json:"old_accept_seq,omitempty"`
+	// ExpectedBuild is the build id the placed AddOn DLL must embed (m355): for
+	// a catch-up it is the VERIFIED installed-release artifact's signed-manifest
+	// addon.build_id — never oldInstallBuildID() (the install tree's own
+	// ninjascript is not a proof and can be stale + self-consistent). Set when
+	// the catch-up job is created; verify-on-place and the reconnect compare
+	// against it.
+	ExpectedBuild string `json:"expected_build,omitempty"`
+	// PreJobBuild is the AddOn build the box ran BEFORE this job (the pre-job
+	// maintenance ack), recorded at creation/decision (m357 D). verify-on-restore
+	// uses it to accept a LEGACY backup with no addon-backup.meta sidecar: the
+	// backup's embedded build id must equal it.
+	PreJobBuild string `json:"pre_job_build,omitempty"`
 }
 
 // NT8 decisions.
