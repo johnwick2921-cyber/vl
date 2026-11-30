@@ -3,6 +3,7 @@ package trader
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -463,21 +464,32 @@ func (at *AutoTrader) enforceEODFlat() bool {
 }
 
 func (at *AutoTrader) enforceEODFlatAt(now time.Time) bool {
-	if (!at.dayPlanEnabled() && !at.mentorEnabled()) || at.store == nil || at.trader == nil {
+	if at.store == nil || at.trader == nil {
 		return false
 	}
 	// PEP MODE: the session registry flats at 14:45 CT; pep's flat is its own
-	// setting (15:00 CT) and runs in pepFlatBeat. A pep trader is never flattened
-	// early here, whatever else its strategy carries.
+	// setting (15:00 CT, pulled in to early close − margin) and runs in
+	// pepFlatBeat. A pep trader is never flattened here, whatever else its
+	// strategy carries.
 	if at.pepEnabled() {
 		return false
 	}
-	reg := at.sessionRegistry(now)
-	flat := "" // resolved wall-clock, for the log only
 	// m471 L1-1: on a SHORTENED day the flat is (early close − margin) on every
 	// session and every path, independent of the registry — the market halts at
 	// the close minute itself, and a flat sent then rides the holiday weekend.
 	ecFlat, ecDue := earlyCloseFlatDue(now)
+	if !at.dayPlanEnabled() && !at.mentorEnabled() {
+		// integ P3-4 (2026-11-29): a plain AI trader has no session flat, but
+		// nothing it holds may ride a SHORTENED day's halt either (Good Friday
+		// 2026 halts 08:15 into a three-day weekend; every 12:00 holiday halts
+		// until 17:00). Only the early-close flat applies to it — exits only,
+		// never an entry gate. EARLY_CLOSE_FLAT_ALL=off restores the old scope.
+		if !ecDue || !earlyCloseFlatAll() {
+			return false
+		}
+	}
+	reg := at.sessionRegistry(now)
+	flat := "" // resolved wall-clock, for the log only
 	if ecDue {
 		flat = fmt.Sprintf("%s CT (early close − %dm)", ecFlat, earlyCloseFlatMarginMin)
 	} else if sess, ok := reg.ActiveSession(now); ok {
@@ -1554,6 +1566,17 @@ func earlyCloseOfTradingDay(now time.Time) (closeMin int, hhmm string, ok bool) 
 		return 0, "", false // garbage never invents a cutoff
 	}
 	return m, early, true
+}
+
+// earlyCloseFlatAll (integ P3-4) reports whether the early-close flat covers
+// EVERY trader type (default) or, with EARLY_CLOSE_FLAT_ALL=off (also "0",
+// "false", "no"), only Day-Plan and mentor traders as before 2026-11-29.
+func earlyCloseFlatAll() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("EARLY_CLOSE_FLAT_ALL"))) {
+	case "off", "0", "false", "no":
+		return false
+	}
+	return true
 }
 
 // earlyCloseFlatDue reports whether now is at/after a shortened day's flat
