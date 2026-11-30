@@ -127,21 +127,39 @@ func TestM473R3CarriedBoxIsWalkedByTheGate(t *testing.T) {
 	}
 }
 
-// Holiday through Tick: Wed 25 Nov box stands Thu 26 Nov 18:00, gone Fri 27 Nov 08:30.
+// Holiday through Tick: Thu 24 Dec box stands through Christmas Day (CME
+// closed) to Sun 27 Dec 18:00, gone Mon 28 Dec 08:30. Moved from Thanksgiving
+// on the owner ruling 2026-11-29 (CME real hours): Thanksgiving trades its
+// morning, so a Wed box now expires at Thu 26 Nov 08:30 — pinned below.
 func TestM473R3HolidayBoxThroughTick(t *testing.T) {
 	ct := ctime()
-	bars := m473Tape(time.Date(2026, 11, 25, 10, 0, 0, 0, ct))
+	bars := m473Tape(time.Date(2026, 12, 24, 10, 0, 0, 0, ct))
 	e := New(m473Cfg())
 	e.Tick(bars, bars[len(bars)-1].CloseTime)
 	if !m473HasBoxEdges(e) {
+		t.Fatalf("setup: Thu 24 Dec box did not form")
+	}
+	m473Tick(e, bars, time.Date(2026, 12, 27, 18, 0, 0, 0, ct))
+	if !m473HasBoxEdges(e) {
+		t.Fatalf("Sun 27 Dec evening: the Thu box must still stand (Christmas Day is closed)")
+	}
+	m473Tick(e, bars, time.Date(2026, 12, 28, 8, 30, 0, 0, ct))
+	if m473HasBoxEdges(e) {
+		t.Fatalf("Mon 28 Dec 08:30: the box must be gone")
+	}
+
+	tbars := m473Tape(time.Date(2026, 11, 25, 10, 0, 0, 0, ct))
+	te := New(m473Cfg())
+	te.Tick(tbars, tbars[len(tbars)-1].CloseTime)
+	if !m473HasBoxEdges(te) {
 		t.Fatalf("setup: Wed 25 Nov box did not form")
 	}
-	m473Tick(e, bars, time.Date(2026, 11, 26, 18, 0, 0, 0, ct))
-	if !m473HasBoxEdges(e) {
-		t.Fatalf("Thanksgiving evening: the Wed box must still stand")
+	m473Tick(te, tbars, time.Date(2026, 11, 26, 8, 29, 0, 0, ct))
+	if !m473HasBoxEdges(te) {
+		t.Fatalf("Thanksgiving 08:29: the Wed box must still stand")
 	}
-	m473Tick(e, bars, time.Date(2026, 11, 27, 8, 30, 0, 0, ct))
-	if m473HasBoxEdges(e) {
-		t.Fatalf("Fri 27 Nov 08:30: the box must be gone")
+	m473Tick(te, tbars, time.Date(2026, 11, 26, 8, 30, 0, 0, ct))
+	if m473HasBoxEdges(te) {
+		t.Fatalf("Thanksgiving 08:30 (CME open, halt 12:00): the Wed box must be gone")
 	}
 }

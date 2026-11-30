@@ -199,10 +199,18 @@ func TestFoldOneFactOneOwner(t *testing.T) {
 			t.Errorf("%s: gate says %q but the EOD flat says %q — the fact has two owners again", c.day, got, flat)
 		}
 	}
-	// Thanksgiving itself is a FULL CLOSURE (owner ruling): no early close at all,
-	// and the superseded 12:00 row is recorded in the calendar, not applied.
-	if got, ok := SessionEarlyCloseCTForKey("2026-11-26"); ok {
-		t.Errorf("2026-11-26 is a full closure — it must expose no early close, got %q", got)
+	// A FULL CLOSURE exposes no early close at all (Christmas Day 2026).
+	if got, ok := SessionEarlyCloseCTForKey("2026-12-25"); ok {
+		t.Errorf("2026-12-25 is a full closure — it must expose no early close, got %q", got)
+	}
+	// Thanksgiving is SHORTENED 12:00 since the owner ruling 2026-11-29 (CME real
+	// hours; it was a full closure by the 2026-09-07 ruling) — and the gate and
+	// the EOD flat read the same value.
+	if got, ok := SessionEarlyCloseCTForKey("2026-11-26"); !ok || got != "12:00" {
+		t.Errorf("2026-11-26 (Thanksgiving, CME halt 12:00) early close = %q ok=%v, want 12:00", got, ok)
+	}
+	if flat, ok := r.EffectiveFlatCT("NY", "2026-11-26"); !ok || flat != "12:00" {
+		t.Errorf("2026-11-26 EffectiveFlatCT = %q ok=%v, want 12:00", flat, ok)
 	}
 	// A normal day is untouched.
 	if flat, _ := r.EffectiveFlatCT("NY", "2026-08-14"); flat != "14:45" {

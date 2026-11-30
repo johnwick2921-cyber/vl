@@ -170,23 +170,29 @@ func TestDailySessionBarLine_ClosedNamesReasonAndReopen(t *testing.T) {
 	}
 }
 
-// TestDailySessionBarLine_ClosedDayHalt (m169-1a, corrected m471 L1-2) — the
-// evening before a FULL CLOSURE holiday belongs to that closed trading date, so
-// it is CLOSED from 17:00 (it used to read FORMING until a 00:00 halt, while the
-// data gates already called it not expected). 2026-11-26 is Thanksgiving (a
-// full-closure holiday per the owner's calendar row); CME reopens Thu 11-26
-// 17:00 CT for the shortened 11-27 session.
+// TestDailySessionBarLine_ClosedDayHalt (m169-1a, corrected m471 L1-2, moved
+// 2026-11-29) — the evening before a FULL CLOSURE holiday belongs to that closed
+// trading date, so it is CLOSED from 17:00 (it used to read FORMING until a
+// 00:00 halt, while the data gates already called it not expected). The pin was
+// on Thanksgiving until the owner ruling 2026-11-29 (CME real hours): CME opens
+// Wed 11-25 17:00 and halts Thanksgiving at 12:00, so that evening is now a
+// FORMING session closing 12:00. The closed case moved to Thu 12-24 evening
+// (trading date 12-25 Christmas Day, CME closed; reopens Sun 12-27 17:00).
 func TestDailySessionBarLine_ClosedDayHalt(t *testing.T) {
 	tfData := oneDummy1D()
 
-	got := formingBarLine("1d", tfData, ctMs(2026, 11, 25, 18, 0))
-	if !strings.Contains(got, "CLOSED (holiday — Thanksgiving Day 2026-11-26") || !strings.Contains(got, "reopens Thu 17:00 CT") {
-		t.Fatalf("11-25 18:00 must be CLOSED naming Thanksgiving and reopen Thu 17:00 CT; got %q", got)
+	got := formingBarLine("1d", tfData, ctMs(2026, 12, 24, 18, 0))
+	if !strings.Contains(got, "CLOSED (holiday — Christmas Day 2026-12-25") || !strings.Contains(got, "reopens Sun 17:00 CT") {
+		t.Fatalf("12-24 18:00 must be CLOSED naming Christmas Day and reopen Sun 17:00 CT; got %q", got)
 	}
 	// dailySessionClose itself is unchanged (it is reached only while open):
 	// a closed close-day still resolves to that day's 00:00.
-	if got := dailySessionClose(time.UnixMilli(ctMs(2026, 11, 25, 18, 0))); got.UnixMilli() != ctMs(2026, 11, 26, 0, 0) {
-		t.Fatalf("dailySessionClose(11-25 18:00) = %s, want 2026-11-26 00:00 CT", got.In(CTLocation()))
+	if got := dailySessionClose(time.UnixMilli(ctMs(2026, 12, 24, 18, 0))); got.UnixMilli() != ctMs(2026, 12, 25, 0, 0) {
+		t.Fatalf("dailySessionClose(12-24 18:00) = %s, want 2026-12-25 00:00 CT", got.In(CTLocation()))
+	}
+	// The Thanksgiving eve is an open session of the shortened 11-26.
+	if got := formingBarLine("1d", tfData, ctMs(2026, 11, 25, 18, 0)); !strings.Contains(got, "FORMING (closes 12:00 CT)") {
+		t.Fatalf("11-25 18:00 (Thanksgiving eve, CME open, halt Thu 12:00) must be FORMING closing 12:00 CT; got %q", got)
 	}
 }
 

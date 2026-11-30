@@ -584,7 +584,14 @@ func TestClosedMarketIsNotAHole(t *testing.T) {
 	}{
 		{"daily break Tue 16:00–17:00", ct(2026, 10, 13, 15, 55), ct(2026, 10, 13, 15, 59), ct(2026, 10, 13, 17, 0), ct(2026, 10, 13, 17, 2)},
 		{"weekend Fri 16:00 → Sun 17:00", ct(2026, 10, 9, 15, 56), ct(2026, 10, 9, 15, 59), ct(2026, 10, 11, 17, 0), ct(2026, 10, 11, 17, 1)},
-		{"Good Friday closed (Thu → Sun)", ct(2026, 4, 2, 15, 56), ct(2026, 4, 2, 15, 59), ct(2026, 4, 5, 17, 0), ct(2026, 4, 5, 17, 1)},
+		// The pin was "Good Friday 2026 closed (Thu → Sun)" until the owner ruling
+		// 2026-11-29 (CME real hours): CME traded Good Friday 2026 to 08:15, so
+		// its Thursday evening is an open session now. The holiday closes below
+		// are CME's real ones, and lie in the past (the wire refuses bars from
+		// the future, so Good Friday 2027 is pinned in the unit test below).
+		{"Good Friday 2026 08:15 close → Sun", ct(2026, 4, 3, 8, 11), ct(2026, 4, 3, 8, 14), ct(2026, 4, 5, 17, 0), ct(2026, 4, 5, 17, 1)},
+		{"Thanksgiving 2026 halt Thu 12:00 → 17:00", ct(2026, 11, 26, 11, 56), ct(2026, 11, 26, 11, 59), ct(2026, 11, 26, 17, 0), ct(2026, 11, 26, 17, 1)},
+		{"July 3 2026 12:00 close → Sun", ct(2026, 7, 3, 11, 56), ct(2026, 7, 3, 11, 59), ct(2026, 7, 5, 17, 0), ct(2026, 7, 5, 17, 1)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -623,10 +630,15 @@ func TestFindBarHolesThresholdAndCalendar(t *testing.T) {
 	if got := findBarHoles([]int64{m(ct(2026, 10, 14, 15, 50)), m(ct(2026, 10, 14, 17, 10))}, 3, open); len(got) != 1 || got[0].OpenMissing != 19 {
 		t.Fatalf("a hole straddling the break counts only its open minutes: %+v", got)
 	}
-	// Thu 04-02 15:59 then Sun 04-05 17:00 — Good Friday is closed, and so is
-	// the Thursday evening session that would have belonged to it
-	if got := findBarHoles([]int64{m(ct(2026, 4, 2, 15, 59)), m(ct(2026, 4, 5, 17, 0))}, 3, open); len(got) != 0 {
+	// Thu 2027-03-25 15:59 then Sun 03-28 17:00 — Good Friday 2027 is closed
+	// (CME), and so is the Thursday evening session that would have belonged to it
+	if got := findBarHoles([]int64{m(ct(2027, 3, 25, 15, 59)), m(ct(2027, 3, 28, 17, 0))}, 3, open); len(got) != 0 {
 		t.Fatalf("a holiday close (by trading date) is not missing: %+v", got)
+	}
+	// Good Friday 2026 traded Thu 17:00 → Fri 08:15 (CME; owner ruling
+	// 2026-11-29): the same gap there IS 915 open minutes missing.
+	if got := findBarHoles([]int64{m(ct(2026, 4, 2, 15, 59)), m(ct(2026, 4, 5, 17, 0))}, 3, open); len(got) != 1 || got[0].OpenMissing != 915 {
+		t.Fatalf("Good Friday 2026 (CME 08:15 close) Thu 17:00 → Fri 08:14 is expected: %+v", got)
 	}
 	// …while an ordinary Thursday evening IS expected: 10-15 17:00 → 17:30
 	if got := findBarHoles([]int64{m(ct(2026, 10, 15, 17, 0)), m(ct(2026, 10, 15, 17, 30))}, 3, open); len(got) != 1 || got[0].OpenMissing != 29 {

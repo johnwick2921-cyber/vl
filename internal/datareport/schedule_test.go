@@ -116,7 +116,7 @@ func TestFriendInstanceNeverSendsTheReport(t *testing.T) {
 
 func TestAClosedDayIsNotReportedAndClaimsNothing(t *testing.T) {
 	sk, p := installPusher(t, true)
-	now := ct(2026, 4, 3, 16, 12) // Good Friday: the CME never traded
+	now := ct(2027, 3, 26, 16, 12) // Good Friday 2027: the CME never traded (2026's traded to 08:15)
 	marker := t.TempDir()
 	_, db := newDB(t)
 	s := NewScheduler(Config{Sources: Sources{DB: db, FeedDownAfter: feed10m}, MarkerDir: marker, Now: func() time.Time { return now }})

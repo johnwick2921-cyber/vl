@@ -29,10 +29,15 @@ import (
 // to require "open by the instant alone" — the very disagreement m471 removed.
 
 var calendarEves = []time.Time{
-	time.Date(2026, 11, 25, 20, 0, 0, 0, kernel.CTLocation()), // Wed before Thanksgiving
 	time.Date(2026, 12, 24, 20, 0, 0, 0, kernel.CTLocation()), // Thu before Christmas
 	time.Date(2026, 12, 31, 20, 0, 0, 0, kernel.CTLocation()), // Thu before New Year's Day
+	time.Date(2027, 3, 25, 20, 0, 0, 0, kernel.CTLocation()),  // Thu before Good Friday 2027
 }
+
+// The Wed before Thanksgiving left calendarEves on the owner ruling 2026-11-29
+// (CME real hours): CME opens 17:00 Wed and halts Thanksgiving at 12:00, so
+// that evening IS expected by both gates now.
+var thanksgivingEve = time.Date(2026, 11, 25, 20, 0, 0, 0, kernel.CTLocation())
 
 func TestDataTruthOpenIsTheExpectedTradingCalendar(t *testing.T) {
 	open := (&DataTruthSources{}).Open()
@@ -43,6 +48,9 @@ func TestDataTruthOpenIsTheExpectedTradingCalendar(t *testing.T) {
 		if open(eve.UnixMilli()) {
 			t.Fatalf("%s: a trading date the calendar calls closed is not 'open' for the m446 checks", eve.Format("01-02 15:04"))
 		}
+	}
+	if !kernel.IsCMEOpen(thanksgivingEve) || !open(thanksgivingEve.UnixMilli()) {
+		t.Fatalf("%s: the Thanksgiving eve is a CME session (halt Thu 12:00) — open for both gates", thanksgivingEve)
 	}
 	// minute for minute, the m446 calendar IS the m445 calendar over the holiday weeks
 	from := time.Date(2026, 11, 23, 0, 0, 0, 0, kernel.CTLocation())

@@ -69,11 +69,18 @@ func TestM473B1PreOpenBoxCarried(t *testing.T) {
 	if got := boxExpiryMs(Box{FormedAtMs: time.Date(2026, 10, 29, 8, 20, 0, 0, ct).UnixMilli()}); got != time.Date(2026, 10, 30, 8, 30, 0, 0, ct).UnixMilli() {
 		t.Fatalf("08:20 box expiry must be next day 08:30, got %s", time.UnixMilli(got).In(ct))
 	}
-	// Holiday-eve: Wed 25 Nov 2026 box -> Thanksgiving Thu closed -> Fri 08:30
-	// is the first RTH open the calendar offers (or later), never Thu 26 Nov.
-	exp := time.UnixMilli(boxExpiryMs(Box{FormedAtMs: time.Date(2026, 11, 25, 10, 0, 0, 0, ct).UnixMilli()})).In(ct)
-	if exp.Day() == 26 {
-		t.Fatalf("expiry must skip the closed Thanksgiving open, got %s", exp)
+	// Holiday-eve: Thu 24 Dec 2026 box -> Christmas Day Fri closed (CME) and the
+	// weekend -> Mon 28 Dec 08:30 is the first RTH open the calendar offers.
+	// (This pin was on Thanksgiving until the owner ruling 2026-11-29: CME trades
+	// Thanksgiving morning to a 12:00 halt, so Thu 26 Nov 08:30 IS an open now —
+	// pinned below — and the closed-holiday case moved to Christmas.)
+	exp := time.UnixMilli(boxExpiryMs(Box{FormedAtMs: time.Date(2026, 12, 24, 10, 0, 0, 0, ct).UnixMilli()})).In(ct)
+	if !exp.Equal(time.Date(2026, 12, 28, 8, 30, 0, 0, ct)) {
+		t.Fatalf("expiry must skip the closed Christmas Day open and the weekend, got %s", exp)
+	}
+	tg := time.UnixMilli(boxExpiryMs(Box{FormedAtMs: time.Date(2026, 11, 25, 10, 0, 0, 0, ct).UnixMilli()})).In(ct)
+	if !tg.Equal(time.Date(2026, 11, 26, 8, 30, 0, 0, ct)) {
+		t.Fatalf("Thanksgiving 08:30 is a CME open (halt 12:00): a Wed box expires there, got %s", tg)
 	}
 }
 

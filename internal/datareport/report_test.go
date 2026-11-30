@@ -142,18 +142,23 @@ func TestMixedAndOffScaleRowsAreNotStoredBars(t *testing.T) {
 	}
 }
 
-// GOOD FRIDAY 2026-04-03: the evening session that belongs to a closed trading
-// day (Thu 04-02 17:00+) reads open by the instant alone. The hole tracker found
+// GOOD FRIDAY 2027-03-26 (moved from 2026-04-03 on the owner ruling 2026-11-29,
+// CME real hours: CME traded Good Friday 2026 to 08:15, so its Thursday evening
+// IS expected now; Good Friday 2027 is CME-closed): the evening session that
+// belongs to a closed trading day (Thu 03-25 17:00+) reads open by the instant alone. The hole tracker found
 // this and its barHoleExpected carries the fix; this pin keeps DefaultExpected
 // (its mirror) from drifting back to the instant-only reading.
 func TestDefaultExpectedMirrorsTheHoleTrackerOnGoodFriday(t *testing.T) {
-	if DefaultExpected(ct(2026, 4, 2, 20, 0)) {
-		t.Fatal("Thu 04-02 20:00 CT belongs to the closed Good Friday trading date: not expected")
+	if DefaultExpected(ct(2027, 3, 25, 20, 0)) {
+		t.Fatal("Thu 2027-03-25 20:00 CT belongs to the closed Good Friday trading date: not expected")
 	}
-	if !DefaultExpected(ct(2026, 4, 1, 20, 0)) {
+	if !DefaultExpected(ct(2026, 4, 2, 20, 0)) {
+		t.Fatal("Thu 2026-04-02 20:00 CT belongs to Good Friday 2026, which CME traded to 08:15: expected")
+	}
+	if !DefaultExpected(ct(2027, 3, 24, 20, 0)) {
 		t.Fatal("an ordinary Wednesday evening minute must be expected")
 	}
-	sess := SessionFor(ct(2026, 4, 3, 16, 10))
+	sess := SessionFor(ct(2027, 3, 26, 16, 10))
 	st, db := newDB(t)
 	_ = st
 	rep := Collect(Sources{DB: db, FeedDownAfter: feed10m}, sess)

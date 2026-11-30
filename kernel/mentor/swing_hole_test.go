@@ -91,18 +91,27 @@ func TestSeedSwingLine_AncientHole_NotStale(t *testing.T) {
 	}
 }
 
-// Holidays (calendar CLOSED) and the weekend are not data holes.
+// Holidays (calendar CLOSED), a shortened day's halt and the weekend are not
+// data holes. The closed case was Thanksgiving until the owner ruling 2026-11-29
+// (CME real hours): CME trades Thanksgiving morning and halts 12:00-17:00, so
+// only that halt is dropped there now, and the full-closure case is Christmas.
 func TestSeedSwingLine_ClosedHolidayBucket_NotStale(t *testing.T) {
 	loc := ctime()
-	// Thanksgiving 2026-11-26 (calendar row: closed or shortened); drop its whole day
-	// of bars the way the exchange does.
-	from := time.Date(2026, 11, 15, 17, 0, 0, 0, loc)
-	to := time.Date(2026, 12, 1, 10, 30, 0, 0, loc)
-	skip := hole(time.Date(2026, 11, 26, 0, 0, 0, 0, loc), time.Date(2026, 11, 26, 17, 0, 0, 0, loc))
-	bars := holeSessionMinutes(from, to, skip)
-	e := holeSeed(bars, to.UnixMilli())
+	// Christmas 2026: 12-24 halts 12:15 (CME), 12-25 closed, then the weekend.
+	from := time.Date(2026, 12, 13, 17, 0, 0, 0, loc)
+	to := time.Date(2026, 12, 29, 10, 30, 0, 0, loc)
+	skip := hole(time.Date(2026, 12, 24, 12, 15, 0, 0, loc), time.Date(2026, 12, 25, 16, 0, 0, 0, loc))
+	e := holeSeed(holeSessionMinutes(from, to, skip), to.UnixMilli())
 	if e.State.Swing.LineStale {
-		t.Errorf("Thanksgiving is a calendar-closed day, not a data hole — the line must stay tradeable")
+		t.Errorf("Christmas Day is a calendar-closed day, not a data hole — the line must stay tradeable")
+	}
+	// Thanksgiving 2026-11-26: CME halts 12:00-17:00 only.
+	from = time.Date(2026, 11, 15, 17, 0, 0, 0, loc)
+	to = time.Date(2026, 12, 1, 10, 30, 0, 0, loc)
+	skip = hole(time.Date(2026, 11, 26, 12, 0, 0, 0, loc), time.Date(2026, 11, 26, 17, 0, 0, 0, loc))
+	e = holeSeed(holeSessionMinutes(from, to, skip), to.UnixMilli())
+	if e.State.Swing.LineStale {
+		t.Errorf("Thanksgiving's 12:00-17:00 halt is the exchange's, not a data hole — the line must stay tradeable")
 	}
 }
 
