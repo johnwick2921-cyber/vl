@@ -14,6 +14,7 @@ import (
 
 	"vl/kernel"
 	ntwire "vl/provider/ninjatrader"
+	"vl/safe"
 	"vl/store"
 	ntTrader "vl/trader/ninjatrader"
 )
@@ -54,11 +55,14 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 		// bound NON-SIM account that NT8 shows holding a position is seeded
 		// EXITS-ONLY so the rescue protective stop still passes the gate.
 		at.logErrorf("🔴 real account: cannot read the stored confirmation (%v) — retrying; entries stay off until it is read", err)
-		go realAccountBootRecover(nt.GetServer(), at.id, nt.BoundAccount(), get,
-			realBootRecoverTries, realBootRecoverWait, at.logInfof,
-			func(title, body string) {
-				at.emitAlert("P0", alertKindRealOff, at.id+"|boot-recover|"+time.Now().UTC().Format(time.RFC3339Nano), title, body)
-			})
+		srv, bound := nt.GetServer(), nt.BoundAccount()
+		safe.GoNamed("real-account-boot-recover", func() {
+			realAccountBootRecover(srv, at.id, bound, get,
+				realBootRecoverTries, realBootRecoverWait, at.logInfof,
+				func(title, body string) {
+					at.emitAlert("P0", alertKindRealOff, at.id+"|boot-recover|"+time.Now().UTC().Format(time.RFC3339Nano), title, body)
+				})
+		})
 		return
 	}
 	applyRealAccountRow(nt.GetServer(), at.id, nt.BoundAccount(), row, at.logInfof)
