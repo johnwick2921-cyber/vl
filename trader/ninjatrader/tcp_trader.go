@@ -47,6 +47,12 @@ type TCPTrader struct {
 	// StartCloseSync (which already receives it). Empty until then.
 	traderID string
 
+	// Real account (2026-11-29, real_account_gate.go): the strategy-side
+	// precondition check for a real entry and the owner notice for a refused
+	// one. nil policy = every real entry refused (fail closed). Guarded by mu.
+	realPolicy      RealEntryPolicy
+	realRefusalSink func(account, what, reason string)
+
 	mu       sync.Mutex
 	stopLoss map[string]float64 // key: "<symbol>:<side>"
 	// stopLossOwner (m440, N1) names the signal id whose position/order the
@@ -702,8 +708,11 @@ func (t *TCPTrader) placeEntryWith(symbol, side string, quantity float64, own *e
 	if tradeAcct == "" {
 		return nil, fmt.Errorf("ninjatrader/tcp: refusing %s entry on %s — trader has no bound account (select an account first); NOT falling back to the shared active account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return nil, fmt.Errorf("ninjatrader/tcp: refusing %s entry — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): SIM + allow-list exactly as before, OR the
+	// owner-confirmed real account with every entry condition met
+	// (real_account_gate.go entryAccountOK).
+	if err := t.entryAccountOK(tradeAcct, side+" entry on "+symbol, quantity); err != nil {
+		return nil, err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 (a refusal must
 	// not consume the dedupe slot) and before any pending/lastEntrySignalID
@@ -850,8 +859,10 @@ func (t *TCPTrader) placeLimitEntry(symbol, side string, quantity float64, limit
 	if tradeAcct == "" {
 		return "", fmt.Errorf("ninjatrader/tcp: refusing armed %s entry on %s — trader has no bound account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return "", fmt.Errorf("ninjatrader/tcp: refusing armed %s entry — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): entryAccountOK — SIM as before, or the
+	// confirmed real account with every entry condition met.
+	if err := t.entryAccountOK(tradeAcct, "armed "+side+" entry on "+symbol, quantity); err != nil {
+		return "", err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 and before
 	// beforeSend (ledger.BeginPlacement); held across SendSignal.
@@ -1010,8 +1021,10 @@ func (t *TCPTrader) placeStopEntry(symbol, side string, quantity float64, stopPx
 	if tradeAcct == "" {
 		return "", fmt.Errorf("ninjatrader/tcp: refusing stop-entry %s on %s — trader has no bound account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return "", fmt.Errorf("ninjatrader/tcp: refusing stop-entry %s — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): entryAccountOK — SIM as before, or the
+	// confirmed real account with every entry condition met.
+	if err := t.entryAccountOK(tradeAcct, "stop-entry "+side+" on "+symbol, quantity); err != nil {
+		return "", err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 and before
 	// beforeSend; held across SendSignal.
@@ -1773,8 +1786,11 @@ func (t *TCPTrader) PlaceProtectiveStopIf(symbol, positionSide string, quantity 
 	if tradeAcct == "" {
 		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s on %s — trader has no bound account", positionSide, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s — account %q is not tradeable (not on allow-list / not SIM)", positionSide, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): exitAccountOK — SIM as before, or this
+	// trader's confirmed real account while NT8 shows it NOT flat. The kill
+	// switch and the limits never block an exit.
+	if err := t.exitAccountOK(tradeAcct, "protective-stop "+positionSide+" on "+symbol, symbol, positionSide, quantity); err != nil {
+		return err
 	}
 	if quantity <= 0 || stopPrice <= 0 {
 		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s %s — qty=%d stop=%.2f; a protective order is never sized or priced from a zero", positionSide, symbol, quantity, stopPrice)

@@ -41,6 +41,7 @@ type Store struct {
 	ntAccountsLast    *NTAccountLastStore
 	ntPositionsLast   *NTPositionsLastStore
 	tradeAlertSetting *TradeAlertSettingStore
+	realAccountAuth   *RealAccountAuthStore
 	acceptedRisk      *AcceptedRiskStore
 	plannerRejected   *PlannerRejectedStore
 	plannerReadFacts  *PlannerReadFactsStore
@@ -262,6 +263,9 @@ func (s *Store) initTables() error {
 	}
 	if err := s.TradeAlertSettings().Migrate(); err != nil {
 		return fmt.Errorf("failed to initialize trade_alert_settings table: %w", err)
+	}
+	if err := s.RealAccountAuth().Migrate(); err != nil {
+		return fmt.Errorf("failed to initialize real_account_auth table: %w", err)
 	}
 	// E4 (wave 1A, 2026-09-02) — retire the never-computed mae/mfe zeros on
 	// trader_positions. Idempotent: a second boot matches nothing.
@@ -558,6 +562,17 @@ func (s *Store) TradeAlertSettings() *TradeAlertSettingStore {
 		s.tradeAlertSetting = NewTradeAlertSettingStore(s.gdb)
 	}
 	return s.tradeAlertSetting
+}
+
+// RealAccountAuth is the owner's per-trader real-account confirmation
+// (2026-11-29). No row = SIM only.
+func (s *Store) RealAccountAuth() *RealAccountAuthStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.realAccountAuth == nil {
+		s.realAccountAuth = NewRealAccountAuthStore(s.gdb)
+	}
+	return s.realAccountAuth
 }
 
 func (s *Store) TradeExcursions() *TradeExcursionStore {

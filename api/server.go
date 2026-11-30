@@ -784,8 +784,17 @@ Empty list + current=null means no accounts_list frame received yet (AddOn not c
 				`Query: ?trader_id=<EXACT trader_id from GET /api/my-traders>
 Body: {"account":"<account name, e.g. Sim101>"}
 Returns: {"current":"<new account name>","message":"<status>"}
-Server rejects non-SIM accounts (is_sim == false) with HTTP 400.`,
+Server rejects non-SIM accounts (is_sim == false) with HTTP 400 unless the
+body also carries "confirm_real_account":"<the same account name, typed exactly>"
+AND VL_REAL_ACCOUNTS=on AND NT_ALLOWED_ACCOUNTS names it AND both accounts are flat
+(one real account in the whole bot). Switching back to SIM while the real account
+is not flat → 409 "flatten first" and real entries stop at once.`,
 				s.handleSelectAccount)
+			s.routeWithSchema(protected, "POST", "/account/real/stop", "Stop REAL entries for a trader (exits keep working)",
+				`Query: ?trader_id=<EXACT trader_id from GET /api/my-traders>
+Returns: {"account":"<real account>","state":"exits_only","message":"<status>"}
+409 when the trader has no real account with entries on.`,
+				s.handleStopRealEntries)
 
 		}
 	}

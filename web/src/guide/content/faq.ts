@@ -40,7 +40,7 @@ export const faq: GuideSection = {
         },
         {
           q: 'Is any of this real money?',
-          a: 'No. Every path is NinjaTrader SIM. isAccountTradeable blocks non-SIM accounts at routing, and the SIM lock must not be weakened.',
+          a: 'Not unless the owner turns it on. Every path is NinjaTrader SIM, and isAccountTradeable blocks non-SIM accounts at routing — with ONE exception since 2026-11-29 that ships OFF: one real account per trader (one in the whole bot), confirmed by typing its name in the account picker, with VL_REAL_ACCOUNTS=on and explicit Studio limits. Exits on it are never blocked. See Guards → Real account.',
           link: '#guards',
         },
         {

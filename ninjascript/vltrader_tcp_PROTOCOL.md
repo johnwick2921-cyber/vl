@@ -812,3 +812,77 @@ pairs.
 - The exit-drive record for the signal is kept while any leg is live; it is
   dropped when the last leg exits.
 
+
+## Real account (2026-11-29) — build `2026-11-29-s` (first: `-r`)
+
+ONE owner-confirmed real (non-SIM) account per trader, one in the whole bot.
+Ships OFF on the Go side (`VL_REAL_ACCOUNTS=on` enables real entries). The
+frames are additive: `PROTOCOL_VERSION` is unchanged.
+
+### `real_account_auth` (Go server → C# AddOn)
+
+```json
+{"type":"real_account_auth","payload":{"seq":7,"accounts":[{"account":"LTE05060792090002","trader_id":"t1","entries":true,"max_qty":1}]}}
+```
+
+- Sent on EVERY connect and reconnect, right AFTER `account_register` (the real
+  account is also in that allow-list, and the AddOn checks both) and before the
+  queued-signal flush; and again on every change.
+- The FULL set each time: it REPLACES the AddOn's set. An EMPTY `accounts` list
+  is legal and revokes every entry right (unlike `account_register`).
+- `seq` is seeded PER BOT PROCESS from the clock (UnixNano at server start,
+  ≈1.8e18 — a whole number the AddOn parses as `long`) and rises on every
+  change, so it is never 0: the first frame on a connect with nothing confirmed
+  is a VALID empty set. On the SAME connection the AddOn ignores a `seq` older
+  than the one it holds. Each NEW TCP connection resets the AddOn's seq floor
+  (`ResetSeqFloor`, build `-s`) and KEEPS its map: a restarted bot (NT8 kept
+  running) is accepted — including a Stop (`entries:false`) — and retained exit
+  rights survive until the new set replaces them.
+- `entries` = new entries allowed (Go: state confirmed AND `VL_REAL_ACCOUNTS=on`);
+  `false` = exits only. `max_qty` = the AddOn refuses a real entry above it.
+- There is no exit flag: a listed account may always be exited. An account
+  dropped from the list is kept EXITS-ONLY while it holds a position or a
+  working order.
+- When an account loses its entry right (`entries:false`, dropped, retained),
+  the AddOn cancels that account's RESTING entry orders (`workingEntries`:
+  armed limit / stop entries) at once — entries only; stops, targets and the
+  bracket bookkeeping are never touched (build `-s`).
+- Strict parse: a malformed payload (seq ≤ 0, missing account/trader_id,
+  non-bool entries, non-integer max_qty, duplicate account) is refused whole and
+  changes nothing.
+
+### `real_account_auth_ack` (C# AddOn → Go server)
+
+```json
+{"type":"real_account_auth_ack","payload":{"seq":7,"accounts":["LTE05060792090002"]}}
+```
+
+The AddOn acks the set Go sent. Go counts the ack only on the current
+connection, for the current `seq`, with exactly the names it sent; a change or a
+disconnect retires it. No real entry is sent before the ack.
+
+### What the AddOn does with the set
+
+- Entry: the ACTIVE account guard stays SIM-only; a real entry must NAME its
+  account. The named target passes `IsSimAccount || AllowsEntry`, then the
+  second wall: a stop present, `1 ≤ qty ≤ max_qty`, the account flat. The
+  session-account check (`IsSessionAccount`) still applies.
+- Close: a non-SIM account is closed only when the frame NAMED it and it is listed.
+- Protective stop: a named listed account, REDUCE-ONLY: a position on the same
+  side must be open, `qty ≤ held`, and `qty + working stop qty` (stop orders on
+  the exit side for that account/instrument; targets not counted) `≤ held`
+  (`VLRealAccountAuth.CheckProtectiveStop`, build `-s`). Go mirrors `qty ≤ held`.
+- Streams: positions, balances, order snapshots and position updates include
+  listed accounts.
+- `account_select` stays SIM-only.
+
+### Compatibility
+
+- An OLDER AddOn has no handler: the dispatch else-branch logs `unknown frame
+  type real_account_auth` and ignores it — SIM-only. It never acks, so Go never
+  sends a real entry (and Go also requires `FarSideProven(build, 2026-11-29-s)`;
+  a round-1 `-r` AddOn acks but does not count).
+- An OLDER Go never sends the frame: a NEW AddOn's set stays empty — SIM-only.
+- An AddOn restart (NT8 restart) starts with an empty set until Go re-sends.
+- A bot restart (NT8 keeps running): the new connection resets the AddOn's seq
+  floor, so the new process's set is accepted and acked.

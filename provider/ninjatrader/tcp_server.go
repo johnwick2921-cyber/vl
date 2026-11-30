@@ -251,6 +251,10 @@ type TCPServer struct {
 	// TCPTrader.GetBalance once the first frame arrives.
 	acctMu       sync.RWMutex
 	acctBalances map[string]AccountBalancePayload // per-account snapshots keyed by account name (Issue 2A)
+	// acctBalancesReceived is each balance frame's LOCAL receipt time (real
+	// account 2026-11-29, review P3-8): the broker-truth loss check refuses a
+	// stale one. Guarded by acctMu, written beside acctBalances.
+	acctBalancesReceived map[string]time.Time
 	// Open-position read-back (positions frame) — per-account CURRENT open
 	// positions reported by the C# AddOn. Replaces the fill-only inference so
 	// GetPositions reflects NT8 truth across account switch-back + manual trades.
@@ -348,6 +352,12 @@ type TCPServer struct {
 	// owner-declared set (never signal-self-registered). Guarded by boundAcctMu.
 	boundAcctMu   sync.Mutex
 	boundAccounts map[string]bool
+
+	// Real NT8 account per trader (2026-11-29, real_account_auth.go): the
+	// owner-confirmed real account set, its seq and the AddOn's ack. Guarded
+	// by realAuthMu (never take connMu while holding it).
+	realAuthMu sync.Mutex
+	realAuth   realAuthState
 }
 
 // pendingOpsCap bounds the echo-verify registry so a run of un-retired ops can never
@@ -852,6 +862,7 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 		barCache:              NewBarCache(0),
 		barIngestCh:           make(chan barIngestMsg, ingestQueueCap()),
 		acctBalances:          make(map[string]AccountBalancePayload),
+		acctBalancesReceived:  make(map[string]time.Time),
 		acctPositionsReceived: make(map[string]time.Time),
 		entryReceipts:         make(map[string]*entryReceiptState),
 		exitReceipts:          make(map[string]*exitReceiptState),
@@ -862,6 +873,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 			BarsBack:   defaultAutoBarsBack,
 		},
 		logger: logger,
+		// Real account (2026-11-29, review P2-1): the seq is seeded PER PROCESS
+		// from the clock, so a restarted bot never sends a lower seq than the
+		// process before it, and the first (possibly empty) set is never seq 0.
+		realAuth: realAuthState{seq: realAuthSeqSeed()},
 	}
 }
 
@@ -901,6 +916,22 @@ func (s *TCPServer) AccountStateFor(account string) (AccountBalancePayload, bool
 	}
 	p, ok := s.acctBalances[account]
 	return p, ok
+}
+
+// AccountStateReceivedFor is AccountStateFor plus the frame's LOCAL receipt
+// time, read under the same lock (real account 2026-11-29, review P3-8). A
+// balance seeded without a time reads the zero time (= not fresh).
+func (s *TCPServer) AccountStateReceivedFor(account string) (AccountBalancePayload, time.Time, bool) {
+	s.acctMu.RLock()
+	defer s.acctMu.RUnlock()
+	if account == "" || s.acctBalances == nil {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	p, ok := s.acctBalances[account]
+	if !ok {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	return p, s.acctBalancesReceived[account], true
 }
 
 // PositionsFor returns the latest open-position snapshot for an account and
@@ -1662,11 +1693,21 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 // SeedAccountBalanceForTest injects a per-account balance snapshot (normally set
 // by account_balance frames). Tests only.
 func (s *TCPServer) SeedAccountBalanceForTest(account string, p AccountBalancePayload) {
+	s.SeedAccountBalanceForTestAt(account, p, time.Now())
+}
+
+// SeedAccountBalanceForTestAt is the seamed twin: the receipt instant is
+// passed IN. Tests only.
+func (s *TCPServer) SeedAccountBalanceForTestAt(account string, p AccountBalancePayload, receivedAt time.Time) {
 	s.acctMu.Lock()
 	if s.acctBalances == nil {
 		s.acctBalances = make(map[string]AccountBalancePayload)
 	}
+	if s.acctBalancesReceived == nil {
+		s.acctBalancesReceived = make(map[string]time.Time)
+	}
 	s.acctBalances[account] = p
+	s.acctBalancesReceived[account] = receivedAt
 	s.acctMu.Unlock()
 }
 
@@ -1775,6 +1816,11 @@ func (s *TCPServer) sendPostAccept(c net.Conn) {
 	// A3 (G2) — declare the bound-account allowlist BEFORE flushing any queued
 	// signals, so the AddOn's allowlist is established before it can execute one.
 	s.sendAccountAllowlist(c)
+	// Real account (2026-11-29) — the owner-confirmed real account set, right
+	// AFTER the allow-list (the AddOn checks both) and BEFORE the flush. Sent
+	// on every connect, even empty: an AddOn restart starts with no real
+	// account and only this re-send gives the confirmation back.
+	s.sendRealAccountAuth(c)
 	// W-ONE-BUTTON M2 site 7 — a held installation tells the AddOn BEFORE
 	// the flush (which itself drops queued entries while held).
 	s.pushMaintenance(c, time.Now())
@@ -2437,6 +2483,16 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				return
 			}
 
+		case FrameRealAccountAuthAck:
+			// Real account (2026-11-29) — the AddOn acks the set it now holds.
+			var p RealAccountAuthAckPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				s.logger.Warn("tcp_server: bad real_account_auth_ack payload", "err", err)
+				continue
+			}
+			ok := s.recordRealAuthAck(c, p)
+			s.logger.Info("tcp_server: real_account_auth_ack", "seq", p.Seq, "accounts", p.Accounts, "current", ok)
+
 		case FrameMaintenanceAck:
 			// W-ONE-BUTTON M2 site 7 — recorded on THIS connection's record only.
 			var p MaintenanceAckPayload
@@ -2731,6 +2787,10 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.acctBalances = make(map[string]AccountBalancePayload)
 			}
 			s.acctBalances[p.Account] = p
+			if s.acctBalancesReceived == nil {
+				s.acctBalancesReceived = make(map[string]time.Time)
+			}
+			s.acctBalancesReceived[p.Account] = time.Now()
 			s.acctMu.Unlock()
 			// Update current account if it changed
 			s.accountsListMu.Lock()
@@ -3197,6 +3257,9 @@ func (s *TCPServer) closeConnLocked() {
 	// older AddOn. Fail closed: until the new connection proves itself,
 	// FarSideBuildID() reads "".
 	s.farSideBuild.Store("")
+	// Real account (2026-11-29) — the ack belongs to THIS connection's AddOn;
+	// the next one starts with an empty set and must ack again.
+	s.retireRealAuthAckLocked()
 	// P0 feed freshness — the broker mode is session-scoped: a disconnect
 	// retires the old session's "delayed"/"realtime" evidence. The next
 	// session must re-report its mode; an old client's feed_status cannot

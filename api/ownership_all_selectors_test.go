@@ -63,6 +63,8 @@ func TestOwnershipMiddlewareChecksEverySelectorAtTheProductionRouter(t *testing.
 		{"DELETE", "/api/traders/foreign", ""},
 		// a query selector the user owns beside a body selector they do not
 		{"POST", "/api/account/select?trader_id=foreign", `{"account":"Sim101"}`},
+		{"POST", "/api/account/select?trader_id=foreign", `{"account":"LTE1","confirm_real_account":"LTE1"}`},
+		{"POST", "/api/account/real/stop?trader_id=foreign", ""},
 		{"POST", "/api/plan/overlay?trader_id=own", `{"trader_id":"foreign"}`},
 	} {
 		t.Run(tc.method+" "+tc.url, func(t *testing.T) {

@@ -77,6 +77,10 @@ export interface AccountsResponse {
   current: string // the NT8 connection's streamed current account
   selected?: string // the trader's PERSISTED chosen account ("" = none chosen → gated)
   accounts: Account[]
+  /** REAL ACCOUNT (2026-11-29): this trader's real-account row, absent when none. */
+  real?: { account: string; state: 'confirmed' | 'exits_only' }
+  /** VL_REAL_ACCOUNTS=on on the bot (read per request). Off = real rows disabled. */
+  real_accounts_on?: boolean
 }
 
 export interface Position {

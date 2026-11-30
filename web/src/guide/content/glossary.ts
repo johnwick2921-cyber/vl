@@ -129,7 +129,11 @@ export const glossary: GuideSection = {
         },
         {
           term: 'SIM lock',
-          def: 'isAccountTradeable — non-SIM accounts are refused at routing.',
+          def: 'isAccountTradeable — non-SIM accounts are refused at routing. The one exception (ships OFF) is the owner-confirmed real account: see Real account.',
+        },
+        {
+          term: 'Real account',
+          def: 'One non-SIM NinjaTrader account per trader (one in the whole bot), bound only when the owner types its name; entries need VL_REAL_ACCOUNTS=on, explicit Studio limits and a flat account; exits are never blocked. Section 6.',
         },
         {
           term: 'Thin side',

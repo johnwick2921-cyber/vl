@@ -25,6 +25,7 @@ import (
 	"vl/provider/ninjatrader"
 	"vl/telemetry"
 	"vl/trader"
+	ntTrader "vl/trader/ninjatrader"
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -601,6 +602,7 @@ func (s *Server) handleUpdatesReadiness(c *gin.Context) {
 		Run:        updatereadiness.RunViaExec(10 * time.Second),
 		Accounts:   s.liveAccounts,
 		AddOnBuild: s.liveAddOnBuild,
+		RealFlat:   s.realAccountFlat,
 	})
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -634,6 +636,24 @@ func (s *Server) liveAccounts(ctx context.Context) (updatereadiness.AccountsInfo
 		info.Accounts = append(info.Accounts, updatereadiness.Account{Name: a.Name, IsSim: a.IsSim})
 	}
 	return info, nil
+}
+
+// realAccountFlat (2026-11-29) reports that `name` is a trader's
+// owner-confirmed real account binding and NT8 shows it flat with no working
+// orders — the one non-SIM account the readiness accounts item accepts.
+func (s *Server) realAccountFlat(name string) bool {
+	for _, id := range s.traderManager.GetTraderIDs() {
+		at, err := s.traderManager.GetTrader(id)
+		if err != nil || at == nil {
+			continue
+		}
+		if nt, ok := at.GetUnderlyingTrader().(*ntTrader.TCPTrader); ok && nt.BoundAccount() == name {
+			if ok, _ := nt.RealAccountFlatForUpdate(name, id, trader.SnapshotMaxAge()); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // liveAddOnBuild feeds the readiness "AddOn build in NT8 vs release" item with
