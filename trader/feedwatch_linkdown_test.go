@@ -1,6 +1,7 @@
 package trader
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -626,5 +627,37 @@ func TestLinkDownNewDropAfterHandoverStillAlerts(t *testing.T) {
 	pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-26", "13:00"), ctTimeAt(t, "2026-11-26", "13:30"))
 	if n := len(pushes); n != 1 || !strings.Contains(pushes[0].msg, "NT8 NOT CONNECTED") {
 		t.Fatalf("a new drop at 13:00 after the link came back is a new spell: want its one P0, got:%s", describePushes(pushes))
+	}
+}
+
+// When the pre-open minute is also the first beat that sees this trader holding
+// (the two follow-ups coincide), each goes on its own key: the box-wide pre-open
+// message (another trader may already have sent it) never swallows this
+// trader's holding message.
+func TestLinkDownPreOpenAndHoldingOnOneBeatKeepBothMessages(t *testing.T) {
+	clk := ctTimeAt(t, "2026-12-27", "16:30")
+	rec, flush := installPushAt(t, &clk)
+	at, st := feedTrader(t)
+	since := ctTimeAt(t, "2026-12-24", "12:30")
+	withLinkState(t, false, since)
+	if err := st.Position().Create(&store.TraderPosition{TraderID: "t1", Symbol: "MNQ", Side: "LONG", Account: "Sim101",
+		ExchangeType: "ninjatrader", EntryQuantity: 1, Quantity: 1, EntryPrice: 30000,
+		EntryTime: since.Add(-time.Hour).UnixMilli(), Status: "OPEN"}); err != nil {
+		t.Fatal(err)
+	}
+	// Another trader on the box already sent the box-wide pre-open message.
+	ownerpush.Push(linkDownReminderKey(since, "preopen", ""), "pre-open (other trader)")
+	at.feedEpisodeMu.Lock()
+	at.linkDownEpisode = "linkdown:" + strconv.FormatInt(since.Unix(), 10)
+	at.feedEpisodeMu.Unlock()
+
+	at.linkDownFollowUps(since, clk)
+	flush()
+	msgs := rec.all()
+	if n := countContaining(msgs, "holds an open position"); n != 1 {
+		t.Fatalf("the holding message must reach the owner on its own key, got %q", msgs)
+	}
+	if n := len(msgs); n != 2 {
+		t.Fatalf("want the other trader's pre-open + this trader's holding message (pre-open deduped by key), got %d: %q", n, msgs)
 	}
 }

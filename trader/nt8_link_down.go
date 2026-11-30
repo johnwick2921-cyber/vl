@@ -176,21 +176,20 @@ func (at *AutoTrader) linkDownFollowUps(since, now time.Time) {
 	if preDue {
 		opens = fmt.Sprintf("CME opens in %d min (%s CT)", int(next.Sub(now).Round(time.Minute)/time.Minute), kernel.TableTimeCT(next))
 	}
-	text := fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED — %s. The NinjaTrader TCP link has been down since %s CT (%s). Open NinjaTrader on Windows and connect your Tradovate connection before the open: until then the bot gets no bars and places no entry.",
-		opens, kernel.TableTimeCT(since), spanHM(now.Sub(since)))
-	if holding != "" {
-		text = fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED while trader %s holds %s — the bot cannot see or manage it. The NinjaTrader TCP link has been down since %s CT (%s); %s. Open NinjaTrader on Windows now.",
-			at.ownerPushTraderLabel(), holding, kernel.TableTimeCT(since), spanHM(now.Sub(since)), opens)
-	}
-	at.logErrorf("%s", text)
 	if preDue {
+		// A box fact (one NT8): N traders on the box tell the owner once.
+		text := fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED — %s. The NinjaTrader TCP link has been down since %s CT (%s). Open NinjaTrader on Windows and connect your Tradovate connection before the open: until then the bot gets no bars and places no entry.",
+			opens, kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+		at.logErrorf("%s", text)
 		ownerpush.Push(linkDownReminderKey(since, "preopen", ""), text)
 	}
-	if holding != "" && !preDue {
+	if holding != "" {
+		// This trader's fact, its own key — never folded into the box-wide
+		// pre-open message, which another trader may have sent first.
+		text := fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED while trader %s holds %s — the bot cannot see or manage it. The NinjaTrader TCP link has been down since %s CT (%s); %s. Open NinjaTrader on Windows now.",
+			at.ownerPushTraderLabel(), holding, kernel.TableTimeCT(since), spanHM(now.Sub(since)), opens)
+		at.logErrorf("%s", text)
 		ownerpush.Push(linkDownReminderKey(since, "holding", at.id), text)
-	} else if holding != "" {
-		// one message carries both facts; the holding slot is spent with it
-		at.logInfof("🔌 NT8 NOT CONNECTED: the pre-open reminder named the held %s", holding)
 	}
 }
 
