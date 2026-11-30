@@ -264,9 +264,10 @@ func (at *AutoTrader) t1WindowsFor(tradeDate string, sess *kernel.SessionDef) []
 //
 //	(a) a date the static file COVERS → that date's own static events (the
 //	    existing ±T1BlackoutMinutes split);
-//	(b) a non-trading date (CME closed — Saturday, or Sunday under the 17:00 CT
-//	    session-day mapping in kernel/mentor/day_gate.go tradingDayKey, or a
-//	    holiday) → NO windows, logged as such;
+//	(b) a non-trading date (no minute of it trades — Saturday, Sunday under the
+//	    17:00 CT session-day mapping in kernel/mentor/day_gate.go tradingDayKey,
+//	    or a FULL closure; a shortened day such as Good Friday 2026 or a 12:00
+//	    holiday trades its morning and is NOT one) → NO windows, logged as such;
 //	(c) any other uncovered TRADING date → ONE conservative window: the standard
 //	    07:30 CT T1 print [07:20, 07:35) (mentorNewsPreWindow / mentorNewsPostWindow),
 //	    logged as such — not September's list.
@@ -286,10 +287,15 @@ func (at *AutoTrader) calendarFallbackWindows(tradeDate, name string, sessionSco
 			tradeDate, len(day), len(split.Hard))
 		return split.Hard
 	}
-	// (b) non-trading date → no windows.
+	// (b) non-trading date → no windows. integ P3-1: "non-trading" means NO
+	// minute of that trading date trades. The old noon probe
+	// (CMEClosedReason(12:00)) read every 12:00-halt holiday and Good Friday
+	// 2026 (halt 08:15) as closed, and dropped the 07:30 print window on days CME
+	// trades their mornings (Good Friday 2026-04-03 07:30 is the NFP print).
 	if d, err := time.ParseInLocation("2006-01-02", tradeDate, loc); err == nil {
-		noon := time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, loc)
-		if closed, reason := kernel.CMEClosedReason(noon); closed {
+		if !tradingDateTrades(d) {
+			noon := time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, loc)
+			_, reason := kernel.CMEClosedReason(noon)
 			at.logInfof("📅 calendar FAIL-CLOSED: no slice for %s and it is a non-trading day (%s) — no news windows",
 				tradeDate, reason)
 			return nil
@@ -299,6 +305,23 @@ func (at *AutoTrader) calendarFallbackWindows(tradeDate, name string, sessionSco
 	at.logWarnf("📅 calendar FAIL-CLOSED: no slice for %s and the static file does not cover it — holding the standard 07:30 CT T1 print window (07:20–07:35) instead of the static schedule",
 		tradeDate)
 	return []kernel.CTWindow{{Start: 7*60 + 20, End: 7*60 + 35, Label: "standard 07:30 CT T1 print (fallback, uncovered date)"}}
+}
+
+// tradingDateTrades reports whether ANY minute of the CME trading date d (its
+// session runs from the previous day's 17:00 CT to d's 16:00 CT close) is one
+// the calendar expects to trade (kernel.IsCMETradingExpected). A shortened day
+// trades (Good Friday 2026 to 08:15, a 12:00-halt holiday to noon); a full
+// closure, a Saturday and a Sunday do not.
+func tradingDateTrades(d time.Time) bool {
+	loc := kernel.CTLocation()
+	start := time.Date(d.Year(), d.Month(), d.Day()-1, 17, 0, 0, 0, loc)
+	end := time.Date(d.Year(), d.Month(), d.Day(), 16, 0, 0, 0, loc)
+	for m := start; m.Before(end); m = m.Add(time.Minute) {
+		if kernel.IsCMETradingExpected(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // widenT1Windows is the F6 clock-drift widening shared by the live and the
