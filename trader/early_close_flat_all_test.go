@@ -9,8 +9,8 @@ package trader
 // cancelled, positions closed — never an entry refusal), with the revert switch
 // EARLY_CLOSE_FLAT_ALL=off.
 //
-// Each case drives enforceEODFlat (the 60 s monitor beat's call site) on the
-// trader clock, and cmeSessionClosedSkip's retire (the closed-path backstop).
+// Each case drives enforceEODFlatAt (what the 60 s monitor beat's enforceEODFlat
+// runs) at a clock the test controls (class 60/113 seam walk), and cmeSessionClosedSkip's retire (the closed-path backstop).
 
 import (
 	"testing"
@@ -50,7 +50,7 @@ func TestEarlyCloseFlattensAPlainAITrader(t *testing.T) {
 		at, rt, _ := aiEarlyCloseTrader(t, hm(c.day, 7, 0, 0), "sig-ai-"+c.day.Format("0102"))
 		before := hm(c.day, c.flatH, c.flatM-1, 30)
 		setTraderClock(t, before)
-		if at.enforceEODFlat() || hasEvent(rt, "close_long:MNQ") {
+		if at.enforceEODFlatAt(before) || hasEvent(rt, "close_long:MNQ") {
 			t.Fatalf("%s: nothing may be flattened before the %02d:%02d flat, wire=%v", c.name, c.flatH, c.flatM, rt.snapshot())
 		}
 		flat := hm(c.day, c.flatH, c.flatM, 0)
@@ -58,8 +58,8 @@ func TestEarlyCloseFlattensAPlainAITrader(t *testing.T) {
 			t.Fatalf("premise: %s %02d:%02d is open", c.name, c.flatH, c.flatM)
 		}
 		setTraderClock(t, flat)
-		if !at.enforceEODFlat() {
-			t.Errorf("%s: the monitor beat's EOD flat must act on an AI trader at %02d:%02d (close %s − %dm)", c.name, c.flatH, c.flatM, c.closeLabel, earlyCloseFlatMarginMin)
+		if !at.enforceEODFlatAt(flat) {
+			t.Errorf("%s: the EOD flat must act on an AI trader at %02d:%02d (close %s − %dm)", c.name, c.flatH, c.flatM, c.closeLabel, earlyCloseFlatMarginMin)
 		}
 		if !hasEvent(rt, "close_long:MNQ") {
 			t.Errorf("%s: the AI trader's open long must be closed before the %s halt; wire=%v", c.name, c.closeLabel, rt.snapshot())
@@ -91,7 +91,7 @@ func TestEarlyCloseFlatAllRevertSwitch(t *testing.T) {
 	at, rt, _ := aiEarlyCloseTrader(t, hm(c.day, 7, 0, 0), "sig-aioff")
 	flat := hm(c.day, c.flatH, c.flatM, 0)
 	setTraderClock(t, flat)
-	if at.enforceEODFlat() || hasEvent(rt, "close_long:MNQ") {
+	if at.enforceEODFlatAt(flat) || hasEvent(rt, "close_long:MNQ") {
 		t.Fatalf("EARLY_CLOSE_FLAT_ALL=off: an AI trader must not be flattened, wire=%v", rt.snapshot())
 	}
 }
@@ -103,7 +103,7 @@ func TestAITraderOrdinaryDayNotFlattened(t *testing.T) {
 	at, rt, _ := aiEarlyCloseTrader(t, hm(day, 7, 0, 0), "sig-aiord")
 	for _, now := range []time.Time{hm(day, 12, 10, 0), hm(day, 14, 50, 0), hm(day, 15, 55, 0)} {
 		setTraderClock(t, now)
-		if at.enforceEODFlat() || hasEvent(rt, "close_long:MNQ") {
+		if at.enforceEODFlatAt(now) || hasEvent(rt, "close_long:MNQ") {
 			t.Fatalf("ordinary %s: an AI trader is not flattened by the EOD flat, wire=%v", now.Format("15:04"), rt.snapshot())
 		}
 	}
