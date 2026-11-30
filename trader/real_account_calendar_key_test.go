@@ -1,10 +1,11 @@
 package trader
 
-// release/combined-1130: the CME-calendar refusal of a real entry rides the
-// existing real-refusal path (wireRealAccount's sink → emitAlert, key
-// account|CT day|realRefusalKey(reason)). One distinct reason is one push per
-// day however many cycles hit it; the "last 30 min" reason and the "not a
-// normal session" reason never share a key.
+// release/combined-1130: the CME-calendar refusal reasons are stable across
+// cycles (one key per distinct reason) and distinct from each other. Since the
+// final review (P3-5) the calendar refusal no longer rides the P0 real-refusal
+// path at all: it goes to the calendar notice (log + ONE P2 per account per CT
+// day, real_account_final_review_test.go); these key pins keep the reasons
+// well-formed for the log and the named error.
 
 import (
 	"testing"

@@ -20,7 +20,9 @@ package ninjatrader
 //     (the typed-name confirmation, sent to the AddOn as real_account_auth)
 //  3. entries are on for it (not exits_only)
 //     3b. the CME trading date's calendar row is "normal", and no early close
-//     is within 30 min (RealCalendarRefusal, release/combined-1130)
+//     is within 30 min (RealCalendarRefusal, release/combined-1130). This
+//     refusal is by design, so its notice is the calendar sink (log + at most
+//     one P2 per CT day, final review P3-5), not the P0 refusal sink.
 //  4. NT_ALLOWED_ACCOUNTS is set and names it (required for a real account)
 //  5. the AddOn acked the current set on the current connection
 //  6. the AddOn build proves MinAddonBuildRealAccount (the second wall)
@@ -140,6 +142,18 @@ func (t *TCPTrader) SetRealRefusalSink(f func(account, what, reason string)) {
 	t.mu.Unlock()
 }
 
+// SetRealCalendarRefusalSink installs the notice for a CME-calendar refusal
+// of a real entry (final review P3-5). The calendar rule refuses BY DESIGN —
+// a real account on a date that is not "normal", or in the last 30 min before
+// an early close — so it is not an incident: the trader package logs it and
+// raises at most one P2 per CT day. It never reaches the P0 refusal sink.
+// nil = no notice (the refusal itself still stands and is returned).
+func (t *TCPTrader) SetRealCalendarRefusalSink(f func(account, what, reason string)) {
+	t.mu.Lock()
+	t.realCalendarSink = f
+	t.mu.Unlock()
+}
+
 func (t *TCPTrader) realIdentity() (bound, traderID string, policy RealEntryPolicy, sink func(string, string, string)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -175,35 +189,43 @@ func (t *TCPTrader) entryAccountOK(name, what string, qty float64) error {
 		// word for word as before (not a "real entry refused" event).
 		return notTradeableErr(what, name)
 	}
-	reason := t.realEntryRefusal(name, qty)
+	reason, calendar := t.realEntryRefusal(name, qty)
 	if reason == "" {
 		return nil
 	}
 	_, _, _, sink := t.realIdentity()
+	if calendar {
+		// Final review P3-5: by design, not an incident — the calendar notice
+		// (log + at most one P2 per CT day), never the P0 refusal sink.
+		t.mu.Lock()
+		sink = t.realCalendarSink
+		t.mu.Unlock()
+	}
 	if sink != nil {
 		sink(name, what, reason)
 	}
 	return fmt.Errorf("ninjatrader/tcp: refusing %s — REAL account %q: %s [guard=real_account]", what, name, reason)
 }
 
-// realEntryRefusal returns "" when a real entry may be sent, else the reason.
-func (t *TCPTrader) realEntryRefusal(name string, qty float64) string {
+// realEntryRefusal returns "" when a real entry may be sent, else the reason;
+// calendar is true when the reason is the CME-calendar leg (RealCalendarRefusal).
+func (t *TCPTrader) realEntryRefusal(name string, qty float64) (reason string, calendar bool) {
 	bound, traderID, policy, _ := t.realIdentity()
 	if !RealAccountsOn() {
-		return "real accounts are switched off (VL_REAL_ACCOUNTS is not \"on\")"
+		return "real accounts are switched off (VL_REAL_ACCOUNTS is not \"on\")", false
 	}
 	auth, ok := t.server.RealAccountAuthFor(name)
 	if !ok || name != bound {
-		return "not confirmed for this trader's bound account (type the account name in the account picker to confirm)"
+		return "not confirmed for this trader's bound account (type the account name in the account picker to confirm)", false
 	}
 	if traderID == "" || auth.TraderID != traderID {
-		return fmt.Sprintf("confirmed for another trader (%s), not this one", auth.TraderID)
+		return fmt.Sprintf("confirmed for another trader (%s), not this one", auth.TraderID), false
 	}
 	if !auth.Entries {
-		return "exits only — new entries are stopped for this real account"
+		return "exits only — new entries are stopped for this real account", false
 	}
 	if why := RealCalendarRefusal(realGateNow()); why != "" {
-		return why
+		return why, true
 	}
 	allowed := false
 	for _, a := range realAllowedAccounts() {
@@ -213,42 +235,42 @@ func (t *TCPTrader) realEntryRefusal(name string, qty float64) string {
 		}
 	}
 	if !allowed {
-		return "NT_ALLOWED_ACCOUNTS must be set and name the real account"
+		return "NT_ALLOWED_ACCOUNTS must be set and name the real account", false
 	}
 	if !t.server.RealAccountAuthAcked() {
-		return "the AddOn has not acked the current real-account set on this connection"
+		return "the AddOn has not acked the current real-account set on this connection", false
 	}
 	if bid := t.server.FarSideBuildID(); !ntwire.FarSideProven(bid, ntwire.MinAddonBuildRealAccount) {
-		return fmt.Sprintf("AddOn build %s does not prove real-account support (need ≥ %s)", ntwire.BuildIDForLog(bid), ntwire.MinAddonBuildRealAccount)
+		return fmt.Sprintf("AddOn build %s does not prove real-account support (need ≥ %s)", ntwire.BuildIDForLog(bid), ntwire.MinAddonBuildRealAccount), false
 	}
 	positions, received, _, havePos := t.server.PositionsForExecutionReceipt(name, "")
 	if !havePos {
-		return "no positions frame for the real account yet — flat is unproven"
+		return "no positions frame for the real account yet — flat is unproven", false
 	}
 	if age := time.Since(received); received.IsZero() || age > realPositionsFreshFor {
-		return fmt.Sprintf("the positions frame is not fresh (%s old, need ≤ %s)", age.Round(time.Second), realPositionsFreshFor)
+		return fmt.Sprintf("the positions frame is not fresh (%s old, need ≤ %s)", age.Round(time.Second), realPositionsFreshFor), false
 	}
 	for _, p := range positions {
 		if p.Quantity != 0 {
-			return fmt.Sprintf("account not flat (%s %s %d) — a real entry never adds to or flips a position", p.Symbol, p.Side, p.Quantity)
+			return fmt.Sprintf("account not flat (%s %s %d) — a real entry never adds to or flips a position", p.Symbol, p.Side, p.Quantity), false
 		}
 	}
 	if qty < 1 || qty != math.Trunc(qty) {
-		return fmt.Sprintf("qty %v is not a whole number of contracts ≥ 1", qty)
+		return fmt.Sprintf("qty %v is not a whole number of contracts ≥ 1", qty), false
 	}
 	if limit := RealMaxContracts(); qty > float64(limit) {
-		return fmt.Sprintf("qty %.0f is over VL_REAL_MAX_CONTRACTS=%d — refused, never resized", qty, limit)
+		return fmt.Sprintf("qty %.0f is over VL_REAL_MAX_CONTRACTS=%d — refused, never resized", qty, limit), false
 	}
 	if auth.MaxQty < 1 || qty > float64(auth.MaxQty) {
-		return fmt.Sprintf("qty %.0f is over the AddOn max_qty %d — refused, never resized", qty, auth.MaxQty)
+		return fmt.Sprintf("qty %.0f is over the AddOn max_qty %d — refused, never resized", qty, auth.MaxQty), false
 	}
 	if policy == nil {
-		return "no real-entry policy installed (fail closed)"
+		return "no real-entry policy installed (fail closed)", false
 	}
 	if err := policy(qty); err != nil {
-		return err.Error()
+		return err.Error(), false
 	}
-	return ""
+	return "", false
 }
 
 // exitAccountOK is the account gate of PlaceProtectiveStopIf. The kill switch,

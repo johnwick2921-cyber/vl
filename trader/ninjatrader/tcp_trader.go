@@ -52,6 +52,10 @@ type TCPTrader struct {
 	// one. nil policy = every real entry refused (fail closed). Guarded by mu.
 	realPolicy      RealEntryPolicy
 	realRefusalSink func(account, what, reason string)
+	// realCalendarSink (final review P3-5): the notice for a CME-calendar
+	// refusal (RealCalendarRefusal) — by design, not an incident: log + at most
+	// one P2 per CT day, never the P0 refusal sink. Guarded by mu.
+	realCalendarSink func(account, what, reason string)
 
 	mu       sync.Mutex
 	stopLoss map[string]float64 // key: "<symbol>:<side>"

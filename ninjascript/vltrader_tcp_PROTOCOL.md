@@ -813,7 +813,7 @@ pairs.
   dropped when the last leg exits.
 
 
-## Real account (2026-11-29) — build `2026-11-29-s` (first: `-r`)
+## Real account (2026-11-29) — build `2026-11-29-t` (first: `-r`)
 
 ONE owner-confirmed real (non-SIM) account per trader, one in the whole bot.
 Ships OFF on the Go side (`VL_REAL_ACCOUNTS=on` enables real entries). The
@@ -846,7 +846,13 @@ frames are additive: `PROTOCOL_VERSION` is unchanged.
 - When an account loses its entry right (`entries:false`, dropped, retained),
   the AddOn cancels that account's RESTING entry orders (`workingEntries`:
   armed limit / stop entries) at once — entries only; stops, targets and the
-  bracket bookkeeping are never touched (build `-s`).
+  bracket bookkeeping are never touched (build `-s`). After an NT8/AddOn
+  restart `workingEntries` is empty, so the AddOn also scans the Orders of every
+  non-SIM account it knows (the real set or the session allow-list) that has no
+  entry right, for the BOT's own resting entries — uuid-named, entry action
+  (Buy / SellShort), no OCO group (`VLRealAccountAuth.IsRestingBotEntry`) — and
+  cancels those; never a bracket leg, an exit or the owner's manual order
+  (build `-t`).
 - Strict parse: a malformed payload (seq ≤ 0, missing account/trader_id,
   non-bool entries, non-integer max_qty, duplicate account) is refused whole and
   changes nothing.
@@ -865,8 +871,19 @@ disconnect retires it. No real entry is sent before the ack.
 
 - Entry: the ACTIVE account guard stays SIM-only; a real entry must NAME its
   account. The named target passes `IsSimAccount || AllowsEntry`, then the
-  second wall: a stop present, `1 ≤ qty ≤ max_qty`, the account flat. The
-  session-account check (`IsSessionAccount`) still applies.
+  second wall: a stop present, `1 ≤ qty ≤ max_qty`, the account flat, and no
+  working ENTRY order already resting on the account (any non-terminal
+  entry-shaped order, the owner's own included — `VLRealAccountAuth.IsWorkingEntryOrder`,
+  build `-t`). The session-account check (`IsSessionAccount`) still applies.
+- Cancel (`cancel_order`, build `-t`): when `workingEntries` has no entry for the
+  signal (an NT8/AddOn restart empties it), the AddOn looks in the Orders of the
+  NAMED account when it is non-SIM — or, with no account named, of every non-SIM
+  account in the real set — for the non-terminal ENTRY whose Name IS the signal
+  id (entry action, no OCO group, the id not a `-sl`/`-tp`/`-sl2`/`-tp2`/`-sl3`/
+  `-tp3`/`-lx` bracket or exit name: `VLRealAccountAuth.IsEntryOrderToCancel`)
+  and cancels it. The cancel-report echo is then read from that order's own
+  account (or the named non-SIM account), not the active SIM account. A SIM
+  account never takes the fallback: SIM behaviour is unchanged.
 - Close: a non-SIM account is closed only when the frame NAMED it and it is listed.
 - Protective stop: a named listed account, REDUCE-ONLY: a position on the same
   side must be open, `qty ≤ held`, and `qty + working stop qty` (stop orders on
@@ -880,8 +897,9 @@ disconnect retires it. No real entry is sent before the ack.
 
 - An OLDER AddOn has no handler: the dispatch else-branch logs `unknown frame
   type real_account_auth` and ignores it — SIM-only. It never acks, so Go never
-  sends a real entry (and Go also requires `FarSideProven(build, 2026-11-29-s)`;
-  a round-1 `-r` AddOn acks but does not count).
+  sends a real entry (and Go also requires `FarSideProven(build, 2026-11-29-t)`;
+  a round-1 `-r` or round-2 `-s` AddOn acks but does not count — `-s` cannot
+  withdraw a real resting entry after an NT8 restart).
 - An OLDER Go never sends the frame: a NEW AddOn's set stays empty — SIM-only.
 - An AddOn restart (NT8 restart) starts with an empty set until Go re-sends.
 - A bot restart (NT8 keeps running): the new connection resets the AddOn's seq

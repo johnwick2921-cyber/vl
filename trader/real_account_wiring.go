@@ -24,6 +24,11 @@ const (
 	alertKindRealRefused = "real-account-refused" // a real entry was refused, with the reason
 	alertKindRealOn      = "real-account-on"      // the owner confirmed a real account: real trading can start
 	alertKindRealOff     = "real-account-off"     // real entries stopped (exits keep working) or the account was released
+	// alertKindRealCalendar (final review P3-5) is the CME-calendar refusal of
+	// a real entry — by design (a date that is not "normal", or the last 30 min
+	// before an early close), not an incident: P2, at most one per account per
+	// CT day. The only real-account kind that is not a P0.
+	alertKindRealCalendar = "real-account-calendar"
 )
 
 func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
@@ -43,6 +48,9 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 		at.emitAlert("P0", alertKindRealRefused, account+"|"+day+"|"+realRefusalKey(reason),
 			fmt.Sprintf("REAL account %s: entry refused", account),
 			fmt.Sprintf("%s refused on the REAL account %s: %s. Nothing was sent. Exits keep working.", what, account, reason))
+	})
+	nt.SetRealCalendarRefusalSink(func(account, what, reason string) {
+		at.realCalendarRefusalNotice(account, what, reason, time.Now())
 	})
 	if at.store == nil {
 		return
@@ -95,7 +103,20 @@ func realAccountBootRecover(srv *ntwire.TCPServer, traderID, bound string, get f
 			if row != nil && row.Active() && row.Account == bound {
 				applyRealAccountRow(srv, traderID, bound, row, logf)
 			} else if seeded {
-				logf("💵 real account: store read back (no active row for %s → %s); the exits-only seed is kept so exits are never blocked", traderID, bound)
+				// Final review P3-8: no active row for this account — the seed
+				// existed only to keep exits for a held position. Once NT8
+				// PROVES the account flat with no working orders (fresh
+				// positions frame AND fresh order book), drop it; unproven
+				// flat keeps it, so exits are never blocked.
+				if flat, why := ntTrader.RealAccountFlatOnBroker(srv, bound, SnapshotMaxAge(), time.Now()); flat {
+					if derr := srv.SetRealAccountAuthFor(traderID, nil); derr != nil {
+						logf("🔴 real account: store read back (no active row for %s → %s) and NT8 shows it flat, but dropping the exits-only seed failed: %v", traderID, bound, derr)
+					} else {
+						logf("💵 real account: store read back (no active row for %s → %s) and NT8 shows it flat with no working orders — the exits-only seed is dropped", traderID, bound)
+					}
+				} else {
+					logf("💵 real account: store read back (no active row for %s → %s); the exits-only seed is kept so exits are never blocked (%s)", traderID, bound, why)
+				}
 			}
 			return
 		}
@@ -294,4 +315,20 @@ func RealAccountsBootLine(st *store.Store) string {
 	}
 	return fmt.Sprintf("real_accounts=%s confirmed=[%s] exits_only=[%s] max_contracts=%d",
 		onOff, strings.Join(conf, ","), strings.Join(exits, ","), ntTrader.RealMaxContracts())
+}
+
+// realCalendarRefusalNotice (final review P3-5) is the owner notice for a
+// CME-calendar refusal of a real entry. The refusal is BY DESIGN (owner rule:
+// no new real entry on a date that is not "normal", nor in the last 30 min
+// before an early close), so it is not a P0: it is logged, and ONE P2 alert
+// (row + info push) is raised per account per CT day — the event id is the
+// account and the CT day only, whatever the reason or how many cycles hit it.
+func (at *AutoTrader) realCalendarRefusalNotice(account, what, reason string, now time.Time) {
+	day := now.In(kernel.CTLocation()).Format("2006-01-02")
+	created, _ := at.emitAlert("P2", alertKindRealCalendar, account+"|"+day,
+		fmt.Sprintf("REAL account %s: no new entries today (CME calendar)", account),
+		fmt.Sprintf("%s was not sent on the REAL account %s: %s. This is the calendar rule, not a fault; SIM is unchanged and exits keep working. Told once per CT day.", what, account, reason))
+	if created {
+		at.logInfof("💵 real account %s: %s refused by the CME calendar rule — %s (P2 notice, once per CT day)", account, what, reason)
+	}
 }

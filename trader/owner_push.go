@@ -102,6 +102,11 @@ func ownerPushKind(level, kind string) bool {
 		return level == "P0"
 	case alertKindBarHoleUnfilled:
 		return true
+	case alertKindRealCalendar:
+		// Final review P3-5: the real-account calendar refusal is by design,
+		// so it is an INFO push — P2 only, and the alert's event id
+		// (account|CT day) makes it at most one per account per CT day.
+		return level == "P2"
 	}
 	return false
 }

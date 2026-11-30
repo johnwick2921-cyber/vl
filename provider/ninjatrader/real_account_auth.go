@@ -51,7 +51,11 @@ const (
 // 2026-11-29-s (review round 2): the round-1 build -r lacks the per-connection
 // seq-floor reset, the resting-entry cancel and the qty-reduce-only stop, so
 // it does not count.
-const MinAddonBuildRealAccount = "2026-11-29-s"
+// 2026-11-29-t (final review P2-2/P3-2): -s cannot withdraw a real resting
+// entry after an NT8/AddOn restart (its cancel walked only workingEntries) and
+// its second wall did not refuse while a working entry rested, so it does not
+// count either.
+const MinAddonBuildRealAccount = "2026-11-29-t"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

@@ -36,19 +36,22 @@ static class Program
         Eq("case matters (exact name)", false, a.AllowsEntry("lte1"));
 
         // ---- the second wall ----
-        Eq("wall ok", null, a.CheckEntry("LTE1", 1, 29000.0, true));
-        Has("wall: no stop", "stop", a.CheckEntry("LTE1", 1, 0.0, true));
-        Has("wall: qty over max_qty", "max_qty", a.CheckEntry("LTE1", 2, 29000.0, true));
-        Has("wall: qty zero", "qty", a.CheckEntry("LTE1", 0, 29000.0, true));
-        Has("wall: account not flat", "flat", a.CheckEntry("LTE1", 1, 29000.0, false));
-        Has("wall: not authorised", "not authorised", a.CheckEntry("LTE2", 1, 29000.0, true));
+        Eq("wall ok", null, a.CheckEntry("LTE1", 1, 29000.0, true, false));
+        Has("wall: no stop", "stop", a.CheckEntry("LTE1", 1, 0.0, true, false));
+        Has("wall: qty over max_qty", "max_qty", a.CheckEntry("LTE1", 2, 29000.0, true, false));
+        Has("wall: qty zero", "qty", a.CheckEntry("LTE1", 0, 29000.0, true, false));
+        Has("wall: account not flat", "flat", a.CheckEntry("LTE1", 1, 29000.0, false, false));
+        Has("wall: not authorised", "not authorised", a.CheckEntry("LTE2", 1, 29000.0, true, false));
+        // final review P3-2: a working ENTRY order already resting on the account
+        // refuses the next one (one resting entry at a time; a fill would add).
+        Has("wall: a working entry already rests on the account", "working entry", a.CheckEntry("LTE1", 1, 29000.0, true, true));
 
         // ---- exits only ----
         VLRealAccountAuth.TryParse(Json("{\"seq\":4,\"accounts\":[{\"account\":\"LTE1\",\"trader_id\":\"t1\",\"entries\":false,\"max_qty\":1}]}"), out seq, out list, out err);
         a.Replace(seq, list, holdsNothing);
         Eq("exits only: no entry", false, a.AllowsEntry("LTE1"));
         Eq("exits only: exit", true, a.AllowsExit("LTE1"));
-        Has("exits only: wall refuses", "exits only", a.CheckEntry("LTE1", 1, 29000.0, true));
+        Has("exits only: wall refuses", "exits only", a.CheckEntry("LTE1", 1, 29000.0, true, false));
 
         // ---- revoke (empty list): exits kept while the account still holds ----
         VLRealAccountAuth.TryParse(Json("{\"seq\":5,\"accounts\":[]}"), out seq, out list, out err);
@@ -130,6 +133,42 @@ static class Program
         Eq("stop: needed stop for the uncovered part passes", null, VLRealAccountAuth.CheckProtectiveStop(1, 2, true, 1));
         Eq("stop: needed stop for the whole position passes", null, VLRealAccountAuth.CheckProtectiveStop(2, 2, true, 0));
         Has("stop: zero qty", "qty", VLRealAccountAuth.CheckProtectiveStop(0, 1, true, 0));
+
+        // ---- final review P2-2: which order may a cancel withdraw after an NT8/AddOn
+        //      restart (workingEntries is empty then; the AddOn scans the account's
+        //      Orders). Only a non-terminal ENTRY (entry action, no OCO group) whose
+        //      Name IS the signal id — never a bracket / exit name (-sl/-tp/-lx...). ----
+        string sid = "3f2b9c1e-8a4d-4e2f-9b1c-0d5e6f7a8b9c";
+        string sid2 = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+        Eq("cancel: the entry named by the signal", true, VLRealAccountAuth.IsEntryOrderToCancel(sid, sid, "", true, false));
+        Eq("cancel: another signal's entry is not touched", false, VLRealAccountAuth.IsEntryOrderToCancel(sid2, sid, "", true, false));
+        Eq("cancel: a terminal entry is not cancelled", false, VLRealAccountAuth.IsEntryOrderToCancel(sid, sid, "", true, true));
+        Eq("cancel: an exit action is never an entry", false, VLRealAccountAuth.IsEntryOrderToCancel(sid, sid, "", false, false));
+        Eq("cancel: an OCO member is never an entry", false, VLRealAccountAuth.IsEntryOrderToCancel(sid, sid, sid + "-exit", true, false));
+        Eq("cancel: an empty signal id matches nothing", false, VLRealAccountAuth.IsEntryOrderToCancel("", "", "", true, false));
+        foreach (var sfx in new[] { "-sl", "-tp", "-sl2", "-tp2", "-sl3", "-tp3", "-lx" })
+        {
+            Eq("cancel: bracket/exit name " + sfx + " (as the bracket is)", false, VLRealAccountAuth.IsEntryOrderToCancel(sid + sfx, sid + sfx, sid + "-exit", false, false));
+            Eq("cancel: bracket/exit name " + sfx + " even shaped like an entry", false, VLRealAccountAuth.IsEntryOrderToCancel(sid + sfx, sid + sfx, "", true, false));
+            Eq("exit name " + sfx + " recognised", true, VLRealAccountAuth.IsExitOrderName(sid + sfx));
+        }
+        Eq("an entry name is not an exit name", false, VLRealAccountAuth.IsExitOrderName(sid));
+        // the restart scan with NO signal id (losing the entry right after a
+        // restart): only a BOT entry — the Go side names every entry with a uuid.
+        Eq("scan: a resting bot entry (uuid name)", true, VLRealAccountAuth.IsRestingBotEntry(sid, "", true, false));
+        Eq("scan: a bracket leg is never cancelled", false, VLRealAccountAuth.IsRestingBotEntry(sid + "-sl", sid + "-exit", false, false));
+        Eq("scan: a bracket-named order shaped like an entry", false, VLRealAccountAuth.IsRestingBotEntry(sid + "-tp", "", true, false));
+        Eq("scan: the owner's own manual order (not a bot id)", false, VLRealAccountAuth.IsRestingBotEntry("Entry", "", true, false));
+        Eq("scan: an unnamed order", false, VLRealAccountAuth.IsRestingBotEntry("", "", true, false));
+        Eq("scan: a terminal bot entry", false, VLRealAccountAuth.IsRestingBotEntry(sid, "", true, true));
+        Eq("scan: a bot-named exit action", false, VLRealAccountAuth.IsRestingBotEntry(sid, "", false, false));
+        // P3-2: what counts as a WORKING ENTRY for the second wall (fail closed:
+        // any non-terminal entry-shaped order, the owner's own included).
+        Eq("working entry: a bot entry", true, VLRealAccountAuth.IsWorkingEntryOrder(sid, "", true, false));
+        Eq("working entry: the owner's manual entry counts (fail closed)", true, VLRealAccountAuth.IsWorkingEntryOrder("Entry", "", true, false));
+        Eq("working entry: a bracket leg does not", false, VLRealAccountAuth.IsWorkingEntryOrder(sid + "-sl", sid + "-exit", false, false));
+        Eq("working entry: an exit-named order does not", false, VLRealAccountAuth.IsWorkingEntryOrder(sid + "-lx", "", true, false));
+        Eq("working entry: a terminal entry does not", false, VLRealAccountAuth.IsWorkingEntryOrder(sid, "", true, true));
 
         Console.WriteLine($"pins: {_pass} PASS, {_fail} FAIL");
         return _fail == 0 ? 0 : 1;

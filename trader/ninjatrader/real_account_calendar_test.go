@@ -55,8 +55,9 @@ func TestRealAccountNoEntryOnANonNormalCalendarDate(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newRealGateFixture(t)
-			var sunk []string
+			var sunk, cal []string
 			f.tr.SetRealRefusalSink(func(acct, what, reason string) { sunk = append(sunk, reason) })
+			f.tr.SetRealCalendarRefusalSink(func(acct, what, reason string) { cal = append(cal, reason) })
 			setRealGateClock(t, c.now)
 			err := f.tr.entryAccountOK("LTE1", "test entry", 1)
 			if c.want == "" {
@@ -71,8 +72,12 @@ func TestRealAccountNoEntryOnANonNormalCalendarDate(t *testing.T) {
 			if !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "[guard=real_account]") {
 				t.Fatalf("refusal %q must name %q and the guard", err, c.want)
 			}
-			if len(sunk) != 1 {
-				t.Fatalf("the refusal must reach the owner once (the real-refusal path), got %v", sunk)
+			// Final review P3-5: the calendar refusal is BY DESIGN (a real
+			// account on a non-normal date), not an incident — it goes to the
+			// calendar notice (log + at most one P2 per CT day), never to the
+			// real-refusal P0 sink.
+			if len(cal) != 1 || len(sunk) != 0 {
+				t.Fatalf("the calendar refusal must reach the calendar notice once and never the P0 refusal sink: calendar=%v p0=%v", cal, sunk)
 			}
 		})
 	}

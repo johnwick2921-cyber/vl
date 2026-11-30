@@ -89,7 +89,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   resets on each new connection (a restarted bot is accepted); losing
         //   the entry right cancels that account's RESTING entries; the real
         //   protective stop is reduce-only by qty (held + working stops).
-        private const string  VL_BUILD_ID             = "2026-11-29-s";
+        // 2026-11-29-t (real account, final review): a cancel_order and the
+        //   lost-entry-right sweep fall back to the account's own Orders when
+        //   workingEntries is empty (an NT8/AddOn restart) — the ENTRY named by
+        //   the signal id only, never a bracket/exit — and the cancel report is
+        //   read from the order's own account; the second wall also refuses
+        //   while a working ENTRY already rests on the real account.
+        private const string  VL_BUILD_ID             = "2026-11-29-t";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or
@@ -376,7 +382,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // REAL ACCOUNT (review P2-2, 2026-11-29) — cancel every RESTING entry
-        // (workingEntries: armed limit / stop entries) on a non-SIM account that
+        // (workingEntries: armed limit / stop entries; after a restart, the
+        // account's own Orders — final review P2-2) on a non-SIM account that
         // no longer has the entry right. ENTRIES ONLY: the bracket bookkeeping is
         // not touched, so an entry that fills while the cancel is in flight
         // still gets its protective bracket on fill. The cancel's order_update
@@ -399,6 +406,42 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 foreach (var kv in toCancel) workingEntries.Remove(kv.Key);
             }
+            // Final review P2-2 (2026-11-29): after an NT8/AddOn restart
+            // workingEntries is EMPTY, so a real resting entry placed before the
+            // restart is found in the account's own Orders instead: every
+            // non-SIM account the bot knows (the real set, or this session's
+            // allow-list) that has no entry right is scanned for the BOT's own
+            // resting entries (uuid-named, entry action, no OCO group —
+            // VLRealAccountAuth.IsRestingBotEntry). Never a bracket leg or an
+            // exit, never the owner's manual order. SIM accounts are not scanned.
+            var seen = new HashSet<Order>();
+            foreach (var kv in toCancel) if (kv.Value != null) seen.Add(kv.Value);
+            var scanAccounts = new List<Account>();
+            lock (Account.All)
+            {
+                foreach (var a in Account.All)
+                {
+                    if (a == null || IsSimAccount(a)) continue;
+                    if (!realAuth.Contains(a.Name) && !IsSessionAccount(a.Name)) continue;
+                    if (!realAuth.ShouldCancelRestingEntry(a.Name, false)) continue;
+                    scanAccounts.Add(a);
+                }
+            }
+            foreach (var a in scanAccounts)
+            {
+                lock (a.Orders)
+                {
+                    foreach (Order o in a.Orders)
+                    {
+                        if (o == null || seen.Contains(o)) continue;
+                        bool terminal = true;
+                        try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                        if (!VLRealAccountAuth.IsRestingBotEntry(o.Name ?? "", o.Oco ?? "", IsEntryAction(o.OrderAction), terminal)) continue;
+                        seen.Add(o);
+                        toCancel.Add(new KeyValuePair<string, Order>(o.Name ?? "", o));
+                    }
+                }
+            }
             foreach (var kv in toCancel)
             {
                 string an = "";
@@ -414,6 +457,107 @@ namespace NinjaTrader.NinjaScript.AddOns
                     LogWarn("VLTraderTCPClient: cancel of RESTING real entry " + kv.Key + " on '" + an + "' FAILED: " + ex.Message);
                 }
             }
+        }
+
+        // An ENTRY action as the AddOn submits one (HandleSignal: Buy for a long,
+        // SellShort for a short). Exits are Sell / BuyToCover.
+        private static bool IsEntryAction(OrderAction a)
+        {
+            return a == OrderAction.Buy || a == OrderAction.SellShort;
+        }
+
+        // HasWorkingEntryOrder (final review P3-2) — the second wall's "a working
+        // ENTRY already rests on this account": the account's own Orders (any
+        // non-terminal entry-shaped order, the owner's own included — fail
+        // closed) and this AddOn's workingEntries for that account. Read-only.
+        private bool HasWorkingEntryOrder(Account a)
+        {
+            if (a == null) return true; // unknown = refuse
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                {
+                    if (o == null) continue;
+                    bool terminal = true;
+                    try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                    if (VLRealAccountAuth.IsWorkingEntryOrder(o.Name ?? "", o.Oco ?? "", IsEntryAction(o.OrderAction), terminal)) return true;
+                }
+            }
+            lock (signalMapLock)
+            {
+                foreach (var kv in workingEntries)
+                {
+                    Order o = kv.Value;
+                    if (o == null) continue;
+                    try
+                    {
+                        if (o.Account == a && !IsTerminalOrderState(o.OrderState)) return true;
+                    }
+                    catch { return true; }
+                }
+            }
+            return false;
+        }
+
+        // FindRestingRealEntryForCancel (final review P2-2) — cancel_order's
+        // fallback when workingEntries has no entry for the signal (an NT8/AddOn
+        // restart empties it). Scans the NAMED account when it is non-SIM, or —
+        // with no account named — every non-SIM account of the real set, for the
+        // non-terminal ENTRY whose Name is the signal id
+        // (VLRealAccountAuth.IsEntryOrderToCancel: never a -sl/-tp/-lx bracket or
+        // exit, never an OCO member). A SIM account is never scanned here, so
+        // SIM behaviour is unchanged. null = nothing to cancel.
+        private Order FindRestingRealEntryForCancel(string accountName, string signalId)
+        {
+            if (string.IsNullOrEmpty(signalId)) return null;
+            var accounts = new List<Account>();
+            if (!string.IsNullOrEmpty(accountName))
+            {
+                Account named = FindAccountByName(accountName);
+                if (named != null && !IsSimAccount(named)) accounts.Add(named);
+            }
+            else
+            {
+                foreach (var n in realAuth.Names())
+                {
+                    Account a = FindAccountByName(n);
+                    if (a != null && !IsSimAccount(a)) accounts.Add(a);
+                }
+            }
+            foreach (var a in accounts)
+            {
+                lock (a.Orders)
+                {
+                    foreach (Order o in a.Orders)
+                    {
+                        if (o == null) continue;
+                        bool terminal = true;
+                        try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                        if (VLRealAccountAuth.IsEntryOrderToCancel(o.Name ?? "", signalId, o.Oco ?? "", IsEntryAction(o.OrderAction), terminal))
+                            return o;
+                    }
+                }
+            }
+            return null;
+        }
+
+        // RealCancelReportAccount (final review P2-2) — the account the cancel
+        // report is read from: the cancelled order's own account when it is
+        // non-SIM, else the named non-SIM account (an entry that already filled
+        // or was cancelled before a restart is still in that account's book);
+        // null = the old path (the active account), so SIM is unchanged.
+        private Account RealCancelReportAccount(Order working, string accountName)
+        {
+            if (working != null)
+            {
+                Account wa = null;
+                try { wa = working.Account; } catch { }
+                if (wa != null && !IsSimAccount(wa)) return wa;
+                return null;
+            }
+            Account named = FindAccountByName(accountName);
+            if (named != null && !IsSimAccount(named)) return named;
+            return null;
         }
 
         // WorkingStopExitQty — the qty of the STOP orders already working on
@@ -1406,11 +1550,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             // REAL ACCOUNT (2026-11-29) — the SECOND WALL, on the exact submit
             // target: a real entry must carry a stop, ask for 1..max_qty
-            // contracts and find the account flat. Go checks all of this first;
-            // this is the AddOn's own refusal if anything upstream is wrong.
+            // contracts and find the account flat — and (final review P3-2) no
+            // working ENTRY order already resting on it. Go checks the rest
+            // first; this is the AddOn's own refusal if anything upstream is wrong.
             if (!IsSimAccount(submitAccount))
             {
-                string wall = realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount));
+                string wall = realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount), HasWorkingEntryOrder(submitAccount));
                 if (wall != null)
                 {
                     LogWarn("VLTraderTCPClient: REFUSING REAL order " + signalId + " — " + wall);
@@ -2760,6 +2905,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                     workingEntries.TryGetValue(signalId, out working);
                     workingEntries.Remove(signalId);
                 }
+                // Final review P2-2 (2026-11-29): after an NT8/AddOn restart the
+                // map is EMPTY, so a real resting entry placed before it could
+                // never be withdrawn. Fall back to the named (or real-set)
+                // non-SIM account's own Orders: the non-terminal ENTRY whose Name
+                // IS this signal id — never a -sl/-tp/-lx bracket or exit name.
+                // SIM keeps its old path (no fallback for a SIM account).
+                string cancelAccount = GetString(p, "account");
+                bool fromOrders = false;
+                if (working == null)
+                {
+                    working = FindRestingRealEntryForCancel(cancelAccount, signalId);
+                    fromOrders = working != null;
+                }
                 if (working != null)
                 {
                     OrderState wst = OrderState.Unknown;
@@ -2769,7 +2927,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                         var acct = working.Account ?? account;
                         acct.Cancel(new[] { working });
                         LogInfo("VLTraderTCPClient: cancel_order cancelled resting ENTRY " + signalId
-                                + " state=" + wst + " source=workingEntries (bracket legs untouched)");
+                                + " state=" + wst + " source=" + (fromOrders ? "account-orders (after restart) account=" + acct.Name : "workingEntries")
+                                + " (bracket legs untouched)");
                     }
                     catch (Exception ex)
                     {
@@ -2801,7 +2960,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // no-op when the entry already filled, because the bracket was
                 // placed and the note consumed at that moment.
                 lock (signalMapLock) { pendingBrackets.Remove(signalId); }
-                SendCancelReport(signalId);
+                // The report is for the order's OWN account (a real account's
+                // entry is not in the active SIM account's book).
+                SendCancelReport(signalId, RealCancelReportAccount(working, cancelAccount));
                 SendAck("cancel_order");
             }
             catch (Exception ex)
@@ -2826,16 +2987,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         // account's collection (never placed, or purged), NOTHING is emitted —
         // the Go side settles nothing and the slot stays busy. An absence we
         // cannot explain is never dressed up as a report.
-        private void SendCancelReport(string signalId)
+        // reportAccount (final review P2-2): the order's own NON-SIM account
+        // (RealCancelReportAccount); null = the old path (the active account) —
+        // SIM is unchanged.
+        private void SendCancelReport(string signalId, Account reportAccount)
         {
             try
             {
                 Order target = null;
-                Account acct = account;
+                Account acct = reportAccount ?? account;
                 lock (signalMapLock)
                 {
                     workingEntries.TryGetValue(signalId, out target);
-                    if (target != null) { try { acct = target.Account ?? account; } catch { } }
+                    if (target != null) { try { acct = target.Account ?? acct; } catch { } }
                 }
                 if (target == null && acct != null)
                 {

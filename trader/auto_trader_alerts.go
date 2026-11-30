@@ -91,7 +91,8 @@ func isOpsAlertKind(kind string) bool {
 		"trader_panic",       // a panic froze the trader for new entries
 		"goroutine_panic",    // a trader goroutine panicked: frozen for new entries
 		// Real account (2026-11-29): the owner must hear every real-account change.
-		alertKindRealOn, alertKindRealOff, alertKindRealRefused:
+		alertKindRealOn, alertKindRealOff, alertKindRealRefused,
+		alertKindRealCalendar: // final review P3-5: the calendar refusal, P2 once per CT day
 		return true
 	}
 	return false

@@ -83,7 +83,7 @@ func TestAddonRealAccountEntryGuards(t *testing.T) {
 	// ~1240: the final guard, and the second wall right after it.
 	mustContain(t, "HandleSignal final guard", sig,
 		"(IsSimAccount(submitAccount) || (resolved != null && realAuth.AllowsEntry(submitAccount.Name)))",
-		"realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount))")
+		"realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount), HasWorkingEntryOrder(submitAccount))")
 	// The session-account check is still there, beside the real set.
 	mustContain(t, "HandleSignal session check", sig, "if (!IsSessionAccount(submitAccount.Name))")
 	if strings.Index(sig, "realAuth.CheckEntry(") > strings.Index(sig, "SubscribeOrderUpdate(submitAccount)") {
@@ -170,4 +170,36 @@ func TestAddonRealAccountProtectiveStopReduceOnlyQty(t *testing.T) {
 		"VLRealAccountAuth.CheckProtectiveStop(qty, ", "WorkingStopExitQty(ba, instrument, exitSide")
 	w := csMethodBody(t, src, "WorkingStopExitQty")
 	mustContain(t, "WorkingStopExitQty", w, "OrderType.StopMarket", "OrderType.StopLimit", "IsTerminalOrderState(")
+}
+
+// Final review P2-2 (2026-11-29): after an NT8/AddOn restart workingEntries
+// is EMPTY, so a real resting entry could not be withdrawn: the cancel walked
+// only the map and the cancel report looked in the active (SIM) account. Both
+// the cancel_order handler and the lost-entry-right sweep now fall back to the
+// account's own Orders — a non-terminal ENTRY whose Name is the signal id
+// (never a bracket/exit name), judged by the pure, harness-pinned
+// VLRealAccountAuth helpers — and the report is sent for the order's own
+// account. SIM keeps its old path (the fallback is for non-SIM accounts only).
+func TestAddonRealAccountCancelFallsBackToTheAccountOrders(t *testing.T) {
+	src := realAddonSource(t)
+	h := csMethodBody(t, src, "HandleCancelOrder")
+	w, f := strings.Index(h, "workingEntries.TryGetValue(signalId, out working)"), strings.Index(h, "FindRestingRealEntryForCancel(")
+	if w < 0 || f < 0 || f < w {
+		t.Fatal("HandleCancelOrder must fall back to FindRestingRealEntryForCancel(...) after the workingEntries lookup")
+	}
+	mustContain(t, "HandleCancelOrder", h, `GetString(p, "account")`, "SendCancelReport(signalId, ")
+	fb := csMethodBody(t, src, "FindRestingRealEntryForCancel")
+	mustContain(t, "FindRestingRealEntryForCancel", fb,
+		"VLRealAccountAuth.IsEntryOrderToCancel(", ".Orders", "IsSimAccount(", "realAuth.Names()", "IsTerminalOrderState(", "IsEntryAction(")
+	sweep := csMethodBody(t, src, "CancelRestingRealEntriesWithoutEntryRight")
+	mustContain(t, "CancelRestingRealEntriesWithoutEntryRight", sweep,
+		"workingEntries", "Account.All", "VLRealAccountAuth.IsRestingBotEntry(", "realAuth.ShouldCancelRestingEntry(")
+	rep := csMethodBody(t, src, "SendCancelReport")
+	if !regexp.MustCompile(`private void SendCancelReport\(string signalId, Account `).MatchString(src) {
+		t.Error("SendCancelReport must take the order's own account")
+	}
+	mustContain(t, "SendCancelReport", rep, "acct.Orders")
+	// The working-entry check behind the second wall (P3-2).
+	wk := csMethodBody(t, src, "HasWorkingEntryOrder")
+	mustContain(t, "HasWorkingEntryOrder", wk, "VLRealAccountAuth.IsWorkingEntryOrder(", ".Orders", "IsTerminalOrderState(")
 }

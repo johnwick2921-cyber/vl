@@ -1579,6 +1579,33 @@ func earlyCloseFlatAll() bool {
 	return true
 }
 
+// earlyCloseEntryBlockedAt (final review P2-1, 2026-11-29) is the ENTRY half of
+// the every-trader early-close flat (integ P3-4): from mentorEarlyCloseLeadMin
+// minutes before a shortened day's close through the close, no NEW entry on the
+// decision and agent paths. Without it a plain AI trader — which has no Day Plan
+// last-entry and no mentor cutoff — was flattened at close − 5m and could open
+// again on the next decision, into the halt (12:00 holidays) or across Good
+// Friday 2026's 08:15 halt into a three-day weekend. The lead is the mentor's
+// (15m), which exceeds the flat margin, so nothing opens only to be flattened.
+// Exits never cross the admission chain; an ordinary day has no early close, so
+// it is inert there; EARLY_CLOSE_FLAT_ALL=off makes it inert everywhere (the
+// pre-2026-11-29 behaviour).
+func earlyCloseEntryBlockedAt(now time.Time) (string, bool) {
+	if !earlyCloseFlatAll() {
+		return "", false
+	}
+	closeMin, early, ok := earlyCloseOfTradingDay(now)
+	if !ok {
+		return "", false
+	}
+	cut := closeMin - mentorEarlyCloseLeadMin
+	if ctMinutesNow(now) < cut {
+		return "", false
+	}
+	return fmt.Sprintf("past %02d:%02d CT (shortened day: CME early close %s CT, entries stop %dm before) — no new entries until the next reopen; exits continue",
+		cut/60, cut%60, early, mentorEarlyCloseLeadMin), true
+}
+
 // earlyCloseFlatDue reports whether now is at/after a shortened day's flat
 // (early close − earlyCloseFlatMarginMin) on that same trading date. The flat
 // "HH:MM" is returned for the log.

@@ -200,8 +200,69 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // CheckEntry is the AddOn's SECOND WALL for a real entry, run right before
         // the order is created: authorised with entries on, a stop present,
-        // 1 ≤ qty ≤ max_qty, and the account flat. null = allowed, else the reason.
-        public string CheckEntry(string name, int qty, double stopLoss, bool accountFlat)
+        // 1 ≤ qty ≤ max_qty, the account flat, and (final review P3-2) no working
+        // entry order already resting on it. null = allowed, else the reason.
+        // ---- ORDER IDENTITY (final review P2-2 / P3-2, 2026-11-29) ----
+        // After an NT8/AddOn restart workingEntries is EMPTY, so the AddOn finds
+        // a resting entry in the account's own Orders. These pure predicates say
+        // which order that may be. An ENTRY carries the signal id as its Name,
+        // an entry action (Buy / SellShort) and NO OCO group; every bracket leg
+        // and exit carries a suffixed name and/or the "<signal>-exit" OCO group,
+        // so it can never be mistaken for an entry and is never cancelled here.
+
+        // The AddOn's bracket / exit order-name suffixes (SubmitBracketOnEntryFill,
+        // the split legs, the D5 protective stop, the limit exit).
+        private static readonly string[] ExitNameSuffixes = { "-sl", "-tp", "-sl2", "-tp2", "-sl3", "-tp3", "-lx" };
+
+        public static bool IsExitOrderName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            foreach (var sfx in ExitNameSuffixes)
+                if (name.EndsWith(sfx, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        // IsEntryOrderToCancel: the order a cancel_order for signalId may
+        // withdraw — non-terminal, an entry action, no OCO group, Name exactly
+        // the signal id, and the signal id itself not a bracket/exit name (a
+        // cancel naming "<id>-sl" never reaches a stop).
+        public static bool IsEntryOrderToCancel(string orderName, string signalId, string oco, bool entryAction, bool terminal)
+        {
+            if (terminal || !entryAction) return false;
+            if (string.IsNullOrEmpty(signalId) || !string.Equals(orderName, signalId, StringComparison.Ordinal)) return false;
+            if (IsExitOrderName(signalId)) return false;
+            return string.IsNullOrEmpty(oco);
+        }
+
+        // IsBotSignalName: every Go entry is sent under uuid.NewString()
+        // (trader/ninjatrader/tcp_trader.go) — the 36-char "D" form. A bracket
+        // name ("<uuid>-sl") is not one.
+        public static bool IsBotSignalName(string name)
+        {
+            Guid g;
+            return !string.IsNullOrEmpty(name) && Guid.TryParseExact(name, "D", out g);
+        }
+
+        // IsRestingBotEntry: with NO signal id to match (the lost-entry-right
+        // sweep after a restart), only the BOT's own resting entry is cancelled
+        // — never the owner's manual order on that account, never a bracket leg.
+        public static bool IsRestingBotEntry(string orderName, string oco, bool entryAction, bool terminal)
+        {
+            if (terminal || !entryAction || !string.IsNullOrEmpty(oco)) return false;
+            return IsBotSignalName(orderName);
+        }
+
+        // IsWorkingEntryOrder (P3-2, the second wall): any non-terminal
+        // entry-shaped order on the account — the owner's own included (fail
+        // closed: a real entry never joins another resting entry). Bracket legs
+        // and exits do not count.
+        public static bool IsWorkingEntryOrder(string orderName, string oco, bool entryAction, bool terminal)
+        {
+            if (terminal || !entryAction || !string.IsNullOrEmpty(oco)) return false;
+            return !IsExitOrderName(orderName);
+        }
+
+        public string CheckEntry(string name, int qty, double stopLoss, bool accountFlat, bool workingEntry)
         {
             lock (lk)
             {
@@ -218,6 +279,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     return "a real entry must carry a stop (stop_loss=" + stopLoss + ")";
                 if (!accountFlat)
                     return "real account '" + name + "' is not flat (a real entry never adds to or flips a position)";
+                if (workingEntry)
+                    return "real account '" + name + "' already has a working entry order (one resting entry at a time — a second could fill on top)";
                 return null;
             }
         }

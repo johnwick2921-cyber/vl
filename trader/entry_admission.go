@@ -440,6 +440,19 @@ func (at *AutoTrader) admitChain(in admitIntent, sym, act string, now time.Time)
 			at.logWarnf("🕒 last-entry cutoff: %s %s REFUSED — %s. Entries reopen next session.", sym, act, reason)
 		})
 	}
+	// Final review P2-1 (2026-11-29): the early-close flat covers every trader
+	// (integ P3-4), so its entry half does too — on the decision and agent
+	// paths, from 15m before a shortened day's close through the close. The
+	// Day Plan / mentor cutoffs above do not run for a plain AI trader, which
+	// was flattened at close − 5m and could open again on the next decision.
+	// Counted as last_entry (the same rule, one more trader type).
+	if in.Path == admitDecision || in.Path == admitAgent {
+		if reason, blocked := earlyCloseEntryBlockedAt(now); blocked {
+			return at.admitRefuse(in, "last_entry", "last_entry_cutoff: "+reason, func() {
+				at.logWarnf("🕒 early-close entry cutoff: %s %s REFUSED — %s.", sym, act, reason)
+			})
+		}
+	}
 
 	if in.Path == admitDecision || in.Path == admitAgent {
 		// P3.1 — SESSION GATE: entries only inside an ENABLED session window and
