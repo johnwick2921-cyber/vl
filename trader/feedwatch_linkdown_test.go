@@ -163,7 +163,7 @@ func TestLinkDownQuietInsideTheThreshold(t *testing.T) {
 	}
 }
 
-func TestLinkDownOneEpisodeThenHourlyReminder(t *testing.T) {
+func TestLinkDownOneEpisodeNoHourlyReminder(t *testing.T) {
 	now := ctTimeAt(t, "2026-12-24", "17:16")
 	rec, flush := installPushAt(t, &now)
 	at, st := feedTrader(t)
@@ -181,30 +181,20 @@ func TestLinkDownOneEpisodeThenHourlyReminder(t *testing.T) {
 	if n := countContaining(rec.all(), "NT8 NOT CONNECTED"); n != 1 {
 		t.Fatalf("the same spell must push once, got %d: %q", n, rec.all())
 	}
-	if n := countContaining(rec.all(), "STILL DOWN"); n != 0 {
-		t.Fatalf("no reminder inside the first hour, got %d: %q", n, rec.all())
-	}
 
-	now = ctTimeAt(t, "2026-12-24", "18:16")
-	at.checkFeedDown(now)
+	// P2-1 (integ review): a CME closure is long (Christmas: Thu 12:15 -> Sun
+	// 17:00) and NinjaTrader closed during it is the owner's choice, so the
+	// spell gets NO hourly STILL DOWN — only the pre-open reminder.
+	for _, hhmm := range []string{"18:16", "19:16", "23:16"} {
+		now = ctTimeAt(t, "2026-12-24", hhmm)
+		at.checkFeedDown(now)
+	}
 	flush()
-	msgs := rec.all()
-	if n := countContaining(msgs, "STILL DOWN"); n != 1 {
-		t.Fatalf("one full hour of the spell wants exactly one STILL DOWN reminder, got %d: %q", n, msgs)
-	}
-	var reminder string
-	for _, m := range msgs {
-		if strings.Contains(m, "STILL DOWN") {
-			reminder = m
-		}
-	}
-	for _, want := range []string{"NOT CONNECTED", "since 12-24 17:05 CT", "open NinjaTrader"} {
-		if !strings.Contains(reminder, want) {
-			t.Fatalf("reminder %q lacks %q", reminder, want)
-		}
+	if msgs := rec.all(); len(msgs) != 1 {
+		t.Fatalf("hours into the spell: want only the one P0 push, got %d: %q", len(msgs), msgs)
 	}
 	if n := len(linkDownRows(t, st)); n != 1 {
-		t.Fatalf("the reminder is a push, not a second row: got %d rows", n)
+		t.Fatalf("still one row, got %d", n)
 	}
 }
 
@@ -336,7 +326,13 @@ func TestLinkDownSpellCarriesIntoTheReopenFeedDown(t *testing.T) {
 	at.checkFeedDown(now)
 
 	now = ctTimeAt(t, "2026-12-27", "17:11") // closed Fri 12-25 (Christmas); the calendar reopens Sun 12-27 17:00
+	flush()
+	before := len(rec.all())
 	at.checkFeedDown(now)
+	flush()
+	if got := rec.all()[before:]; len(got) != 1 || !strings.Contains(got[0], "feed DOWN") {
+		t.Fatalf("P3-3: the reopen beat sends the FEED DOWN P0 and NOTHING else (no STILL DOWN on the same beat), got %q", got)
+	}
 	if n := feedAlerts(t, st, "feed-down"); n != 1 {
 		t.Fatalf("the reopen with the link still down wants FEED DOWN, got %d", n)
 	}
@@ -438,5 +434,197 @@ func TestLinkDownIncident1125UnderCMEHoursRaisesFeedDown(t *testing.T) {
 	}
 	if n := countContaining(rec.all(), "feed DOWN"); n != 1 {
 		t.Fatalf("want exactly one FEED DOWN owner push, got %d: %q", n, rec.all())
+	}
+}
+
+// ── P2-1 / P3-2 / P3-3 (integ review 2026-11-29) ─────────────────────────────
+
+// timedPush is one owner push with the beat that produced it.
+type timedPush struct {
+	at  time.Time
+	msg string
+}
+
+// walkBeats drives checkFeedDown once a minute over [from, to) — the 60 s
+// monitor beat — and returns every owner push with the beat that sent it.
+func walkBeats(t *testing.T, at *AutoTrader, clk *time.Time, rec *pushRec, flush func(), from, to time.Time) []timedPush {
+	t.Helper()
+	flush()
+	seen := len(rec.all())
+	var out []timedPush
+	for now := from; now.Before(to); now = now.Add(time.Minute) {
+		*clk = now
+		at.checkFeedDown(now)
+		flush()
+		msgs := rec.all()
+		for _, m := range msgs[seen:] {
+			out = append(out, timedPush{now, m})
+		}
+		seen = len(msgs)
+	}
+	return out
+}
+
+func describePushes(ps []timedPush) string {
+	var b strings.Builder
+	for _, p := range ps {
+		b.WriteString("\n  " + p.at.In(chicagoLoc()).Format("Mon 01-02 15:04") + "  " + strings.SplitN(p.msg, "\n", 2)[0])
+	}
+	return b.String()
+}
+
+// P2-1 storm: the owner closes NinjaTrader at Thu 2026-12-24 12:30 CT, after the
+// 12:15 Christmas Eve close. CME stays shut through Christmas and the weekend
+// and reopens Sun 12-27 17:00. Every minute is walked: exactly ONE P0 (12:41),
+// NO hourly reminder (before: 1 P0 + a STILL DOWN every hour, ~20 by Fri 16:00),
+// and ONE "still not connected — CME opens in 30 min" at Sun 16:30 — never earlier.
+func TestLinkDownChristmasClosureOneP0AndOnePreOpenReminder(t *testing.T) {
+	clk := ctTimeAt(t, "2026-12-24", "12:30")
+	rec, flush := installPushAt(t, &clk)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-12-24", "09:00")
+	withProvider(t, nil)
+	withLinkState(t, false, ctTimeAt(t, "2026-12-24", "12:30"))
+
+	pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-12-24", "12:30"), ctTimeAt(t, "2026-12-27", "17:00"))
+	if len(pushes) != 2 {
+		t.Fatalf("12-24 12:30 -> 12-27 17:00 with NT8 closed: want exactly 2 pushes (the P0, the Sun 16:30 pre-open reminder), got %d:%s", len(pushes), describePushes(pushes))
+	}
+	p0, pre := pushes[0], pushes[1]
+	if !strings.Contains(p0.msg, "NT8 NOT CONNECTED") || !p0.at.Equal(ctTimeAt(t, "2026-12-24", "12:41")) {
+		t.Fatalf("the P0 must go out at 12:41 (link down > 10 min): %s", describePushes(pushes[:1]))
+	}
+	if !pre.at.Equal(ctTimeAt(t, "2026-12-27", "16:30")) {
+		t.Fatalf("the only reminder must be 30 min before NextCMEOpen (Sun 12-27 17:00): %s", describePushes(pushes[1:]))
+	}
+	for _, want := range []string{"STILL NOT CONNECTED", "CME opens in 30 min", "12-27 17:00 CT", "since 12-24 12:30 CT", "Open NinjaTrader"} {
+		if !strings.Contains(pre.msg, want) {
+			t.Fatalf("pre-open reminder %q lacks %q", pre.msg, want)
+		}
+	}
+	if n := len(linkDownRows(t, st)); n != 1 {
+		t.Fatalf("one spell, one row: got %d", n)
+	}
+}
+
+// P2-1: the 11-27 early-close afternoon (close 12:15, weekly schedule open to
+// 16:00, then the weekend) with NinjaTrader closed from 12:20 gives ONE push
+// through Sunday 16:29, and the pre-open reminder at 16:30.
+func TestLinkDownEarlyCloseAfternoonOnePush(t *testing.T) {
+	clk := ctTimeAt(t, "2026-11-27", "12:20")
+	rec, flush := installPushAt(t, &clk)
+	at, _ := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-27", "08:00")
+	withProvider(t, nil)
+	withLinkState(t, false, ctTimeAt(t, "2026-11-27", "12:20"))
+
+	pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-27", "12:20"), ctTimeAt(t, "2026-11-29", "16:30"))
+	if len(pushes) != 1 || !strings.Contains(pushes[0].msg, "NT8 NOT CONNECTED") {
+		t.Fatalf("early-close afternoon + weekend: want exactly 1 push (the P0), got %d:%s", len(pushes), describePushes(pushes))
+	}
+	more := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-29", "16:30"), ctTimeAt(t, "2026-11-29", "17:00"))
+	if len(more) != 1 || !strings.Contains(more[0].msg, "CME opens in 30 min") || !more[0].at.Equal(ctTimeAt(t, "2026-11-29", "16:30")) {
+		t.Fatalf("want the one pre-open reminder at Sun 16:30, got:%s", describePushes(more))
+	}
+}
+
+// P2-1 exception: a trader holding a position (or a working order) when NT8 is
+// not connected hears it again at once — on the NEXT beat, never the P0's own
+// (P3-3) — then nothing until the pre-open reminder.
+func TestLinkDownHoldingRemindsOnTheNextBeat(t *testing.T) {
+	for _, kind := range []string{"position", "working order"} {
+		clk := ctTimeAt(t, "2026-12-24", "12:30")
+		rec, flush := installPushAt(t, &clk)
+		at, st := feedTrader(t)
+		at.startTime = ctTimeAt(t, "2026-12-24", "09:00")
+		withProvider(t, nil)
+		withLinkState(t, false, ctTimeAt(t, "2026-12-24", "12:30"))
+		if kind == "position" {
+			if err := st.Position().Create(&store.TraderPosition{TraderID: "t1", Symbol: "MNQ", Side: "LONG", Account: "Sim101",
+				ExchangeType: "ninjatrader", EntryQuantity: 1, Quantity: 1, EntryPrice: 30000,
+				EntryTime: clk.Add(-time.Hour).UnixMilli(), Status: "OPEN"}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := st.ArmedOrders().UpsertArm(&store.ArmedOrderDB{TraderID: "t1", PlanID: "2026-12-24:NY:t1", Version: 1, Session: "NY",
+				Scenario: "S1", Side: "long", EntryPx: 29950, StopPx: 29930, TargetPx: 29990,
+				State: store.StateWorking, SignalID: "sig-ld"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-12-24", "12:30"), ctTimeAt(t, "2026-12-27", "17:00"))
+		if len(pushes) != 3 {
+			t.Fatalf("%s: want 3 pushes (P0 12:41, holding reminder 12:42, pre-open Sun 16:30), got %d:%s", kind, len(pushes), describePushes(pushes))
+		}
+		if !pushes[0].at.Equal(ctTimeAt(t, "2026-12-24", "12:41")) || !strings.Contains(pushes[0].msg, "NT8 NOT CONNECTED") {
+			t.Fatalf("%s: P0 first at 12:41:%s", kind, describePushes(pushes))
+		}
+		if !pushes[1].at.Equal(ctTimeAt(t, "2026-12-24", "12:42")) || !strings.Contains(pushes[1].msg, "STILL NOT CONNECTED") || !strings.Contains(pushes[1].msg, kind) {
+			t.Fatalf("%s: the holding reminder goes on the NEXT beat (12:42) and names the %s:%s", kind, kind, describePushes(pushes))
+		}
+		if !pushes[2].at.Equal(ctTimeAt(t, "2026-12-27", "16:30")) || !strings.Contains(pushes[2].msg, "CME opens in 30 min") {
+			t.Fatalf("%s: then the pre-open reminder at Sun 16:30:%s", kind, describePushes(pushes))
+		}
+	}
+}
+
+// P3-2: a FEED DOWN spell that a calendar close interrupts is ONE outage. Thu
+// 2026-11-26 (Thanksgiving, CME halts 12:00): the last bar closed 10:00 and NT8
+// went down with it; FEED DOWN fires 10:11. At 12:00 the market closes with the
+// link still down — the closed branch must NOT raise a second P0 nt8-link-down
+// for the same spell (before: one at 12:00). The pre-open reminder (16:30, the
+// 17:00 reopen) still comes.
+func TestLinkDownNoSecondP0WhenFeedDownRunsIntoTheClosure(t *testing.T) {
+	clk := ctTimeAt(t, "2026-11-26", "10:05")
+	rec, flush := installPushAt(t, &clk)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-26", "06:00")
+	lastBarOpen := ctTimeAt(t, "2026-11-26", "09:59")
+	withProvider(t, []market.Kline{{OpenTime: lastBarOpen.UnixMilli()}})
+	withLinkState(t, false, ctTimeAt(t, "2026-11-26", "10:00"))
+
+	pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-26", "10:05"), ctTimeAt(t, "2026-11-26", "16:59"))
+	var feedDown, linkDown, other int
+	for _, p := range pushes {
+		switch {
+		case strings.Contains(p.msg, "NT8 NOT CONNECTED"):
+			linkDown++
+		case strings.Contains(p.msg, "feed DOWN") && !strings.Contains(p.msg, "STILL"):
+			feedDown++
+		case strings.Contains(p.msg, "CME opens in 30 min"):
+			if !p.at.Equal(ctTimeAt(t, "2026-11-26", "16:30")) {
+				t.Fatalf("pre-open reminder at %s, want 16:30", p.at)
+			}
+			other++
+		}
+	}
+	if feedDown != 1 || linkDown != 0 {
+		t.Fatalf("one outage across the 12:00 close: want 1 FEED DOWN and 0 nt8-link-down pushes, got %d / %d:%s", feedDown, linkDown, describePushes(pushes))
+	}
+	if n := len(linkDownRows(t, st)); n != 0 {
+		t.Fatalf("no nt8-link-down row for a spell FEED DOWN already reported, got %d", n)
+	}
+	if other != 1 {
+		t.Fatalf("the pre-open reminder still comes once (16:30), got %d:%s", other, describePushes(pushes))
+	}
+}
+
+// P3-2 boundary: the link coming back during the closure ends the handover; a
+// NEW drop later in the same closure is a new fault and gets its P0.
+func TestLinkDownNewDropAfterHandoverStillAlerts(t *testing.T) {
+	clk := ctTimeAt(t, "2026-11-26", "10:05")
+	rec, flush := installPushAt(t, &clk)
+	at, _ := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-26", "06:00")
+	withProvider(t, []market.Kline{{OpenTime: ctTimeAt(t, "2026-11-26", "09:59").UnixMilli()}})
+	withLinkState(t, false, ctTimeAt(t, "2026-11-26", "10:00"))
+	_ = walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-26", "10:05"), ctTimeAt(t, "2026-11-26", "12:30"))
+
+	withLinkState(t, true, time.Time{})
+	_ = walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-26", "12:30"), ctTimeAt(t, "2026-11-26", "13:00"))
+	withLinkState(t, false, ctTimeAt(t, "2026-11-26", "13:00"))
+	pushes := walkBeats(t, at, &clk, rec, flush, ctTimeAt(t, "2026-11-26", "13:00"), ctTimeAt(t, "2026-11-26", "13:30"))
+	if n := len(pushes); n != 1 || !strings.Contains(pushes[0].msg, "NT8 NOT CONNECTED") {
+		t.Fatalf("a new drop at 13:00 after the link came back is a new spell: want its one P0, got:%s", describePushes(pushes))
 	}
 }

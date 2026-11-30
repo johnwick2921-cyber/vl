@@ -166,6 +166,9 @@ func (at *AutoTrader) checkFeedDown(now time.Time) {
 		at.feedEpisodeMu.Lock()
 		if at.feedDownEpisode != "" {
 			at.feedDownLastEpisode = at.feedDownEpisode
+			if at.feedDownHandoverAt.IsZero() {
+				at.feedDownHandoverAt = now // integ P3-2: the close took this spell over now
+			}
 		}
 		at.feedEpisodeMu.Unlock()
 		at.setFeedDownEpisode("")
@@ -252,6 +255,12 @@ func (at *AutoTrader) checkFeedDown(now time.Time) {
 		// the channel dedupes it; if he was not, the outage that is still on
 		// reaches him now.
 		at.maybeOwnerPush(&store.AlertDB{TraderID: at.id, Level: "P0", Kind: "feed-down", EventID: episode, Title: title, Body: body}, ownerPushClock())
+		// integ P3-3: never a P0 and a reminder on the same beat. A spell carried
+		// in from a calendar closure (or a restart mid-outage) is already hours
+		// old at this first sight; its reminder count starts from HERE, so the
+		// next STILL DOWN comes at the next full hour of the spell.
+		at.primeStillDownReminder(gapStart, now)
+		return
 	}
 	at.feedStillDownReminder(gapStart, now)
 }
@@ -266,15 +275,11 @@ const feedStillDownEvery = time.Hour
 // reminder withdraws the previous one if that is still held (an outage that
 // also took the network: only the newest reminder is news). Keyed on the
 // spell's start, so N traders on the box tell the owner once.
+//
+// It runs only while CME is OPEN (FEED DOWN). A calendar closure with the NT8
+// link down gets no hourly reminder (integ P2-1): its one P0 and the pre-open
+// reminder are nt8_link_down.go's.
 func (at *AutoTrader) feedStillDownReminder(gapStart, now time.Time) {
-	at.stillDownReminder(gapStart, now, false)
-}
-
-// stillDownReminder is feedStillDownReminder's body; linkDown words the push for
-// an NT8 TCP link that is DOWN on a calendar-closed day (nt8-link-down) — same
-// cadence, same spell, same key, so a spell that runs from a holiday into the
-// reopen's FEED DOWN keeps ONE reminder count.
-func (at *AutoTrader) stillDownReminder(gapStart, now time.Time, linkDown bool) {
 	at.feedEpisodeMu.Lock()
 	if at.feedDownSince.IsZero() || gapStart.Before(at.feedDownSince) {
 		at.feedDownSince = gapStart
@@ -295,13 +300,22 @@ func (at *AutoTrader) stillDownReminder(gapStart, now time.Time, linkDown bool) 
 	if prev != "" {
 		ownerpush.Cancel(prev)
 	}
-	text := fmt.Sprintf("🚨 vl — NT8 bar feed STILL DOWN since %s CT (%s). The bot is blind: no new entry can be placed and the planner does not run. In NinjaTrader on Windows check the Tradovate data connection shows Connected.",
-		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
-	if linkDown {
-		text = fmt.Sprintf("🚨 vl — NT8 NOT CONNECTED, STILL DOWN since %s CT (%s). The NinjaTrader TCP link is down (CME is closed now by the bot's holiday calendar, so FEED DOWN stays silent). The bot is blind: open NinjaTrader on Windows and connect your Tradovate connection.",
-			kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	ownerpush.Push(key, fmt.Sprintf("🚨 vl — NT8 bar feed STILL DOWN since %s CT (%s). The bot is blind: no new entry can be placed and the planner does not run. In NinjaTrader on Windows check the Tradovate data connection shows Connected.",
+		kernel.TableTimeCT(since), spanHM(now.Sub(since))))
+}
+
+// primeStillDownReminder (integ P3-3) records the spell's start and marks every
+// reminder hour already elapsed as told, WITHOUT pushing: the beat that sends a
+// P0 sends nothing else.
+func (at *AutoTrader) primeStillDownReminder(gapStart, now time.Time) {
+	at.feedEpisodeMu.Lock()
+	defer at.feedEpisodeMu.Unlock()
+	if at.feedDownSince.IsZero() || gapStart.Before(at.feedDownSince) {
+		at.feedDownSince = gapStart
 	}
-	ownerpush.Push(key, text)
+	if n := int(now.Sub(at.feedDownSince) / feedStillDownEvery); n > at.feedDownReminded {
+		at.feedDownReminded = n
+	}
 }
 
 // spanHM renders a duration as "15h02m" / "42m" for owner messages.
@@ -343,6 +357,7 @@ func (at *AutoTrader) noteFeedBackAt(age time.Duration, now time.Time) {
 	since, remindKey := at.feedDownSince, at.feedDownReminderKey
 	at.feedDownEpisode, at.feedDownLastEpisode = "", ""
 	at.feedDownSince, at.feedDownReminded, at.feedDownReminderKey = time.Time{}, 0, ""
+	at.feedDownHandoverAt = time.Time{}
 	at.feedEpisodeMu.Unlock()
 	if id == "" {
 		return

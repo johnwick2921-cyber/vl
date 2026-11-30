@@ -2,6 +2,8 @@ package trader
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"vl/internal/ownerpush"
@@ -33,13 +35,30 @@ import (
 //   - CME OPEN (IsCMEOpen): FEED DOWN owns the outage. nt8-link-down never fires
 //     there — a down link means no bars, and FEED DOWN already says so.
 //   - CME closed AND the plain weekly Globex schedule closed (weekend, the
-//     16:00–17:00 daily break): quiet — NinjaTrader being closed then is normal.
-//   - CME closed by the HOLIDAY CALENDAR while the weekly schedule is open, and
-//     the NT8 TCP link known DOWN for longer than feedDownAfter() (since it went
-//     down, or since the listener came up when it never connected): ONE P0
-//     nt8-link-down per link-down spell (event id = the spell's start), plus the
-//     hourly STILL DOWN reminder (feedStillDownReminder's cadence and key).
-//   - Holiday with the link UP: quiet (the market is genuinely shut).
+//     16:00–17:00 daily break): no new alert — NinjaTrader being closed then is
+//     normal.
+//   - CME closed by the CALENDAR while the weekly schedule is open, and the NT8
+//     TCP link known DOWN for longer than feedDownAfter() (since it went down,
+//     or since the listener came up when it never connected): ONE P0
+//     nt8-link-down per link-down spell (event id = the spell's start).
+//   - NO hourly reminder for it (integ P2-1, 2026-11-29). A CME closure is long
+//     (Christmas: Thu 12:15 -> Sun 17:00) and closing NinjaTrader inside one is
+//     the owner's choice: the hourly STILL DOWN turned one closed NinjaTrader
+//     into 1 P0 + ~20 pushes. The spell's only follow-ups, each at most once:
+//       * PRE-OPEN — "STILL NOT CONNECTED — CME opens in 30 min" at
+//         kernel.NextCMEOpen − linkDownPreOpenLead, if the link is still down
+//         (whatever the weekly schedule says then: Sun 16:30, the 16:30 break);
+//       * HOLDING — at once (the next beat) when this trader holds an open
+//         position or a working order: the bot cannot see or manage it.
+//     Neither goes out on the P0's own beat (P3-3).
+//   - A FEED DOWN spell that a CME close took over, with the link down since no
+//     later than that close, is the SAME outage: no second P0 (P3-2) — the spell
+//     is adopted silently and keeps the pre-open reminder.
+//   - Calendar closure with the link UP: quiet (the market is genuinely shut).
+
+// linkDownPreOpenLead is how long before kernel.NextCMEOpen the spell's one
+// pre-open reminder goes out (integ P2-1).
+const linkDownPreOpenLead = 30 * time.Minute
 
 // alertKindNT8LinkDown is the P0 kind. Like feed-down it describes the box's one
 // NT8 link, not a trader: N traders raise N rows, the owner is told once.
@@ -79,36 +98,142 @@ func (at *AutoTrader) checkLinkDownWhileClosed(now time.Time) {
 		at.endLinkDownEpisode()
 		return
 	}
+	if since.IsZero() {
+		return // unmeasured is never guessed
+	}
+	episode := fmt.Sprintf("linkdown:%d", since.Unix())
+	at.feedEpisodeMu.Lock()
+	active := at.linkDownEpisode == episode
+	at.feedEpisodeMu.Unlock()
+	if active {
+		// The P0 (or the handover) was a previous beat: only the spell's two
+		// once-each follow-ups remain (P2-1), never an hourly reminder.
+		at.linkDownFollowUps(since, now)
+		return
+	}
 	if !kernel.WeeklyCMEOpen(now) {
 		return // weekend / daily break: a closed NinjaTrader is normal
 	}
-	if since.IsZero() || now.Sub(since) <= feedDownAfter() {
-		return // unmeasured is never guessed; a fresh drop gets the FEED DOWN grace
+	if now.Sub(since) <= feedDownAfter() {
+		return // a fresh drop gets the FEED DOWN grace
 	}
-	episode := fmt.Sprintf("linkdown:%d", since.Unix())
-	title := "NT8 NOT CONNECTED — open NinjaTrader"
-	body := fmt.Sprintf("The NinjaTrader TCP link has been DOWN since %s CT (%s). CME is closed now by the bot's holiday calendar, so FEED DOWN stays silent — but on the ordinary weekly schedule NinjaTrader would be connected now. Open NinjaTrader on Windows and connect your Tradovate connection: until the link is back the bot gets no bars, places no entry and cannot see or manage a position.",
-		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
 	at.feedEpisodeMu.Lock()
-	firstSight := at.linkDownEpisode != episode
+	// P3-2: a FEED DOWN spell this close took over, with the link down since no
+	// later than the close, is the outage the owner was already told about.
+	handedOver := at.feedDownLastEpisode != "" && !at.feedDownHandoverAt.IsZero() && !since.After(at.feedDownHandoverAt)
+	feedEp := at.feedDownLastEpisode
 	at.linkDownEpisode = episode
+	at.linkDownPreOpenSent, at.linkDownHoldSent = false, false
+	// The spell's start is kept for the reopen: FEED DOWN's BACK names it, and
+	// its reminder count continues from it (primed, never pushed, at first sight).
+	if at.feedDownSince.IsZero() || since.Before(at.feedDownSince) {
+		at.feedDownSince = since
+	}
 	at.feedEpisodeMu.Unlock()
-	if firstSight {
-		at.logErrorf("🚨 NT8 NOT CONNECTED: TCP link down since %s CT (%s) on a calendar-closed day (weekly Globex schedule open; FEED DOWN is calendar-gated) — open NinjaTrader", kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	if handedOver {
+		at.logWarnf("🔌 NT8 TCP link down since %s CT continues FEED DOWN episode %s into the calendar closure — no second P0 (the owner was told at the FEED DOWN); the pre-open reminder still applies",
+			kernel.TableTimeCT(since), feedEp)
+		return
 	}
+	title := "NT8 NOT CONNECTED — open NinjaTrader"
+	body := fmt.Sprintf("The NinjaTrader TCP link has been DOWN since %s CT (%s). CME is closed now by the bot's session calendar (an early close or a holiday), so FEED DOWN stays silent — but on the ordinary weekly schedule NinjaTrader would be connected now. Open NinjaTrader on Windows and connect your Tradovate connection: until the link is back the bot gets no bars, places no entry and cannot see or manage a position. One alert per outage: no hourly reminder; one more message 30 minutes before CME reopens if it is still down.",
+		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	at.logErrorf("🚨 NT8 NOT CONNECTED: TCP link down since %s CT (%s) on a calendar-closed span (weekly Globex schedule open; FEED DOWN is calendar-gated) — open NinjaTrader", kernel.TableTimeCT(since), spanHM(now.Sub(since)))
 	at.emitAlert("P0", alertKindNT8LinkDown, episode, title, body)
-	if firstSight {
-		// Same as FEED DOWN (m471 L3-3): offer the push once per episode per
-		// process; the channel dedupes a key the owner was already told.
-		at.maybeOwnerPush(&store.AlertDB{TraderID: at.id, Level: "P0", Kind: alertKindNT8LinkDown, EventID: episode, Title: title, Body: body}, ownerPushClock())
+	// Same as FEED DOWN (m471 L3-3): offer the push once per episode per
+	// process; the channel dedupes a key the owner was already told.
+	at.maybeOwnerPush(&store.AlertDB{TraderID: at.id, Level: "P0", Kind: alertKindNT8LinkDown, EventID: episode, Title: title, Body: body}, ownerPushClock())
+}
+
+// linkDownFollowUps sends the spell's PRE-OPEN and HOLDING reminders, each at
+// most once per spell (integ P2-1). Called only on a beat AFTER the one that
+// raised (or adopted) the spell, so a P0 and a reminder never share a beat.
+func (at *AutoTrader) linkDownFollowUps(since, now time.Time) {
+	at.feedEpisodeMu.Lock()
+	preSent, holdSent := at.linkDownPreOpenSent, at.linkDownHoldSent
+	at.feedEpisodeMu.Unlock()
+	if preSent && holdSent {
+		return
 	}
-	at.stillDownReminder(since, now, true)
+	next := kernel.NextCMEOpen(now)
+	preDue := !preSent && next.After(now) && !now.Before(next.Add(-linkDownPreOpenLead))
+	var holding string
+	if !holdSent {
+		holding = at.linkDownHolding()
+	}
+	if !preDue && holding == "" {
+		return
+	}
+	at.feedEpisodeMu.Lock()
+	if preDue {
+		at.linkDownPreOpenSent = true
+	}
+	if holding != "" {
+		at.linkDownHoldSent = true
+	}
+	at.feedEpisodeMu.Unlock()
+	opens := fmt.Sprintf("CME opens %s CT", kernel.TableTimeCT(next))
+	if preDue {
+		opens = fmt.Sprintf("CME opens in %d min (%s CT)", int(next.Sub(now).Round(time.Minute)/time.Minute), kernel.TableTimeCT(next))
+	}
+	text := fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED — %s. The NinjaTrader TCP link has been down since %s CT (%s). Open NinjaTrader on Windows and connect your Tradovate connection before the open: until then the bot gets no bars and places no entry.",
+		opens, kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	if holding != "" {
+		text = fmt.Sprintf("🚨 vl — NT8 STILL NOT CONNECTED while trader %s holds %s — the bot cannot see or manage it. The NinjaTrader TCP link has been down since %s CT (%s); %s. Open NinjaTrader on Windows now.",
+			at.ownerPushTraderLabel(), holding, kernel.TableTimeCT(since), spanHM(now.Sub(since)), opens)
+	}
+	at.logErrorf("%s", text)
+	if preDue {
+		ownerpush.Push(linkDownReminderKey(since, "preopen", ""), text)
+	}
+	if holding != "" && !preDue {
+		ownerpush.Push(linkDownReminderKey(since, "holding", at.id), text)
+	} else if holding != "" {
+		// one message carries both facts; the holding slot is spent with it
+		at.logInfof("🔌 NT8 NOT CONNECTED: the pre-open reminder named the held %s", holding)
+	}
+}
+
+// linkDownReminderKey keys a spell's follow-up push. The kind
+// ("nt8-link-down-still") is a P0 kind by prefix (ownerpush.p0KindPrefixes).
+// The pre-open one is a box fact (one NT8: told once for N traders); the
+// holding one is this trader's.
+func linkDownReminderKey(since time.Time, slot, traderID string) string {
+	k := fmt.Sprintf("nt8-link-down-still|%d|%s", since.Unix(), slot)
+	if traderID != "" {
+		k += "|" + traderID
+	}
+	return k
+}
+
+// linkDownHolding names what this trader holds that the down link leaves
+// unmanaged: "an open position", "a working order", both, or "" for nothing
+// (a failed read is "" — it is never invented).
+func (at *AutoTrader) linkDownHolding() string {
+	var parts []string
+	if at.holdingOpenPosition() {
+		parts = append(parts, "an open position")
+	}
+	if at.store != nil && at.store.ArmedOrders() != nil {
+		if rows, err := at.store.ArmedOrders().ListNonTerminal(at.id); err == nil {
+			for _, r := range rows {
+				// ARMED = authorized, not at the broker; every other non-terminal
+				// state may be an order resting at NT8.
+				if r.State != store.StateArmed {
+					parts = append(parts, "a working order")
+					break
+				}
+			}
+		}
+	}
+	return strings.Join(parts, " and ")
 }
 
 // endLinkDownEpisode closes an nt8-link-down spell when the link is back (or no
-// longer readable) while CME is still closed: the held push is withdrawn, and so
-// is the reminder spell — unless a FEED DOWN that a CME close interrupted still
-// owns it (its BACK at the reopen ends it and names the true start).
+// longer readable) while CME is still closed: the held push and follow-ups are
+// withdrawn, and so is the spell's start — unless a FEED DOWN that a CME close
+// interrupted still owns it (its BACK at the reopen ends it and names the true
+// start).
 func (at *AutoTrader) endLinkDownEpisode() {
 	at.feedEpisodeMu.Lock()
 	ep := at.linkDownEpisode
@@ -117,6 +242,7 @@ func (at *AutoTrader) endLinkDownEpisode() {
 		return
 	}
 	at.linkDownEpisode = ""
+	at.linkDownPreOpenSent, at.linkDownHoldSent = false, false
 	var remindKey string
 	var since time.Time
 	if at.feedDownLastEpisode == "" && at.feedDownEpisode == "" {
@@ -125,6 +251,11 @@ func (at *AutoTrader) endLinkDownEpisode() {
 	}
 	at.feedEpisodeMu.Unlock()
 	ownerpush.Cancel(alertKindNT8LinkDown + "|" + ep)
+	if unix, err := strconv.ParseInt(strings.TrimPrefix(ep, "linkdown:"), 10, 64); err == nil {
+		s := time.Unix(unix, 0)
+		ownerpush.Cancel(linkDownReminderKey(s, "preopen", ""))
+		ownerpush.Cancel(linkDownReminderKey(s, "holding", at.id))
+	}
 	if remindKey != "" {
 		ownerpush.Cancel(remindKey)
 	}
@@ -140,6 +271,7 @@ func (at *AutoTrader) endLinkDownEpisode() {
 func (at *AutoTrader) clearLinkDownEpisode() {
 	at.feedEpisodeMu.Lock()
 	at.linkDownEpisode = ""
+	at.linkDownPreOpenSent, at.linkDownHoldSent = false, false
 	at.feedEpisodeMu.Unlock()
 }
 

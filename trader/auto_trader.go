@@ -820,10 +820,19 @@ type AutoTrader struct {
 	feedDownReminded    int
 	feedDownReminderKey string
 	linkDownEpisode     string // fix/nt8-link-down-alert-1129: the nt8-link-down spell this trader raised on a calendar-closed day ("" outside one; feedEpisodeMu)
-	feedLagMu           sync.Mutex
-	feedLagEnteredAt    time.Time // zero = outside the band
-	feedLagSaid         bool      // the WARN already fired for this episode
-	feedLagActive       bool      // the band is active right now (dashboard line)
+	// integ P2-1 (2026-11-29): the spell's only follow-ups — the pre-open
+	// reminder (NextCMEOpen − linkDownPreOpenLead) and the holding reminder —
+	// each at most once per spell (feedEpisodeMu).
+	linkDownPreOpenSent bool
+	linkDownHoldSent    bool
+	// integ P3-2: when a CME close took over a running FEED DOWN spell — a link
+	// down since no later than this is the SAME outage and gets no second P0
+	// (feedEpisodeMu; zero outside a handed-over spell).
+	feedDownHandoverAt time.Time
+	feedLagMu          sync.Mutex
+	feedLagEnteredAt   time.Time // zero = outside the band
+	feedLagSaid        bool      // the WARN already fired for this episode
+	feedLagActive      bool      // the band is active right now (dashboard line)
 	// mentorInvalidLog is the item-18 noise gate (DS-105 replay): the last INFO
 	// emit instant + the suppressed count per LevelKey, so a busy level's
 	// level_invalid logs at most once per 15 minutes while the counter still
