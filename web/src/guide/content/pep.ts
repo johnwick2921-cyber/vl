@@ -101,7 +101,7 @@ const PEP_KNOBS_RAW: KnobSpec[] = [
     where: RULES,
     what: 'The time exit: any pep position still open is flattened at the last price.',
     trader:
-      'Style A and E: locked at 15:00. Only the Custom style reads the saved value. This is pep’s own flat, not the session flat of 14:45 (which pep does not use). It must be after the box start or the shipped pair runs. On a shortened CME day (the session calendar: the day after Thanksgiving and Christmas Eve, 12:15 CT close; Labor Day 2026, 12:00 CT close) the flat is pulled in to 5 minutes before the close, 12:10 CT (11:55 CT for a 12:00 CT close), and no entry is taken from then on; the card shows that time. A flat time you saved earlier than that is kept.',
+      'Style A and E: locked at 15:00. Only the Custom style reads the saved value. This is pep’s own flat, not the session flat of 14:45 (which pep does not use). It must be after the box start or the shipped pair runs. On a shortened CME day (the session calendar, CME’s published hours since the owner ruling 2026-11-29: Thanksgiving and the Monday holidays, 12:00 CT close; the day after Thanksgiving and Christmas Eve, 12:15 CT close; Good Friday 2026, 08:15 CT close) the flat is pulled in to 5 minutes before the close, 12:10 CT (11:55 CT for a 12:00 CT close), and no entry is taken from then on; the card shows that time. An 08:15 CT close would give 08:10 CT, which is before the shipped 08:30 box start, so the flat is not moved: the market is already closed when the box forms and pep takes no trade that day. A flat time you saved earlier than that is kept.',
     consumer: CONSUMER,
     range: 'HH:MM after the box start, America/Chicago',
     systemDefault: '15:00',
