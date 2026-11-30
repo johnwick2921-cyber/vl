@@ -54,10 +54,10 @@ func newRealGateFixture(t *testing.T) *realGateFixture {
 
 func TestRealAccountEntryGateTable(t *testing.T) {
 	cases := []struct {
-		name  string
+		name   string
 		break_ func(t *testing.T, f *realGateFixture)
-		qty   float64
-		want  string // "" = allowed
+		qty    float64
+		want   string // "" = allowed
 	}{
 		{"all conditions met", func(*testing.T, *realGateFixture) {}, 1, ""},
 		{"kill switch unset (ships OFF)", func(t *testing.T, f *realGateFixture) { t.Setenv("VL_REAL_ACCOUNTS", "") }, 1, "VL_REAL_ACCOUNTS"},

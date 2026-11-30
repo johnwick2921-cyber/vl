@@ -9,7 +9,6 @@ import (
 	"vl/store"
 )
 
-
 // realPolicyCfg is a strategy that satisfies every real-entry precondition for
 // an AI/planner trader; each row breaks exactly one.
 func realPolicyCfg() *store.StrategyConfig {
@@ -41,7 +40,10 @@ func TestRealEntryPolicyTable(t *testing.T) {
 		{"AI cap not set (the 2 default does not count)", func(c *store.StrategyConfig) { c.RiskControl.MaxContractsPerOrder = 0 }, false, false, &flatBal, 1, "max_contracts_per_order"},
 		{"AI qty over the cap: refused, not resized", func(*store.StrategyConfig) {}, false, false, &flatBal, 2, "over"},
 		{"mentor: cap not set (default 20 does not count)", func(c *store.StrategyConfig) { c.RiskControl.MaxContractsPerOrder = 5 }, true, false, &flatBal, 1, "mentor_max_contracts"},
-		{"mentor: cap set", func(c *store.StrategyConfig) { c.RiskControl.MentorMaxContracts = 1; c.RiskControl.MaxContractsPerOrder = 0 }, true, false, &flatBal, 1, ""},
+		{"mentor: cap set", func(c *store.StrategyConfig) {
+			c.RiskControl.MentorMaxContracts = 1
+			c.RiskControl.MaxContractsPerOrder = 0
+		}, true, false, &flatBal, 1, ""},
 		{"mentor: over cap", func(c *store.StrategyConfig) { c.RiskControl.MentorMaxContracts = 1 }, true, false, &flatBal, 2, "over"},
 		{"pep: contracts not set", func(c *store.StrategyConfig) { c.Pep = &store.PepConfig{} }, false, true, &flatBal, 1, "pep_contracts"},
 		{"pep: contracts set", func(c *store.StrategyConfig) { c.Pep = &store.PepConfig{Contracts: ip(1)} }, false, true, &flatBal, 1, ""},
