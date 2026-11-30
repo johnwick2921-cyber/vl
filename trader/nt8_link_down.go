@@ -10,14 +10,24 @@ import (
 	ntTrader "vl/trader/ninjatrader"
 )
 
-// NT8 NOT CONNECTED on a calendar holiday (fix/nt8-link-down-alert-1129).
+// NT8 NOT CONNECTED on a calendar-closed day (fix/nt8-link-down-alert-1129).
 //
 // Incident 2026-11-25: after a PC restart NinjaTrader was not reopened. The
-// calendar marks Thanksgiving 2026-11-26 a FULL closure (owner ruling 09-07 —
-// unchanged here), so checkFeedDown returned at its closed-market branch on
-// every beat from Wed 18:05 to Thu 17:00 CT: no FEED DOWN, no push. The only
-// pushes were dead-man escalations blaming "an order snapshot" while the NT8
-// TCP link was DOWN.
+// calendar the bot ran then marked Thanksgiving 2026-11-26 a FULL closure (the
+// 2026-09-07 owner ruling), so checkFeedDown returned at its closed-market
+// branch on every beat from Wed 18:05 to Thu 17:00 CT: no FEED DOWN, no push.
+// The only pushes were dead-man escalations blaming "an order snapshot" while
+// the NT8 TCP link was DOWN.
+//
+// That ruling was itself wrong: CME halts equity at 12:00 CT on Thanksgiving
+// (fix/cme-holiday-hours-1129, owner order 2026-11-29 "cme hour"), so under the
+// corrected calendar the Wednesday evening is OPEN and the same outage raises
+// FEED DOWN at ~18:15. This alert still matters for every span the calendar
+// closes while the plain weekly schedule runs: a 12:00/12:15 early-close
+// afternoon (Thanksgiving, the day after, Christmas Eve, the Monday holidays),
+// Good Friday 2026 after 08:15, and the evening before a full closure (Thu
+// 2026-12-24 17:00+ for Christmas, Thu 2026-12-31 17:00+ for New Year's Day,
+// Good Friday 2027).
 //
 // THE RULE (one alert, never two):
 //   - CME OPEN (IsCMEOpen): FEED DOWN owns the outage. nt8-link-down never fires

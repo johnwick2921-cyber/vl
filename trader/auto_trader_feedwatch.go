@@ -169,9 +169,11 @@ func (at *AutoTrader) checkFeedDown(now time.Time) {
 		}
 		at.feedEpisodeMu.Unlock()
 		at.setFeedDownEpisode("")
-		// fix/nt8-link-down-alert-1129: a HOLIDAY closure (weekly Globex schedule
-		// open) with the NT8 TCP link down still tells the owner — once — since
-		// this branch silenced FEED DOWN for 23 h on 2026-11-25/26.
+		// fix/nt8-link-down-alert-1129: a CALENDAR closure (weekly Globex schedule
+		// open: an early-close afternoon, a holiday's eve) with the NT8 TCP link
+		// down still tells the owner — once — since this branch silenced FEED DOWN
+		// for 23 h on 2026-11-25/26 (under the since-corrected full Thanksgiving
+		// closure).
 		at.checkLinkDownWhileClosed(now)
 		return
 	}
