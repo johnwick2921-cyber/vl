@@ -144,6 +144,9 @@ var p0KindPrefixes = []string{
 	"ai-payment", "ai-still-down", "ai-back", "ai-failing",
 	"daily-loss", "untracked-position", "trader_panic", "goroutine_panic",
 	"boot", "push-outage",
+	// fix/nt8-link-down-alert-1129: the NT8 TCP link down on a calendar-closed
+	// day the weekly schedule calls open (11-25/26: 23 h silent).
+	"nt8-link-down",
 }
 
 // IsP0Key reports whether an owner-push key is a P0 kind (see p0KindPrefixes).

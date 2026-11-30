@@ -87,6 +87,7 @@ func ownerPushKind(level, kind string) bool {
 		alertKindOwnReverse,           // look-twice: our own close opened a reverse position
 		alertKindCloseRejected,
 		alertKindStopMoveNotApplied,
+		alertKindNT8LinkDown, // NT8 TCP link down on a calendar-closed day the weekly schedule calls open
 		// m469: the 11-03..11-06 402 outage never reached the owner. The AI
 		// outage, the daily-loss trip, an untracked live position and a panic
 		// (the trader is frozen for new entries) are all "the bot cannot trade".
@@ -108,7 +109,7 @@ func ownerPushKind(level, kind string) bool {
 // the same episode, but the owner is told once. The rest are per-trader facts.
 func ownerPushKey(a *store.AlertDB) string {
 	switch a.Kind {
-	case "feed-down", alertKindBarHoleUnfilled:
+	case "feed-down", alertKindBarHoleUnfilled, alertKindNT8LinkDown:
 		return a.Kind + "|" + a.EventID
 	}
 	return a.Kind + "|" + a.TraderID + "|" + a.EventID
@@ -122,6 +123,8 @@ func (at *AutoTrader) maybeOwnerPush(a *store.AlertDB, now time.Time) {
 	}
 	// Feed-down is only news while CME is open: the weekend / daily break is
 	// not an outage (checkFeedDown already gates on it; this is the second leg).
+	// nt8-link-down is deliberately NOT gated here: it exists exactly for the
+	// calendar-closed day (its producer applies the weekly-schedule rule).
 	if a.Kind == "feed-down" && !kernel.IsCMEOpen(now) {
 		return
 	}
@@ -129,7 +132,7 @@ func (at *AutoTrader) maybeOwnerPush(a *store.AlertDB, now time.Time) {
 	if b := strings.TrimSpace(a.Body); b != "" {
 		text += "\n" + b
 	}
-	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.TraderID != "" {
+	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.Kind != alertKindNT8LinkDown && a.TraderID != "" {
 		text += "\n(trader " + at.ownerPushTraderLabel() + ")"
 	}
 	// m438: the trader ids on this box are 65-74 characters, which Scrub (rightly)

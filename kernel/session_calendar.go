@@ -119,6 +119,14 @@ func parseCloseCT(ct time.Time, hhmm string) (time.Time, bool) {
 	return time.Date(c.Year(), c.Month(), c.Day(), h, m, 0, 0, loc), true
 }
 
+// WeeklyCMEOpen reports whether the PLAIN weekly Globex schedule (Sun 17:00 →
+// Fri 16:00 CT, daily break 16:00–17:00 Mon–Thu) is open at t, IGNORING the
+// holiday calendar. It is NOT a trading gate (IsCMEOpen is): its one reader is
+// the nt8-link-down alert (fix/nt8-link-down-alert-1129), which asks "would
+// NinjaTrader normally be connected now?" on a day the calendar closes — the
+// 2026-11-26 Thanksgiving closure hid a down NT8 link for 23 hours.
+func WeeklyCMEOpen(t time.Time) bool { return weeklyCMEOpen(t.In(CTLocation())) }
+
 // weeklyCMEOpen is the ordinary week: the rules that applied before any
 // calendar existed, unchanged.
 func weeklyCMEOpen(ct time.Time) bool {

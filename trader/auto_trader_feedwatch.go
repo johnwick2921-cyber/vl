@@ -169,8 +169,15 @@ func (at *AutoTrader) checkFeedDown(now time.Time) {
 		}
 		at.feedEpisodeMu.Unlock()
 		at.setFeedDownEpisode("")
+		// fix/nt8-link-down-alert-1129: a HOLIDAY closure (weekly Globex schedule
+		// open) with the NT8 TCP link down still tells the owner — once — since
+		// this branch silenced FEED DOWN for 23 h on 2026-11-25/26.
+		at.checkLinkDownWhileClosed(now)
 		return
 	}
+	// CME OPEN: FEED DOWN owns any outage — nt8-link-down never fires here (no
+	// double alert); a spell carried in from a holiday continues as FEED DOWN.
+	at.clearLinkDownEpisode()
 	// IN-POSITION CONTRACT: liveness gets STRICTER while holding — the normal
 	// 10-minute threshold drops to INTRADE_FEED_ALERT_S (default 120s).
 	threshold := feedDownAfter()
@@ -258,6 +265,14 @@ const feedStillDownEvery = time.Hour
 // also took the network: only the newest reminder is news). Keyed on the
 // spell's start, so N traders on the box tell the owner once.
 func (at *AutoTrader) feedStillDownReminder(gapStart, now time.Time) {
+	at.stillDownReminder(gapStart, now, false)
+}
+
+// stillDownReminder is feedStillDownReminder's body; linkDown words the push for
+// an NT8 TCP link that is DOWN on a calendar-closed day (nt8-link-down) — same
+// cadence, same spell, same key, so a spell that runs from a holiday into the
+// reopen's FEED DOWN keeps ONE reminder count.
+func (at *AutoTrader) stillDownReminder(gapStart, now time.Time, linkDown bool) {
 	at.feedEpisodeMu.Lock()
 	if at.feedDownSince.IsZero() || gapStart.Before(at.feedDownSince) {
 		at.feedDownSince = gapStart
@@ -278,8 +293,13 @@ func (at *AutoTrader) feedStillDownReminder(gapStart, now time.Time) {
 	if prev != "" {
 		ownerpush.Cancel(prev)
 	}
-	ownerpush.Push(key, fmt.Sprintf("🚨 vl — NT8 bar feed STILL DOWN since %s CT (%s). The bot is blind: no new entry can be placed and the planner does not run. In NinjaTrader on Windows check the Tradovate data connection shows Connected.",
-		kernel.TableTimeCT(since), spanHM(now.Sub(since))))
+	text := fmt.Sprintf("🚨 vl — NT8 bar feed STILL DOWN since %s CT (%s). The bot is blind: no new entry can be placed and the planner does not run. In NinjaTrader on Windows check the Tradovate data connection shows Connected.",
+		kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	if linkDown {
+		text = fmt.Sprintf("🚨 vl — NT8 NOT CONNECTED, STILL DOWN since %s CT (%s). The NinjaTrader TCP link is down (CME is closed now by the bot's holiday calendar, so FEED DOWN stays silent). The bot is blind: open NinjaTrader on Windows and connect your Tradovate connection.",
+			kernel.TableTimeCT(since), spanHM(now.Sub(since)))
+	}
+	ownerpush.Push(key, text)
 }
 
 // spanHM renders a duration as "15h02m" / "42m" for owner messages.

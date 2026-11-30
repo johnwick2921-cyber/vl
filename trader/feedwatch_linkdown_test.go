@@ -1,0 +1,389 @@
+package trader
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"vl/internal/ownerpush"
+	"vl/market"
+	"vl/store"
+)
+
+// INCIDENT 2026-11-25 (fix/nt8-link-down-alert-1129). After a PC restart NT8 was
+// not reopened. The bot's calendar marks Thanksgiving 2026-11-26 a FULL closure
+// (kernel/session_calendar.json, owner ruling 09-07), so checkFeedDown returned
+// at its closed-market branch on every beat from Wed 18:05 to Thu 17:00 and the
+// owner got no FEED DOWN. The only pushes were the dead-man escalations, which
+// said "an order snapshot may have stopped arriving" although the NT8 TCP link
+// was DOWN.
+//
+// The rule these pins encode:
+//   - CME closed by the HOLIDAY CALENDAR but open by the plain weekly Globex
+//     schedule, NT8 TCP link DOWN for longer than feedDownAfter() -> ONE P0
+//     `nt8-link-down` "NT8 NOT CONNECTED — open NinjaTrader" per link-down spell,
+//     plus the hourly STILL DOWN reminder.
+//   - Weekend / daily break (weekly schedule closed): quiet.
+//   - A real holiday with NT8 connected: quiet.
+//   - OPEN session: never - FEED DOWN already fires there (no double alert).
+//
+// Every test drives the production seam checkFeedDown -> emitAlert ->
+// maybeOwnerPush -> the process ownerpush channel; the owner-push CME-open leg
+// is judged at the TEST instant (ownerPushClock), never the wall clock, so the
+// "IsCMEOpen gate applied to nt8-link-down" mutant is visible.
+
+const linkDownKind = "nt8-link-down"
+
+// withLinkState stubs the NT8 TCP link read (production: the concrete
+// *ntTrader.TCPTrader's connection record).
+func withLinkState(t *testing.T, connected bool, downSince time.Time) {
+	t.Helper()
+	old := ntLinkStateFn
+	ntLinkStateFn = func(*AutoTrader) (bool, time.Time, bool) { return connected, downSince, true }
+	t.Cleanup(func() { ntLinkStateFn = old })
+}
+
+// installPushAt is installPush with the owner-push clock following *clk.
+func installPushAt(t *testing.T, clk *time.Time) (*pushRec, func()) {
+	t.Helper()
+	oldClk := ownerPushClock
+	ownerPushClock = func() time.Time { return *clk }
+	t.Cleanup(func() { ownerPushClock = oldClk })
+	rec := &pushRec{}
+	p := ownerpush.New(rec.send)
+	t.Cleanup(ownerpush.Use(p))
+	return rec, p.Flush
+}
+
+func linkDownRows(t *testing.T, st *store.Store) []store.AlertDB {
+	t.Helper()
+	alerts, err := st.Alert().List("t1", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []store.AlertDB
+	for _, a := range alerts {
+		if a.Kind == linkDownKind {
+			out = append(out, *a)
+		}
+	}
+	return out
+}
+
+// (1) RED before the fix: the 11-25 instant. Wed 18:16 CT, the bot started
+// 18:05, no bars, NT8 TCP link down since 18:05 -> exactly one P0
+// nt8-link-down row and one owner push.
+func TestLinkDownOnCalendarHolidayRaisesOneP0(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+
+	at.checkFeedDown(now)
+	flush()
+
+	rows := linkDownRows(t, st)
+	if len(rows) != 1 {
+		t.Fatalf("holiday + weekly-open + link down 11 min: want exactly 1 %s row, got %d", linkDownKind, len(rows))
+	}
+	if rows[0].Level != "P0" {
+		t.Fatalf("%s must be P0, got %q", linkDownKind, rows[0].Level)
+	}
+	if rows[0].Title != "NT8 NOT CONNECTED — open NinjaTrader" {
+		t.Fatalf("title %q", rows[0].Title)
+	}
+	if !strings.Contains(rows[0].Body, "since 11-25 18:05 CT") {
+		t.Fatalf("body must name when the link went down: %q", rows[0].Body)
+	}
+	if got := feedAlerts(t, st, "feed-down"); got != 0 {
+		t.Fatalf("the closed branch must not raise FEED DOWN, got %d", got)
+	}
+	msgs := rec.all()
+	if n := countContaining(msgs, "NT8 NOT CONNECTED"); n != 1 || len(msgs) != 1 {
+		t.Fatalf("want exactly one owner push naming NT8 NOT CONNECTED, got %q", msgs)
+	}
+	if strings.Contains(msgs[0], "(trader ") {
+		t.Fatalf("the link is a box fact (one NT8), told once — no trader label: %q", msgs[0])
+	}
+}
+
+// (2) The quiet cases and the episode rules.
+func TestLinkDownQuietWhenLinkUp(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, true, time.Time{})
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 0 || len(rec.all()) != 0 {
+		t.Fatalf("a holiday with NT8 CONNECTED is quiet: rows=%d pushes=%q", n, rec.all())
+	}
+}
+
+func TestLinkDownQuietOnTheWeekend(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-28", "12:00")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-28", "09:00")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 0 || len(rec.all()) != 0 {
+		t.Fatalf("Saturday (weekly schedule closed) is quiet: rows=%d pushes=%q", n, rec.all())
+	}
+}
+
+func TestLinkDownQuietInsideTheThreshold(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:10")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 0 || len(rec.all()) != 0 {
+		t.Fatalf("link down 5 min (< feedDownAfter %s) is quiet: rows=%d pushes=%q", feedDownAfter(), n, rec.all())
+	}
+}
+
+func TestLinkDownOneEpisodeThenHourlyReminder(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+
+	at.checkFeedDown(now)
+	now = ctTimeAt(t, "2026-11-25", "18:17")
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 1 {
+		t.Fatalf("the same link-down spell re-checked must not add a row, got %d", n)
+	}
+	if n := countContaining(rec.all(), "NT8 NOT CONNECTED"); n != 1 {
+		t.Fatalf("the same spell must push once, got %d: %q", n, rec.all())
+	}
+	if n := countContaining(rec.all(), "STILL DOWN"); n != 0 {
+		t.Fatalf("no reminder inside the first hour, got %d: %q", n, rec.all())
+	}
+
+	now = ctTimeAt(t, "2026-11-25", "19:16")
+	at.checkFeedDown(now)
+	flush()
+	msgs := rec.all()
+	if n := countContaining(msgs, "STILL DOWN"); n != 1 {
+		t.Fatalf("one full hour of the spell wants exactly one STILL DOWN reminder, got %d: %q", n, msgs)
+	}
+	var reminder string
+	for _, m := range msgs {
+		if strings.Contains(m, "STILL DOWN") {
+			reminder = m
+		}
+	}
+	for _, want := range []string{"NOT CONNECTED", "since 11-25 18:05 CT", "open NinjaTrader"} {
+		if !strings.Contains(reminder, want) {
+			t.Fatalf("reminder %q lacks %q", reminder, want)
+		}
+	}
+	if n := len(linkDownRows(t, st)); n != 1 {
+		t.Fatalf("the reminder is a push, not a second row: got %d rows", n)
+	}
+}
+
+// (3) Normal-day pin - the untested no-bars branch of checkFeedDown: Monday
+// 10:11 CT, the bot started 10:00, no bars at all -> ONE FEED DOWN whose
+// episode is the boot instant. With the link DOWN as well, the open session
+// still raises FEED DOWN only (no nt8-link-down: no double alert).
+func TestFeedDownNoBarsSinceBootOnANormalDay(t *testing.T) {
+	for _, linkDown := range []bool{false, true} {
+		now := ctTimeAt(t, "2026-11-30", "10:11")
+		_, flush := installPushAt(t, &now)
+		at, st := feedTrader(t)
+		at.startTime = ctTimeAt(t, "2026-11-30", "10:00")
+		withProvider(t, nil)
+		if linkDown {
+			withLinkState(t, false, at.startTime)
+		}
+		at.checkFeedDown(now)
+		flush()
+		alerts, _ := st.Alert().List("t1", 50)
+		var fd []*store.AlertDB
+		for _, a := range alerts {
+			if a.Kind == "feed-down" {
+				fd = append(fd, a)
+			}
+		}
+		if len(fd) != 1 {
+			t.Fatalf("linkDown=%v: no bars 11 min after boot on an open Monday wants 1 feed-down row, got %d", linkDown, len(fd))
+		}
+		if fd[0].EventID != "feeddown:2026-11-29:10:00 CT" {
+			t.Fatalf("linkDown=%v: episode %q, want feeddown:2026-11-29:10:00 CT", linkDown, fd[0].EventID)
+		}
+		if n := len(linkDownRows(t, st)); n != 0 {
+			t.Fatalf("linkDown=%v: an OPEN session must not raise %s (FEED DOWN covers it), got %d", linkDown, linkDownKind, n)
+		}
+	}
+}
+
+// (4) Fix A': the dead-man escalation with the link DOWN names the real cause.
+func TestDeadManEscalationNamesTheDownLink(t *testing.T) {
+	at, st := feedTrader(t)
+	down := ctTimeAt(t, "2026-11-25", "18:05")
+	withLinkState(t, false, down)
+	at.deadMan.step(false, down.UnixMilli(), nil) // the link drops: blocked episode begins
+	at.deadManEscalate(down.Add(6 * time.Minute))
+	alerts, _ := st.Alert().List("t1", 20)
+	var body, title string
+	for _, a := range alerts {
+		if a.Kind == "dead_man_reconcile_stuck" {
+			body, title = a.Body, a.Title
+		}
+	}
+	if !strings.Contains(body, "NT8 not connected (TCP link down since 18:05 CT) — open NinjaTrader") {
+		t.Fatalf("a link-down escalation must name the down link: %q", body)
+	}
+	if strings.Contains(body, "order snapshot") {
+		t.Fatalf("a link-down escalation must not blame order snapshots: %q", body)
+	}
+	if !strings.Contains(title, "NT8 not connected") {
+		t.Fatalf("title %q", title)
+	}
+}
+
+// With the link UP (reconnected, awaiting reconcile) the order-snapshot wording stays.
+func TestDeadManEscalationLinkUpKeepsSnapshotWording(t *testing.T) {
+	at, st := feedTrader(t)
+	withLinkState(t, true, time.Time{})
+	at.deadMan.step(false, 1_000, nil)
+	at.deadMan.step(true, 2_000, func() bool { return false })
+	for i := int64(0); i < deadManStuckProbeMin; i++ {
+		at.deadMan.step(true, 3_000+i*1_000, func() bool { return false })
+	}
+	at.deadManEscalate(time.UnixMilli(3_000 + deadManStuckProbeMin*1_000))
+	alerts, _ := st.Alert().List("t1", 20)
+	var body string
+	for _, a := range alerts {
+		if a.Kind == "dead_man_reconcile_stuck" {
+			body = a.Body
+		}
+	}
+	if !strings.Contains(body, "an order snapshot may have stopped arriving") || strings.Contains(body, "not connected") {
+		t.Fatalf("a link-UP stuck reconcile keeps the snapshot wording: %q", body)
+	}
+}
+
+// A link that comes back while the holiday closure lasts ends the spell (its
+// reminder is withdrawn); a NEW drop is a new spell with its own row and push.
+func TestLinkDownSpellEndsWhenTheLinkReturnsAndReArms(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+
+	now = ctTimeAt(t, "2026-11-25", "18:30")
+	withLinkState(t, true, time.Time{})
+	at.checkFeedDown(now)
+	at.feedEpisodeMu.Lock()
+	ep, since := at.linkDownEpisode, at.feedDownSince
+	at.feedEpisodeMu.Unlock()
+	if ep != "" || !since.IsZero() {
+		t.Fatalf("link back while closed must end the spell: episode=%q since=%v", ep, since)
+	}
+
+	second := ctTimeAt(t, "2026-11-25", "18:40")
+	withLinkState(t, false, second)
+	now = ctTimeAt(t, "2026-11-25", "18:51")
+	at.checkFeedDown(now)
+	flush()
+	if n := len(linkDownRows(t, st)); n != 2 {
+		t.Fatalf("a new drop is a new spell: want 2 rows, got %d", n)
+	}
+	if n := countContaining(rec.all(), "NT8 NOT CONNECTED"); n != 2 {
+		t.Fatalf("a new spell pushes again: got %d: %q", n, rec.all())
+	}
+}
+
+// A spell still on at the reopen continues as FEED DOWN (no nt8-link-down in the
+// open session), and the BACK names when the link first went down.
+func TestLinkDownSpellCarriesIntoTheReopenFeedDown(t *testing.T) {
+	now := ctTimeAt(t, "2026-11-25", "18:16")
+	rec, flush := installPushAt(t, &now)
+	at, st := feedTrader(t)
+	at.startTime = ctTimeAt(t, "2026-11-25", "18:05")
+	withProvider(t, nil)
+	withLinkState(t, false, at.startTime)
+	at.checkFeedDown(now)
+
+	now = ctTimeAt(t, "2026-11-26", "17:11") // the calendar reopens Thu 17:00
+	at.checkFeedDown(now)
+	if n := feedAlerts(t, st, "feed-down"); n != 1 {
+		t.Fatalf("the reopen with the link still down wants FEED DOWN, got %d", n)
+	}
+	if n := len(linkDownRows(t, st)); n != 1 {
+		t.Fatalf("no second nt8-link-down in the open session, got %d", n)
+	}
+
+	now = ctTimeAt(t, "2026-11-26", "17:20")
+	withLinkState(t, true, time.Time{})
+	withProvider(t, []market.Kline{{OpenTime: now.UnixMilli() - 30_000 - 60_000}})
+	at.checkFeedDown(now)
+	flush()
+	var back string
+	for _, m := range rec.all() {
+		if strings.Contains(m, "BACK") {
+			back = m
+		}
+	}
+	if !strings.Contains(back, "down since 11-25 18:05 CT") {
+		t.Fatalf("the BACK must name the holiday start: %q (all %q)", back, rec.all())
+	}
+}
+
+// The production link read judges nothing it cannot read: a non-NT trader, or no
+// concrete TCPTrader, is known=false (the closed branch stays quiet, the
+// dead-man keeps its snapshot wording).
+func TestNtLinkStateFnUnknownWithoutATCPTrader(t *testing.T) {
+	for _, at := range []*AutoTrader{nil, {exchange: "binance"}, {exchange: "ninjatrader"}} {
+		if _, _, known := ntLinkStateFn(at); known {
+			t.Fatalf("no TCPTrader must read unknown: %+v", at)
+		}
+	}
+}
+
+// Q4 calendar sweep: the afternoon after the 2026-11-27 early close (12:15 CT)
+// is calendar-closed while the weekly schedule runs to 16:00 -> one alert; the
+// Friday weekly close, the Mon-Thu daily break and Sunday before 17:00 are quiet.
+func TestLinkDownCalendarSweep(t *testing.T) {
+	cases := []struct {
+		date, downAt, at string
+		want             int
+	}{
+		{"2026-11-27", "12:20", "13:00", 1}, // early-close afternoon, weekly open
+		{"2026-11-27", "15:00", "16:30", 0}, // Friday after 16:00: weekly closed
+		{"2026-11-30", "15:50", "16:30", 0}, // Monday daily break
+		{"2026-11-29", "10:00", "16:30", 0}, // Sunday before the 17:00 open
+	}
+	for _, c := range cases {
+		now := ctTimeAt(t, c.date, c.at)
+		_, flush := installPushAt(t, &now)
+		at, st := feedTrader(t)
+		at.startTime = ctTimeAt(t, c.date, c.downAt)
+		withProvider(t, nil)
+		withLinkState(t, false, at.startTime)
+		at.checkFeedDown(now)
+		flush()
+		if n := len(linkDownRows(t, st)); n != c.want {
+			t.Fatalf("%s %s (down since %s): want %d %s rows, got %d", c.date, c.at, c.downAt, c.want, linkDownKind, n)
+		}
+	}
+}

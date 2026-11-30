@@ -727,5 +727,17 @@ export const status: GuideSection = {
       kind: 'p',
       text: "The dead-man watchdog blocks NEW entries the moment the NT8 TCP link drops, and keeps them blocked through a reconnect until a clean reconciliation: BOTH a positions snapshot and an order snapshot must be RECEIVED on the NEW connection (the old link's cached book does not count). Exits and open-position management are never gated — only new entries. A block that will not clear now tells you so instead of sitting silent: after 3 consecutive failed reconcile probes, or 5 minutes blocked, the bot raises ONE P0 'dead_man_reconcile_stuck' alert per blocked episode — the usual cause is the AddOn having stopped sending order snapshots. The alert is a signal to YOU, never an auto-unblock: entries stay BLOCKED until a clean reconcile actually lands, and a clean reconcile ends the episode (the next block alerts again). GET /api/health names each blocked trader as nt8.<id>.dead_man {blocked, since_ms, probes} — blocked is READ from the gate, since_ms is when the current block began, probes is how many consecutive reconciles have failed.",
     },
+    {
+      kind: 'p',
+      text: "When the stuck alert fires while the NT8 TCP link is DOWN (NinjaTrader closed, or its AddOn not linked), the cause is the link, not a missing order snapshot, and the alert says so: title 'NT8 not connected — NEW entries blocked', text 'NT8 not connected (TCP link down since HH:MM CT) — open NinjaTrader'. With the link up and the reconcile still failing, the order-snapshot wording stays. (Since 2026-11-29: on 11-25 NinjaTrader was not reopened after a PC restart and these alerts blamed an order snapshot.)",
+    },
+    {
+      kind: 'h',
+      text: 'NT8 NOT CONNECTED — the holiday alert (nt8-link-down)',
+    },
+    {
+      kind: 'p',
+      text: "FEED DOWN only fires while CME is open, and the bot's session calendar marks some holidays a full closure (Thanksgiving 2026-11-26, by owner ruling) and some days an early close. On 2026-11-25 the PC restarted at about 18:05 CT and NinjaTrader was not reopened: the calendar called Wednesday evening through Thursday 17:00 CT closed, so FEED DOWN stayed silent for 23 hours. Since 2026-11-29 the bot also checks the NT8 TCP link whenever the calendar has CME closed (a holiday, or the afternoon after an early close): if the plain weekly Globex schedule says the market would normally be open (Sunday 17:00 to Friday 16:00 CT, outside the 16:00-17:00 daily break) and the link has been DOWN for longer than the FEED DOWN threshold (10 minutes by default; counted from when it went down, or from the bot's start if NinjaTrader never connected), you get ONE P0 alert and one Telegram message per link-down spell: 'NT8 NOT CONNECTED — open NinjaTrader', with the time it went down. While it lasts, an hourly STILL DOWN reminder follows (the same hourly reminder FEED DOWN uses). It stays quiet on a weekend and in the daily break (NinjaTrader being closed then is normal), on a holiday with NinjaTrader connected (the market is really shut), and during an OPEN session — there FEED DOWN already fires, so you never get both for one outage. If the link comes back while the market is still closed the spell ends (a held message and reminder are withdrawn); if the market reopens with the link still down, FEED DOWN takes over and its BACK message names when the link first went down. What you do: open NinjaTrader on Windows and connect your Tradovate connection.",
+    },
   ],
 }
