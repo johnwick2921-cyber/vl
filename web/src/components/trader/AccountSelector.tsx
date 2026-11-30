@@ -250,8 +250,8 @@ export function AccountSelector({
         )}
 
       {/* REAL ACCOUNT (2026-11-29): the trader's real-account state. The stop
-          button works while the trader runs: it turns new entries off at once
-          and keeps exits. */}
+          button works while the trader runs: it turns new entries off at once,
+          cancels the account's RESTING entry orders, and keeps exits. */}
       {realState && (
         <div className="mt-1 px-2 py-1 rounded bg-red-600/10 border border-red-600/40 text-[11px] leading-tight text-red-400 flex items-center gap-2">
           <span className="flex-1">

@@ -15,6 +15,15 @@ package ninjatrader
 // on every change. An AddOn restart starts EMPTY, so it is SIM-only until Go
 // re-sends — fail closed.
 //
+// The seq (review P2-1, 2026-11-29) is seeded PER PROCESS from the clock
+// (UnixNano at NewTCPServer) and only ever increments, so it is never 0 — the
+// first frame on a connect with nothing confirmed is a VALID empty set — and a
+// restarted bot's seq is above the previous process's. The AddOn refuses an
+// older seq only on the SAME connection: each new TCP connection resets its
+// seq floor (VLRealAccountAuth.ResetSeqFloor) and keeps its map, so retained
+// exit rights survive and a restarted bot's set (incl. a Stop) is accepted
+// even if the clock stepped back.
+//
 // There is no "allow exits" flag: a listed account may always be exited. The
 // AddOn also keeps exit rights for an account dropped from the list while that
 // account still holds a position or working orders (exits are never revoked).
@@ -39,7 +48,10 @@ const (
 // MinAddonBuildRealAccount is the first AddOn build that understands
 // real_account_auth, acks it, and holds the second wall (stop present, qty ≤
 // max_qty, account flat). Below it no real entry is sent. The ISO date advances.
-const MinAddonBuildRealAccount = "2026-11-29-r"
+// 2026-11-29-s (review round 2): the round-1 build -r lacks the per-connection
+// seq-floor reset, the resting-entry cancel and the qty-reduce-only stop, so
+// it does not count.
+const MinAddonBuildRealAccount = "2026-11-29-s"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {
@@ -68,8 +80,19 @@ type RealAccountAuthAckPayload struct {
 // while holding mu (closeConnLocked takes mu under connMu).
 type realAuthState struct {
 	byTrader map[string]RealAccountAuthEntry
-	seq      uint64
+	seq      uint64 // seeded per process (realAuthSeqSeed), never 0
 	ackedSeq uint64 // 0 = not acked on the current connection
+}
+
+// realAuthSeqSeed is the per-process starting seq: the wall clock in
+// nanoseconds (≈1.8e18 in 2026 — inside the AddOn's long and JSON's exact
+// integer range on the C# side, which parses whole numbers as long). Never 0.
+func realAuthSeqSeed() uint64 {
+	n := time.Now().UnixNano()
+	if n <= 0 {
+		return 1
+	}
+	return uint64(n)
 }
 
 // SetRealAccountAuthFor sets (entry != nil) or removes (nil) the trader's real
@@ -98,6 +121,9 @@ func (s *TCPServer) SetRealAccountAuthFor(traderID string, entry *RealAccountAut
 	s.realAuthMu.Lock()
 	if s.realAuth.byTrader == nil {
 		s.realAuth.byTrader = make(map[string]RealAccountAuthEntry)
+	}
+	if s.realAuth.seq == 0 { // a zero-value server (tests): seed once
+		s.realAuth.seq = realAuthSeqSeed()
 	}
 	if entry != nil {
 		for other, oe := range s.realAuth.byTrader {
@@ -134,6 +160,9 @@ func (s *TCPServer) SetRealAccountAuthFor(traderID string, entry *RealAccountAut
 func (s *TCPServer) realAuthSnapshot() (uint64, []RealAccountAuthEntry) {
 	s.realAuthMu.Lock()
 	defer s.realAuthMu.Unlock()
+	if s.realAuth.seq == 0 { // a zero-value server (tests): never send seq 0
+		s.realAuth.seq = realAuthSeqSeed()
+	}
 	out := make([]RealAccountAuthEntry, 0, len(s.realAuth.byTrader))
 	for _, e := range s.realAuth.byTrader {
 		out = append(out, e)
@@ -194,12 +223,15 @@ func (s *TCPServer) sendRealAccountAuth(c net.Conn) {
 
 // recordRealAuthAck records an ack from connection c. It counts only when c is
 // the published connection, the seq is the current one, and the acked names
-// equal the current set exactly.
+// equal the current set exactly. connMu is held ACROSS the check and the write
+// (review P3-4): a disconnect (closeConnLocked, which retires the ack under
+// connMu) can no longer slip between "c is current" and "ack recorded", so an
+// ack from a previous connection can never stand for the next one. Lock order
+// connMu → realAuthMu, the same as closeConnLocked.
 func (s *TCPServer) recordRealAuthAck(c net.Conn, p RealAccountAuthAckPayload) bool {
 	s.connMu.Lock()
-	current := s.conn == c
-	s.connMu.Unlock()
-	if !current {
+	defer s.connMu.Unlock()
+	if c == nil || s.conn != c {
 		return false
 	}
 	s.realAuthMu.Lock()

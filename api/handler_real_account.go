@@ -7,11 +7,21 @@ package api
 // old and the new account are flat with no working orders. Switching back to
 // SIM while the real account is not flat moves it to exits_only at once and
 // refuses the rebind ("flatten first"). "Stop real entries" turns entries off
-// at once (running or not) and keeps exits.
+// at once (running or not), cancels the account's RESTING entry orders, and
+// keeps exits (review P2-2: a resting entry could fill after Stop).
+//
+// Every "flat" here is broker truth with FRESH evidence (review P2-4): a
+// positions frame AND an order book for the account, each received within
+// trader.SnapshotMaxAge(); missing or stale evidence is NOT flat.
+//
+// Turning entries off is applied IN MEMORY (the AddOn set) BEFORE the DB write
+// (review P3-5); a failed DB write is logged, pushed to the owner (P0) and
+// answered 500 — it never re-enables entries.
 
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -24,24 +34,21 @@ import (
 	ntTrader "vl/trader/ninjatrader"
 )
 
-// accountFlatOnBroker reports that NT8's positions frame for `name` arrived
-// and shows it flat, and that its latest order book holds no working order.
+// accountFlatOnBroker reports that NT8's positions frame for `name` and its
+// order book both arrived within trader.SnapshotMaxAge(), the positions show
+// it flat and the book holds no working order. Missing or stale = NOT flat.
 func accountFlatOnBroker(srv *ntwire.TCPServer, name string) (bool, string) {
-	positions, ok := srv.PositionsFor(name)
-	if !ok {
-		return false, "no positions frame from NT8 for " + name + " — flat is unproven"
+	return ntTrader.RealAccountFlatOnBroker(srv, name, trader.SnapshotMaxAge(), time.Now())
+}
+
+// realStateWriteFailed is the owner notice for a real-account DB write that
+// failed AFTER the in-memory change was applied (never re-enables entries).
+func realStateWriteFailed(autoTrader *trader.AutoTrader, traderID, account, what string, err error) {
+	logger.Errorf("🔴 real account: trader %s %s — DB write FAILED (%v); the in-memory state holds (entries stay OFF), the stored row is behind", traderID, what, err)
+	if autoTrader != nil {
+		autoTrader.NotifyRealAccount(false, account,
+			fmt.Sprintf("Trader %s: %s on %s, but saving it FAILED (%v). Entries are OFF now; after a restart the stored row may disagree — check it before restarting.", traderID, what, account, err))
 	}
-	for _, p := range positions {
-		if p.Quantity != 0 {
-			return false, fmt.Sprintf("%s holds %s %s %d", name, p.Symbol, p.Side, p.Quantity)
-		}
-	}
-	if snap, ok := srv.OrderSnapshots().Latest(name); ok {
-		if n := len(snap.WorkingOrders()); n > 0 {
-			return false, fmt.Sprintf("%s has %d working order(s)", name, n)
-		}
-	}
-	return true, ""
 }
 
 func realAuthEntry(account string, confirmed bool) *ntwire.RealAccountAuthEntry {
@@ -134,9 +141,11 @@ func (s *Server) selectRealAccount(c *gin.Context, userID, traderID string, auto
 		tcpTrader.ResetAccountState()
 	}
 	if err := s.store.Trader().UpdateAccount(userID, traderID, req.Account); err != nil {
-		// No binding → revert the confirmation and the AddOn set (fail closed).
-		_ = s.store.RealAccountAuth().SetState(traderID, store.RealAccountDone)
+		// No binding → revert the AddOn set first, then the confirmation (fail closed).
 		_ = tcpServer.SetRealAccountAuthFor(traderID, nil)
+		if serr := s.store.RealAccountAuth().SetState(traderID, store.RealAccountDone); serr != nil {
+			realStateWriteFailed(autoTrader, traderID, req.Account, "binding failed and the confirmation could not be withdrawn", serr)
+		}
 		SafeInternalError(c, "persist the account binding", err)
 		return
 	}
@@ -164,24 +173,100 @@ func (s *Server) leaveRealAccount(c *gin.Context, traderID string, autoTrader *t
 		return true
 	}
 	if flat, why := accountFlatOnBroker(tcpServer, row.Account); !flat {
-		_ = s.store.RealAccountAuth().SetState(traderID, store.RealAccountExitsOnly)
-		_ = tcpServer.SetRealAccountAuthFor(traderID, realAuthEntry(row.Account, false))
+		// In memory FIRST (entries off now, exits kept), then the DB, then the
+		// resting entries are withdrawn (the AddOn also cancels them on the set).
+		if err := tcpServer.SetRealAccountAuthFor(traderID, realAuthEntry(row.Account, false)); err != nil {
+			logger.Warnf("api/account/select: real set exits-only for %s: %v", traderID, err)
+		}
+		if err := s.store.RealAccountAuth().SetState(traderID, store.RealAccountExitsOnly); err != nil {
+			realStateWriteFailed(autoTrader, traderID, row.Account, "real entries stopped (switch to SIM refused, not flat)", err)
+		}
+		autoTrader.WithdrawRealAccountEntriesNow(time.Now())
 		autoTrader.NotifyRealAccount(false, row.Account,
-			fmt.Sprintf("Trader %s: real entries stopped on %s (exits only); switching to SIM was refused because %s. Flatten first, then switch.", traderID, row.Account, why))
+			fmt.Sprintf("Trader %s: real entries stopped on %s (exits only) and resting entry orders cancelled; switching to SIM was refused because %s. Flatten first, then switch.", traderID, row.Account, why))
 		telemetry.IncGateBlock(traderID, "account_select_real_flatten_first")
 		SafeConflictWithDetails(c,
-			fmt.Sprintf("The REAL account %s is not flat (%s): new entries are stopped now and exits keep working — flatten first, then switch.", row.Account, why),
+			fmt.Sprintf("The REAL account %s is not flat (%s): new entries are stopped now, resting entry orders are cancelled and exits keep working — flatten first, then switch.", row.Account, why),
 			"account.select.real_flatten_first", mapStringPairs("trader_id", traderID, "account", row.Account))
 		return false
 	}
-	_ = s.store.RealAccountAuth().SetState(traderID, store.RealAccountDone)
+	// Flat: entries off in memory first; the release (done + revoke) only once
+	// the DB says done — a failed write keeps it exits-only and refuses.
+	if err := tcpServer.SetRealAccountAuthFor(traderID, realAuthEntry(row.Account, false)); err != nil {
+		logger.Warnf("api/account/select: real set exits-only for %s: %v", traderID, err)
+	}
+	if err := s.store.RealAccountAuth().SetState(traderID, store.RealAccountDone); err != nil {
+		realStateWriteFailed(autoTrader, traderID, row.Account, "release of the real account", err)
+		SafeInternalError(c, "release the real account", err)
+		return false
+	}
 	_ = tcpServer.SetRealAccountAuthFor(traderID, nil)
 	autoTrader.NotifyRealAccount(false, row.Account, fmt.Sprintf("Trader %s released the REAL account %s (flat). It is SIM-only again.", traderID, row.Account))
 	return true
 }
 
+// releaseRealAccountForDelete is handleDeleteTrader's real-account step
+// (review P3-7). check=true is the read-only pre-check BEFORE the delete: an
+// active real row whose account is not provably flat refuses the delete
+// ("flatten first" — exits would have no owner). check=false runs AFTER the
+// delete succeeded: the AddOn set is revoked and the row moved to done (an
+// UPDATE, never a DELETE). ok=false means the response was written.
+func (s *Server) releaseRealAccountForDelete(c *gin.Context, traderID string, check bool) bool {
+	row, err := s.store.RealAccountAuth().Get(traderID)
+	if err != nil {
+		if check {
+			SafeInternalError(c, "read the real-account confirmation", err)
+			return false
+		}
+		logger.Errorf("🔴 real account: trader %s deleted but its real-account row could not be read (%v) — release it by hand", traderID, err)
+		return true
+	}
+	if row == nil || !row.Active() {
+		return true
+	}
+	var at *trader.AutoTrader
+	if t, terr := s.traderManager.GetTrader(traderID); terr == nil {
+		at = t
+	}
+	srv := extractTCPServer(at)
+	if check {
+		if srv == nil {
+			SafeConflictWithDetails(c,
+				fmt.Sprintf("Trader %s holds the REAL account %s and the bot cannot see NinjaTrader for it — connect NT8 so the account can be seen flat, then delete.", traderID, row.Account),
+				"trader.delete.real_unproven", mapStringPairs("trader_id", traderID, "account", row.Account))
+			return false
+		}
+		if flat, why := accountFlatOnBroker(srv, row.Account); !flat {
+			telemetry.IncGateBlock(traderID, "trader_delete_real_flatten_first")
+			SafeConflictWithDetails(c,
+				fmt.Sprintf("Trader %s holds the REAL account %s and it is not flat (%s) — flatten first, then delete.", traderID, row.Account, why),
+				"trader.delete.real_flatten_first", mapStringPairs("trader_id", traderID, "account", row.Account))
+			return false
+		}
+		return true
+	}
+	if t, terr := s.store.Trader().GetByID(traderID); terr == nil && t != nil {
+		return true // the trader row still exists (not this user's, or not deleted): release nothing
+	}
+	if srv != nil {
+		_ = srv.SetRealAccountAuthFor(traderID, nil)
+	}
+	if err := s.store.RealAccountAuth().SetState(traderID, store.RealAccountDone); err != nil {
+		logger.Errorf("🔴 real account: trader %s deleted but its real-account row could not be released (%v) — it still reads active", traderID, err)
+		return true
+	}
+	logger.Warnf("💵 real account: trader %s deleted — REAL account %s released (row done, AddOn set revoked)", traderID, row.Account)
+	if at != nil {
+		at.NotifyRealAccount(false, row.Account, fmt.Sprintf("Trader %s was deleted; the REAL account %s is released (flat). It is SIM-only again.", traderID, row.Account))
+	}
+	return true
+}
+
 // handleStopRealEntries — POST /api/account/real/stop?trader_id=. Turns new
-// real entries OFF at once (running or not); exits keep working until flat.
+// real entries OFF at once (running or not), cancels the account's RESTING
+// entry orders (entries only), and keeps exits until flat. The in-memory stop
+// is applied FIRST (review P3-5): a store failure is reported (500 + P0) and
+// never re-enables entries.
 func (s *Server) handleStopRealEntries(c *gin.Context) {
 	traderID := c.Query("trader_id")
 	if traderID == "" {
@@ -193,24 +278,52 @@ func (s *Server) handleStopRealEntries(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("trader not found: %s", traderID)})
 		return
 	}
+	// 1. In memory first: the AddOn set's entry for this trader, if it has
+	//    entries on, goes exits-only now — before any DB read or write.
+	tcpServer := extractTCPServer(autoTrader)
+	memAccount := ""
+	if tcpServer != nil {
+		for _, e := range tcpServer.RealAccountAuthSnapshot() {
+			if e.TraderID != traderID {
+				continue
+			}
+			memAccount = e.Account
+			if e.Entries {
+				if err := tcpServer.SetRealAccountAuthFor(traderID, realAuthEntry(e.Account, false)); err != nil {
+					logger.Warnf("api/account/real/stop: AddOn set update for %s: %v", traderID, err)
+				}
+			}
+		}
+	}
+	// 2. Resting real entries are withdrawn at once (the AddOn also cancels
+	//    them when the set reaches it).
+	autoTrader.WithdrawRealAccountEntriesNow(time.Now())
+	// 3. The DB.
 	row, err := s.store.RealAccountAuth().Get(traderID)
 	if err != nil {
+		realStateWriteFailed(autoTrader, traderID, memAccount, "real entries stopped (row could not be read)", err)
 		SafeInternalError(c, "read the real-account confirmation", err)
 		return
 	}
 	if row == nil || row.State != store.RealAccountConfirmed {
+		if memAccount != "" {
+			c.JSON(http.StatusOK, gin.H{"account": memAccount, "state": store.RealAccountExitsOnly, "message": "real entries stopped; exits keep working"})
+			return
+		}
 		SafeConflictWithDetails(c, "This trader has no real account with entries on.", "account.real_stop.none", mapStringPairs("trader_id", traderID))
 		return
 	}
-	if err := s.store.RealAccountAuth().SetState(traderID, store.RealAccountExitsOnly); err != nil {
-		SafeInternalError(c, "stop real entries", err)
-		return
-	}
-	if tcpServer := extractTCPServer(autoTrader); tcpServer != nil {
+	if memAccount == "" && tcpServer != nil {
+		// Not in the set yet (e.g. a failed seed): record it exits-only now.
 		if err := tcpServer.SetRealAccountAuthFor(traderID, realAuthEntry(row.Account, false)); err != nil {
 			logger.Warnf("api/account/real/stop: AddOn set update for %s: %v", traderID, err)
 		}
 	}
-	autoTrader.NotifyRealAccount(false, row.Account, fmt.Sprintf("Trader %s: new REAL entries stopped on %s by the owner. Exits keep working until flat.", traderID, row.Account))
-	c.JSON(http.StatusOK, gin.H{"account": row.Account, "state": store.RealAccountExitsOnly, "message": "real entries stopped; exits keep working"})
+	if err := s.store.RealAccountAuth().SetState(traderID, store.RealAccountExitsOnly); err != nil {
+		realStateWriteFailed(autoTrader, traderID, row.Account, "real entries stopped", err)
+		SafeInternalError(c, "stop real entries", err)
+		return
+	}
+	autoTrader.NotifyRealAccount(false, row.Account, fmt.Sprintf("Trader %s: new REAL entries stopped on %s by the owner; resting entry orders cancelled. Exits keep working until flat.", traderID, row.Account))
+	c.JSON(http.StatusOK, gin.H{"account": row.Account, "state": store.RealAccountExitsOnly, "message": "real entries stopped; resting entries cancelled; exits keep working"})
 }

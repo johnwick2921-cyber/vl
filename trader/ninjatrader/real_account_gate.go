@@ -14,7 +14,8 @@ package ninjatrader
 // A non-SIM entry passes ONLY when every one of these holds (else refused,
 // named, and the owner is told):
 //
-//  1. VL_REAL_ACCOUNTS=on (the exact word; unset = OFF — the feature ships off)
+//  1. VL_REAL_ACCOUNTS=on (the exact lowercase word, surrounding whitespace
+//     trimmed; "ON", "On", "1", "true" and unset are OFF — the feature ships off)
 //  2. the account is the trader's bound account AND confirmed for THIS trader
 //     (the typed-name confirmation, sent to the AddOn as real_account_auth)
 //  3. entries are on for it (not exits_only)
@@ -40,15 +41,23 @@ import (
 	ntwire "vl/provider/ninjatrader"
 )
 
+// realAllowedAccounts is NT_ALLOWED_ACCOUNTS as the real-entry gate reads it.
+// A package seam so the gate's tests can state the allow-list WITHOUT calling
+// config.Init() — which rewrites process globals (config.global,
+// telemetry.ErrorAnnounceFunc) that other tests' fill goroutines read: the
+// -race gate caught exactly that on 288d3cd2c (TestRealAccountOpenWithBracket…).
+var realAllowedAccounts = func() []string { return config.Get().AllowedNTAccounts }
+
 // realPositionsFreshFor is how old the positions frame of a real account may
 // be when an entry is judged. The AddOn re-sends every account's positions on
 // each 30 s heartbeat and on every change.
 const realPositionsFreshFor = 75 * time.Second
 
-// RealAccountsOn reports the kill switch: real entries need the exact word
-// "on" (case-insensitive). Unset, "off" or anything else = OFF. Exits ignore it.
+// RealAccountsOn reports the kill switch: real entries need the exact
+// lowercase word "on" (surrounding whitespace trimmed — review P3-1, strict).
+// Unset, "off", "ON", "On", "1", "true" or anything else = OFF. Exits ignore it.
 func RealAccountsOn() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("VL_REAL_ACCOUNTS")), "on")
+	return strings.TrimSpace(os.Getenv("VL_REAL_ACCOUNTS")) == "on"
 }
 
 // RealMaxContracts is the hard contract ceiling for one real entry
@@ -142,7 +151,7 @@ func (t *TCPTrader) realEntryRefusal(name string, qty float64) string {
 		return "exits only — new entries are stopped for this real account"
 	}
 	allowed := false
-	for _, a := range config.Get().AllowedNTAccounts {
+	for _, a := range realAllowedAccounts() {
 		if a == name {
 			allowed = true
 			break
@@ -191,8 +200,11 @@ func (t *TCPTrader) realEntryRefusal(name string, qty float64) string {
 // the ack, the build and the limits are NOT read: an exit is never blocked by
 // them. A real account must be the trader's own confirmed one (confirmed or
 // exits_only), and its last positions frame (any age) must show it NOT flat —
-// a standalone stop on a flat account would open a position.
-func (t *TCPTrader) exitAccountOK(name, what string) error {
+// a standalone stop on a flat account would open a position. Reduce-only
+// (review P2-3): the stop's qty may not exceed the qty NT8 shows held on the
+// stop's side for that instrument — a needed stop (qty ≤ held) always passes.
+// The AddOn re-checks the same rule and also counts the stops already working.
+func (t *TCPTrader) exitAccountOK(name, what, symbol, side string, qty int) error {
 	if t.isAccountTradeable(name) {
 		return nil
 	}
@@ -212,7 +224,38 @@ func (t *TCPTrader) exitAccountOK(name, what string) error {
 	if !havePos || !open {
 		return fmt.Errorf("ninjatrader/tcp: refusing %s — REAL account %q shows flat (or no positions frame): a standalone stop on a flat real account could open a position [guard=real_account]", what, name)
 	}
+	held := realHeldQty(positions, symbol, side)
+	if held <= 0 || qty > held {
+		return fmt.Errorf("ninjatrader/tcp: refusing %s — REAL account %q holds %d %s %s; a stop for %d would exceed it (reduce-only: a stop larger than the position opens the other side) [guard=real_account]",
+			what, name, held, rootSymbol(symbol), strings.ToLower(side), qty)
+	}
 	return nil
+}
+
+// realHeldQty is the qty NT8 shows held on `side` for the instrument root of
+// `symbol` (case-insensitive; "MNQ 12-26" and "MNQ" are one root).
+func realHeldQty(positions []ntwire.OpenPosition, symbol, side string) int {
+	want, wantSide := rootSymbol(symbol), strings.ToLower(strings.TrimSpace(side))
+	n := 0
+	for _, p := range positions {
+		if rootSymbol(p.Symbol) != want || strings.ToLower(strings.TrimSpace(p.Side)) != wantSide {
+			continue
+		}
+		q := p.Quantity
+		if q < 0 {
+			q = -q
+		}
+		n += q
+	}
+	return n
+}
+
+func rootSymbol(s string) string {
+	f := strings.Fields(strings.ToUpper(s))
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
 }
 
 // RealAccountFlatForUpdate reports a confirmed real account of THIS trader
@@ -220,7 +263,12 @@ func (t *TCPTrader) exitAccountOK(name, what string) error {
 // installation gate's sim_accounts leg accepts. READ-ONLY; never an order path.
 // traderID is the owning AutoTrader's id (the gate's own key; the TCPTrader
 // learns its id only at StartCloseSync).
-func (t *TCPTrader) RealAccountFlatForUpdate(name, traderID string) (bool, string) {
+//
+// Both halves need FRESH evidence (review P2-4): the positions frame and the
+// order book must each have been RECEIVED within maxAge (the caller passes
+// the ≤ 2 × order-snapshot-interval book law, trader.SnapshotMaxAge). A
+// missing or stale one is NOT flat — fail closed, never "nothing seen = flat".
+func (t *TCPTrader) RealAccountFlatForUpdate(name, traderID string, maxAge time.Duration) (bool, string) {
 	if t == nil || t.server == nil {
 		return false, "no server"
 	}
@@ -229,19 +277,46 @@ func (t *TCPTrader) RealAccountFlatForUpdate(name, traderID string) (bool, strin
 	if !ok || name != bound || traderID == "" || auth.TraderID != traderID {
 		return false, "not a confirmed real account of this trader"
 	}
-	positions, _, _, havePos := t.server.PositionsForExecutionReceipt(name, "")
+	return RealAccountFlatOnBroker(t.server, name, maxAge, time.Now())
+}
+
+// RealAccountFlatOnBroker is the ONE broker-truth "flat with no working
+// orders" check for a real account (Update gate, account picker, release on
+// delete): a positions frame AND an order book for the account, each received
+// within maxAge of now; no non-zero position; no working order. Missing or
+// stale evidence is NOT flat.
+func RealAccountFlatOnBroker(srv *ntwire.TCPServer, name string, maxAge time.Duration, now time.Time) (bool, string) {
+	if srv == nil {
+		return false, "no server"
+	}
+	positions, received, _, havePos := srv.PositionsForExecutionReceipt(name, "")
 	if !havePos {
-		return false, "no positions frame"
+		return false, "no positions frame from NT8 for " + name + " — flat is unproven"
+	}
+	if received.IsZero() || now.Sub(received) > maxAge {
+		return false, fmt.Sprintf("the positions frame for %s is not fresh (%s old, need ≤ %s) — flat is unproven", name, ageText(received, now), maxAge)
 	}
 	for _, p := range positions {
 		if p.Quantity != 0 {
-			return false, fmt.Sprintf("holds %s %s %d", p.Symbol, p.Side, p.Quantity)
+			return false, fmt.Sprintf("%s holds %s %s %d", name, p.Symbol, p.Side, p.Quantity)
 		}
 	}
-	if snap, ok := t.server.OrderSnapshots().Latest(name); ok {
-		if n := len(snap.WorkingOrders()); n > 0 {
-			return false, fmt.Sprintf("%d working order(s)", n)
-		}
+	snap, snapAt, haveSnap := srv.OrderSnapshots().LatestReceived(name)
+	if !haveSnap {
+		return false, "no order book from NT8 for " + name + " — no working orders is unproven"
+	}
+	if snapAt.IsZero() || now.Sub(snapAt) > maxAge {
+		return false, fmt.Sprintf("the order book for %s is not fresh (%s old, need ≤ %s) — no working orders is unproven", name, ageText(snapAt, now), maxAge)
+	}
+	if n := len(snap.WorkingOrders()); n > 0 {
+		return false, fmt.Sprintf("%s has %d working order(s)", name, n)
 	}
 	return true, "confirmed real account, flat"
+}
+
+func ageText(at, now time.Time) string {
+	if at.IsZero() {
+		return "never"
+	}
+	return now.Sub(at).Round(time.Second).String()
 }

@@ -648,7 +648,7 @@ func (s *Server) realAccountFlat(name string) bool {
 			continue
 		}
 		if nt, ok := at.GetUnderlyingTrader().(*ntTrader.TCPTrader); ok && nt.BoundAccount() == name {
-			if ok, _ := nt.RealAccountFlatForUpdate(name, id); ok {
+			if ok, _ := nt.RealAccountFlatForUpdate(name, id, trader.SnapshotMaxAge()); ok {
 				return true
 			}
 		}

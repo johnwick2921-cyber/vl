@@ -27,6 +27,16 @@ func TestInstallationGateSimAccountsAcceptsConfirmedFlatRealAccount(t *testing.T
 	mustFail(t, f.run(), "sim_accounts", "holds MNQ long 1")
 
 	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now())
+	// P2-4 (review 2026-11-29): flat needs a FRESH order book too — none
+	// received yet is NOT flat; a stale one is NOT flat; a working order on
+	// the flat position is NOT flat.
+	mustFail(t, f.run(), "sim_accounts", "order book")
+	f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{}}, time.Now().Add(-10*time.Minute))
+	mustFail(t, f.run(), "sim_accounts", "order book")
+	f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{
+		{OrderID: "o1", Symbol: "MNQ", Name: "s1", Action: "buy", Type: "limit", LimitPrice: 29000, Quantity: 1, State: "Working"}}}, time.Now())
+	mustFail(t, f.run(), "sim_accounts", "working order")
+	f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{}}, time.Now())
 	l, ok := legOf(f.run(), "sim_accounts")
 	if !ok || !l.Pass || !strings.Contains(l.Detail, "confirmed REAL account") {
 		t.Fatalf("a confirmed flat real account must pass, named: %+v", l)

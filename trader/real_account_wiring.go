@@ -8,6 +8,7 @@ package trader
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,10 +29,13 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 	nt.SetRealEntryPolicy(func(qty float64) error {
 		var bal ntwire.AccountBalancePayload
 		have := false
+		var balAge time.Duration
 		if srv := nt.GetServer(); srv != nil {
-			bal, have = srv.AccountStateFor(nt.BoundAccount())
+			var received time.Time
+			bal, received, have = srv.AccountStateReceivedFor(nt.BoundAccount())
+			balAge = realBalanceAge(received, time.Now())
 		}
-		return realEntryPolicyCheck(at.config.StrategyConfig, at.mentorEnabled(), at.pepEnabled(), bal, have, qty)
+		return realEntryPolicyCheck(at.config.StrategyConfig, at.mentorEnabled(), at.pepEnabled(), bal, have, balAge, qty)
 	})
 	nt.SetRealRefusalSink(func(account, what, reason string) {
 		day := time.Now().In(kernel.CTLocation()).Format("2006-01-02")
@@ -42,24 +46,134 @@ func wireRealAccount(at *AutoTrader, nt *ntTrader.TCPTrader) {
 	if at.store == nil {
 		return
 	}
-	row, err := at.store.RealAccountAuth().Get(at.id)
+	get := func() (*store.RealAccountAuth, error) { return at.store.RealAccountAuth().Get(at.id) }
+	row, err := get()
 	if err != nil {
-		at.logErrorf("🔴 real account: cannot read the stored confirmation (%v) — this trader stays SIM-only", err)
+		// Review P3-6: never strand an open real position without exit rights
+		// because one store read failed. Retry in the background; meanwhile a
+		// bound NON-SIM account that NT8 shows holding a position is seeded
+		// EXITS-ONLY so the rescue protective stop still passes the gate.
+		at.logErrorf("🔴 real account: cannot read the stored confirmation (%v) — retrying; entries stay off until it is read", err)
+		go realAccountBootRecover(nt.GetServer(), at.id, nt.BoundAccount(), get,
+			realBootRecoverTries, realBootRecoverWait, at.logInfof,
+			func(title, body string) {
+				at.emitAlert("P0", alertKindRealOff, at.id+"|boot-recover|"+time.Now().UTC().Format(time.RFC3339Nano), title, body)
+			})
 		return
 	}
 	applyRealAccountRow(nt.GetServer(), at.id, nt.BoundAccount(), row, at.logInfof)
 }
 
-// realRefusalKey is the stable part of a refusal reason (the text before the
-// first number or parenthesis), so one kind of refusal is pushed once per CT
-// day even when its numbers (a frame age, a size) change every cycle. A P0 is
-// exempt from the push budgets, so the dedupe key is the only brake.
-func realRefusalKey(reason string) string {
-	cut := len(reason)
-	if i := strings.IndexAny(reason, "0123456789("); i >= 0 {
-		cut = i
+// Boot recovery cadence for a failed real-account store read (review P3-6):
+// 40 reads 15 s apart (10 min) — long enough for the AddOn to connect and
+// stream the account's positions.
+const (
+	realBootRecoverTries = 40
+	realBootRecoverWait  = 15 * time.Second
+)
+
+// realAccountBootRecover retries the stored real-account read. Each failed
+// read checks whether the trader's bound account is a NON-SIM account that NT8
+// shows holding a position; the first time it is, that account is seeded
+// EXITS-ONLY (entries=false — never an entry right) and the owner is told, so
+// a protective stop for the open position passes the gate. A successful read
+// applies the stored row (applyRealAccountRow) and ends the loop.
+func realAccountBootRecover(srv *ntwire.TCPServer, traderID, bound string, get func() (*store.RealAccountAuth, error),
+	tries int, wait time.Duration, logf func(string, ...any), alert func(title, body string)) {
+	if srv == nil || get == nil || tries < 1 {
+		return
 	}
-	return strings.TrimSpace(reason[:cut])
+	seeded := false
+	var lastErr error
+	for i := 0; i < tries; i++ {
+		row, err := get()
+		if err == nil {
+			if row != nil && row.Active() && row.Account == bound {
+				applyRealAccountRow(srv, traderID, bound, row, logf)
+			} else if seeded {
+				logf("💵 real account: store read back (no active row for %s → %s); the exits-only seed is kept so exits are never blocked", traderID, bound)
+			}
+			return
+		}
+		lastErr = err
+		if !seeded && realBootSeedable(srv, bound) {
+			e := &ntwire.RealAccountAuthEntry{Account: bound, Entries: false, MaxQty: ntTrader.RealMaxContracts()}
+			if serr := srv.SetRealAccountAuthFor(traderID, e); serr != nil {
+				logf("🔴 real account: exits-only seed for %s → %s refused: %v", traderID, bound, serr)
+			} else {
+				seeded = true
+				logf("💵 real account: store unreadable (%v) and NT8 shows %s holding a position — seeded EXITS-ONLY for trader %s (no entries)", err, bound, traderID)
+				if alert != nil {
+					alert(fmt.Sprintf("REAL account %s: store unreadable — exits only", bound),
+						fmt.Sprintf("Trader %s: the real-account confirmation could not be read at boot (%v). NT8 shows %s holding a position, so it is EXITS-ONLY (protective stops and closes work, no new entries) until the store reads back.", traderID, err, bound))
+				}
+			}
+		}
+		if i < tries-1 {
+			time.Sleep(wait)
+		}
+	}
+	logf("🔴 real account: gave up reading the stored confirmation for %s after %d tries (%v) — %s", traderID, tries, lastErr,
+		map[bool]string{true: "the exits-only seed holds", false: "this trader stays SIM-only"}[seeded])
+	if alert != nil && !seeded {
+		alert("REAL account: confirmation unreadable",
+			fmt.Sprintf("Trader %s: the real-account confirmation could not be read after %d tries (%v). It stays SIM-only for real entries; restart the bot once the store is healthy.", traderID, tries, lastErr))
+	}
+}
+
+// realBootSeedable: bound is a NON-SIM account on NT8's live list and its
+// last positions frame (any age) shows a non-zero position.
+func realBootSeedable(srv *ntwire.TCPServer, bound string) bool {
+	if srv == nil || bound == "" {
+		return false
+	}
+	accts, _ := srv.GetAccountsList()
+	nonSim := false
+	for _, a := range accts {
+		if a.Name == bound {
+			nonSim = !a.IsSim
+			break
+		}
+	}
+	if !nonSim {
+		return false
+	}
+	positions, ok := srv.PositionsFor(bound)
+	if !ok {
+		return false
+	}
+	for _, p := range positions {
+		if p.Quantity != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// realRefusalNumber matches a number with any unit letters glued to it ("2",
+// "0.5", "-150.00", "12s", "1m15s", "LTE1"'s trailing "1").
+var realRefusalNumber = regexp.MustCompile(`[0-9][0-9.a-zµ]*`)
+
+// realRefusalKey is the refusal reason with every number replaced by "#", so
+// one DISTINCT reason is pushed once per CT day even when its numbers (a frame
+// age, a size) change every cycle, while two different reasons never share a
+// key (review P3-3: the old key cut at the first digit, so every "qty …"
+// reason was one key). A P0 is exempt from the push budgets, so the dedupe
+// key is the only brake.
+func realRefusalKey(reason string) string {
+	return strings.TrimSpace(realRefusalNumber.ReplaceAllString(reason, "#"))
+}
+
+// realBalanceFreshFor is how old the broker balance frame may be when a real
+// entry is judged (the AddOn polls every account's balance each 30 s
+// heartbeat) — the positions frame's window.
+const realBalanceFreshFor = 75 * time.Second
+
+func realBalanceAge(received, now time.Time) time.Duration {
+	if received.IsZero() {
+		return time.Duration(1<<62 - 1) // never received a time: not fresh
+	}
+	return now.Sub(received)
 }
 
 // applyRealAccountRow puts one stored row into the server's set. Only an active
@@ -85,7 +199,7 @@ func applyRealAccountRow(srv *ntwire.TCPServer, traderID, bound string, row *sto
 // (owner decision 2, 2026-11-29; guardrails + broker truth folded from the v2
 // safety review). Every leg is EXPLICIT: an unset value, a default or an env
 // fallback never counts. Over the cap is refused, never resized.
-func realEntryPolicyCheck(cfg *store.StrategyConfig, mentor, pep bool, bal ntwire.AccountBalancePayload, haveBal bool, qty float64) error {
+func realEntryPolicyCheck(cfg *store.StrategyConfig, mentor, pep bool, bal ntwire.AccountBalancePayload, haveBal bool, balAge time.Duration, qty float64) error {
 	if cfg == nil {
 		return fmt.Errorf("no strategy config — real entries need explicit limits")
 	}
@@ -121,11 +235,21 @@ func realEntryPolicyCheck(cfg *store.StrategyConfig, mentor, pep bool, bal ntwir
 	if !haveBal {
 		return fmt.Errorf("no broker balance frame for the real account — the broker-truth loss check cannot run")
 	}
+	if balAge > realBalanceFreshFor || balAge < 0 {
+		return fmt.Errorf("the broker balance frame is not fresh (%s old, need ≤ %s) — the broker-truth loss check cannot run", balAgeText(balAge), realBalanceFreshFor)
+	}
 	if pnl := bal.RealizedPnL + bal.UnrealizedPnL; pnl <= -rc.DailyLossLimitUSD {
 		return fmt.Errorf("broker truth: account P&L %.2f (realized %.2f + open %.2f) is at or past -daily_loss_limit_usd %.2f",
 			pnl, bal.RealizedPnL, bal.UnrealizedPnL, rc.DailyLossLimitUSD)
 	}
 	return nil
+}
+
+func balAgeText(d time.Duration) string {
+	if d >= time.Duration(1<<62-1) {
+		return "never"
+	}
+	return d.Round(time.Second).String()
 }
 
 // NotifyRealAccount is the API's owner notice for a real-account change

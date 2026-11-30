@@ -42,6 +42,11 @@ func newRealSelectFixture(t *testing.T) *realSelectFixture {
 	srv.SeedPositionsForTestAt("Sim101", []ntwire.OpenPosition{}, time.Now())
 	srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now())
 	srv.SeedPositionsForTestAt("LTE2", []ntwire.OpenPosition{}, time.Now())
+	// P2-4: flat needs a fresh order book too (the AddOn streams one per
+	// account every 30 s).
+	for _, a := range []string{"Sim101", "LTE1", "LTE2"} {
+		srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: a, Orders: []ntwire.NT8Order{}}, time.Now())
+	}
 	tcpT := ntTrader.NewTCPTrader(srv, "MNQ", "Sim101")
 	at := trader.NewAutoTraderOnBrokerForTest("t1", "ninjatrader", tcpT, false) // stopped
 	tm := manager.NewTraderManager()
@@ -135,6 +140,21 @@ func TestSelectRealAccountRefusals(t *testing.T) {
 		{"old account not flat", func(t *testing.T, f *realSelectFixture) {
 			f.srv.SeedPositionsForTestAt("Sim101", []ntwire.OpenPosition{{Symbol: "MNQ", Side: "short", Quantity: -1}}, time.Now())
 		}, http.StatusConflict, "flat"},
+		// P2-4 (review 2026-11-29): missing / stale evidence is NOT flat, and a
+		// working order on a flat position is NOT flat (reviewer R10).
+		{"new account has a working order on a flat position (R10)", func(t *testing.T, f *realSelectFixture) {
+			f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{
+				{OrderID: "o1", Symbol: "MNQ", Name: "s1", Action: "buy", Type: "limit", LimitPrice: 29000, Quantity: 1, State: "Working"}}}, time.Now())
+		}, http.StatusConflict, "working order"},
+		{"new account positions frame stale", func(t *testing.T, f *realSelectFixture) {
+			f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now().Add(-10*time.Minute))
+		}, http.StatusConflict, "not fresh"},
+		{"new account order book stale", func(t *testing.T, f *realSelectFixture) {
+			f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{}}, time.Now().Add(-10*time.Minute))
+		}, http.StatusConflict, "not fresh"},
+		{"old account order book stale", func(t *testing.T, f *realSelectFixture) {
+			f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "Sim101", Orders: []ntwire.NT8Order{}}, time.Now().Add(-10*time.Minute))
+		}, http.StatusConflict, "not fresh"},
 		{"another real account already confirmed in the bot", func(t *testing.T, f *realSelectFixture) {
 			_ = f.st.RealAccountAuth().Confirm("t9", "LTE2", "LTE2")
 		}, http.StatusConflict, "one real account"},
@@ -216,5 +236,86 @@ func TestStopRealEntries(t *testing.T) {
 	}
 	if f.bound(t) != "LTE1" {
 		t.Fatal("stop must not change the binding")
+	}
+}
+
+// No order book at all for the new account: NOT flat (fail closed).
+func TestSelectRealAccountRefusedWithoutAnOrderBook(t *testing.T) {
+	f := newRealSelectFixture(t)
+	srv := ntwire.NewTCPServer(nil)
+	srv.SetAccountsList([]ntwire.AccountInfo{{Name: "Sim101", IsSim: true}, {Name: "LTE1", IsSim: false}}, "Sim101")
+	srv.SeedPositionsForTestAt("Sim101", []ntwire.OpenPosition{}, time.Now())
+	srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now())
+	srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "Sim101", Orders: []ntwire.NT8Order{}}, time.Now())
+	if ok, why := accountFlatOnBroker(srv, "LTE1"); ok || !strings.Contains(why, "no order book") {
+		t.Fatalf("no order book must read NOT flat, got %v %q", ok, why)
+	}
+	if ok, why := accountFlatOnBroker(srv, "Sim101"); !ok {
+		t.Fatalf("fresh flat + fresh empty book must read flat: %q", why)
+	}
+	_ = f
+}
+
+// P3-5 (review 2026-11-29): "Stop real entries" applies the in-memory stop
+// FIRST, then the DB write; a failed DB write is an error the owner hears
+// about (500 + log + P0), and entries are NEVER re-enabled by it.
+func TestStopRealEntriesAppliesInMemoryFirstAndReportsDBFailure(t *testing.T) {
+	f := newRealSelectFixture(t)
+	if w := f.post(t, "/api/account/select?trader_id=t1", `{"account":"LTE1","confirm_real_account":"LTE1"}`); w.Code != http.StatusOK {
+		t.Fatalf("confirm: %d %s", w.Code, w.Body.String())
+	}
+	if e, ok := f.srv.RealAccountAuthFor("LTE1"); !ok || !e.Entries {
+		t.Fatalf("fixture: entries must be on, got %+v ok=%v", e, ok)
+	}
+	_ = f.st.Close() // every DB read/write now fails
+	w := f.post(t, "/api/account/real/stop?trader_id=t1", ``)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("a failed DB write must be reported, got %d %s", w.Code, w.Body.String())
+	}
+	e, ok := f.srv.RealAccountAuthFor("LTE1")
+	if !ok || e.Entries {
+		t.Fatalf("the in-memory stop must hold even when the DB write fails (exits kept, entries off), got %+v ok=%v", e, ok)
+	}
+}
+
+func (f *realSelectFixture) del(t *testing.T, id string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("user_id", "u")
+	c.Params = gin.Params{{Key: "id", Value: id}}
+	c.Request = httptest.NewRequest(http.MethodDelete, "/api/traders/"+id, nil)
+	f.s.handleDeleteTrader(c)
+	return w
+}
+
+// P3-7 (review 2026-11-29): deleting a trader releases its real-account row
+// (state done, never a DELETE) and the AddOn set — and is refused while the
+// real account is not flat (exits would have no owner).
+func TestDeleteTraderReleasesItsRealAccount(t *testing.T) {
+	f := newRealSelectFixture(t)
+	if w := f.post(t, "/api/account/select?trader_id=t1", `{"account":"LTE1","confirm_real_account":"LTE1"}`); w.Code != http.StatusOK {
+		t.Fatalf("confirm: %d %s", w.Code, w.Body.String())
+	}
+	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{{Symbol: "MNQ", Side: "long", Quantity: 1}}, time.Now())
+	if w := f.del(t, "t1"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "flatten first") {
+		t.Fatalf("delete while the real account holds a position → %d %s, want 409 flatten first", w.Code, w.Body.String())
+	}
+	if row, _ := f.st.Trader().GetByID("t1"); row == nil {
+		t.Fatal("a refused delete must keep the trader")
+	}
+	if r, _ := f.st.RealAccountAuth().Get("t1"); r == nil || !r.Active() {
+		t.Fatalf("a refused delete must keep the real row active, got %+v", r)
+	}
+	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now())
+	if w := f.del(t, "t1"); w.Code != http.StatusOK {
+		t.Fatalf("flat → delete goes through, got %d %s", w.Code, w.Body.String())
+	}
+	r, _ := f.st.RealAccountAuth().Get("t1")
+	if r == nil || r.State != store.RealAccountDone {
+		t.Fatalf("the real row must be released (done, kept), got %+v", r)
+	}
+	if _, ok := f.srv.RealAccountAuthFor("LTE1"); ok {
+		t.Fatal("the AddOn set must be revoked")
 	}
 }

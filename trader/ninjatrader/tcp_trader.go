@@ -1789,7 +1789,7 @@ func (t *TCPTrader) PlaceProtectiveStopIf(symbol, positionSide string, quantity 
 	// REAL ACCOUNT (2026-11-29): exitAccountOK — SIM as before, or this
 	// trader's confirmed real account while NT8 shows it NOT flat. The kill
 	// switch and the limits never block an exit.
-	if err := t.exitAccountOK(tradeAcct, "protective-stop "+positionSide+" on "+symbol); err != nil {
+	if err := t.exitAccountOK(tradeAcct, "protective-stop "+positionSide+" on "+symbol, symbol, positionSide, quantity); err != nil {
 		return err
 	}
 	if quantity <= 0 || stopPrice <= 0 {

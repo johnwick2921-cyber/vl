@@ -588,7 +588,7 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 					// accepts is this trader's owner-confirmed real account while
 					// NT8 shows it flat with no working orders. The SIM-only
 					// predicate itself is not widened.
-					if ok, why := nt.RealAccountFlatForUpdate(name, id); ok {
+					if ok, why := nt.RealAccountFlatForUpdate(name, id, snapshotMaxAge()); ok {
 						realFlat++
 						continue
 					} else if _, confirmed := nt.GetServer().RealAccountAuthFor(name); confirmed {
@@ -621,8 +621,8 @@ func InstallationGateStatus(loaded map[string]*AutoTrader, st *store.Store) (g I
 				continue
 			}
 			if !nt.AccountTradeableFromList([]ntwire.AccountInfo{{Name: acct.Name, IsSim: acct.IsSim}}, name) {
-				if ok, _ := nt.RealAccountFlatForUpdate(name, id); ok && !acct.IsSim {
-					realFlat++ // REAL ACCOUNT (2026-11-29): confirmed + last known flat
+				if ok, _ := nt.RealAccountFlatForUpdate(name, id, snapshotMaxAge()); ok && !acct.IsSim {
+					realFlat++ // REAL ACCOUNT (2026-11-29): confirmed + FRESH flat books (review P2-4)
 					continue
 				}
 				bad = append(bad, fmt.Sprintf("%s: bound account %s is not SIM (last seen %s)", id, name, store.LastSeenCT(acct.ReceivedAtMs)))

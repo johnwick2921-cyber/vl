@@ -667,12 +667,20 @@ func (s *Server) handleDeleteTrader(c *gin.Context) {
 	userID := c.GetString("user_id")
 	traderID := c.Param("id")
 
+	// REAL ACCOUNT (review P3-7, 2026-11-29): a trader holding a real account
+	// is deleted only while that account is provably flat (read-only check).
+	if !s.releaseRealAccountForDelete(c, traderID, true) {
+		return
+	}
+
 	// Delete from database
 	err := s.store.Trader().Delete(userID, traderID)
 	if err != nil {
 		SafeInternalError(c, "Failed to delete trader", err)
 		return
 	}
+	// ...and its real-account row is released (done) with the AddOn set.
+	s.releaseRealAccountForDelete(c, traderID, false)
 
 	// If trader is running, stop it first
 	if trader, err := s.traderManager.GetTrader(traderID); err == nil {

@@ -72,7 +72,53 @@ func (at *AutoTrader) withdrawDueReason(now time.Time) string {
 	if _, halted := at.consecutiveLossHaltedAt(now); halted {
 		return "consecutive_loss"
 	}
+	// REAL ACCOUNT (review P2-2, 2026-11-29): this trader's bound account is in
+	// the real-account set with entries OFF (Stop real entries, a refused
+	// switch to SIM, the kill switch off at boot) — a resting real ENTRY could
+	// still fill, so it is withdrawn. Entries only, like every reason here.
+	if r := at.realExitsOnlyWithdrawReason(); r != "" {
+		return r
+	}
 	return ""
+}
+
+// realExitsOnlyWithdrawReason is "real_account_exits_only <account>" while
+// THIS trader's bound account is in the server's real-account set for THIS
+// trader with entries off; "" otherwise.
+func (at *AutoTrader) realExitsOnlyWithdrawReason() string {
+	nt := at.armedTrader()
+	if nt == nil {
+		return ""
+	}
+	srv := nt.GetServer()
+	bound := nt.BoundAccount()
+	if srv == nil || bound == "" {
+		return ""
+	}
+	e, ok := srv.RealAccountAuthFor(bound)
+	if !ok || e.TraderID != at.id || e.Entries {
+		return ""
+	}
+	return "real_account_exits_only " + bound
+}
+
+// WithdrawRealAccountEntriesNow is the API's immediate withdraw on "Stop real
+// entries" / a refused switch to SIM (review P2-2): the same entry-only cancel
+// the beat sends, at once instead of on the next beat. Returns how many
+// cancels it asked; 0 when this trader's real account still has entries on.
+func (at *AutoTrader) WithdrawRealAccountEntriesNow(now time.Time) int {
+	if at == nil || at.store == nil {
+		return 0
+	}
+	why := at.realExitsOnlyWithdrawReason()
+	if why == "" {
+		return 0
+	}
+	n := at.withdrawRestingEntriesWhere(at.store.ArmedOrders(), why, now, nil)
+	if n > 0 {
+		at.logWarnf("🧹 withdraw (%s): %d resting entry order(s) sent a cancel — each stays cancel_pending until the broker confirms", why, n)
+	}
+	return n
 }
 
 // withdrawEntriesIfDue is the monitorTick hook.

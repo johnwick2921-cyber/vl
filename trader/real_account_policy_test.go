@@ -61,7 +61,7 @@ func TestRealEntryPolicyTable(t *testing.T) {
 			if have {
 				bal = *c.bal
 			}
-			err := realEntryPolicyCheck(cfg, c.mentor, c.pep, bal, have, c.qty)
+			err := realEntryPolicyCheck(cfg, c.mentor, c.pep, bal, have, 0, c.qty)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("want allowed, got %v", err)
@@ -180,7 +180,7 @@ func TestRealAccountsBootLine(t *testing.T) {
 func TestRealRefusalKeyIgnoresNumbers(t *testing.T) {
 	a := realRefusalKey("the positions frame is not fresh (12s old, need ≤ 1m15s)")
 	b := realRefusalKey("the positions frame is not fresh (80s old, need ≤ 1m15s)")
-	if a != b || a != "the positions frame is not fresh" {
+	if a != b || !strings.HasPrefix(a, "the positions frame is not fresh") {
 		t.Fatalf("keys %q / %q", a, b)
 	}
 	if realRefusalKey("exits only — new entries are stopped for this real account") == realRefusalKey("real accounts are switched off (VL_REAL_ACCOUNTS is not \"on\")") {

@@ -85,7 +85,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   one owner-confirmed REAL account may be entered (second wall: stop
         //   present, qty <= max_qty, account flat) and is always exitable; streams
         //   include it. Go gates real entries on this build (MinAddonBuildRealAccount).
-        private const string  VL_BUILD_ID             = "2026-11-29-r";
+        // 2026-11-29-s (real account, review round 2): the real set's seq floor
+        //   resets on each new connection (a restarted bot is accepted); losing
+        //   the entry right cancels that account's RESTING entries; the real
+        //   protective stop is reduce-only by qty (held + working stops).
+        private const string  VL_BUILD_ID             = "2026-11-29-s";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or
@@ -358,12 +362,87 @@ namespace NinjaTrader.NinjaScript.AddOns
             foreach (var n in acked) names.Add(n);
             LogInfo("VLTraderTCPClient: real_account_auth seq=" + seq + " accounts=[" + string.Join(",", acked)
                     + "] held=[" + string.Join(",", realAuth.Names()) + "]");
+            // REAL ACCOUNT (review P2-2) — an account that lost its entry right
+            // (Stop, exits_only, revoke) must not keep a RESTING entry that could
+            // fill after Stop: cancel it now. Entries only — brackets, stops and
+            // targets are never touched (exits are never blocked).
+            CancelRestingRealEntriesWithoutEntryRight();
             WriteEnvelope("real_account_auth_ack", new Dictionary<string, object> { ["seq"] = seq, ["accounts"] = names });
             // The bot must SEE an authorised account: position updates, then
             // fresh positions + balance snapshots for every streamed account.
             SubscribePositionUpdatesAllSim();
             SendAllOpenPositions();
             SendAllAccountBalances();
+        }
+
+        // REAL ACCOUNT (review P2-2, 2026-11-29) — cancel every RESTING entry
+        // (workingEntries: armed limit / stop entries) on a non-SIM account that
+        // no longer has the entry right. ENTRIES ONLY: the bracket bookkeeping is
+        // not touched, so an entry that fills while the cancel is in flight
+        // still gets its protective bracket on fill. The cancel's order_update
+        // (Cancelled) reaches the bot through the normal OnOrderUpdate path.
+        private void CancelRestingRealEntriesWithoutEntryRight()
+        {
+            var toCancel = new List<KeyValuePair<string, Order>>();
+            lock (signalMapLock)
+            {
+                foreach (var kv in workingEntries)
+                {
+                    Order o = kv.Value;
+                    if (o == null) continue;
+                    Account oa = null;
+                    try { oa = o.Account; } catch { }
+                    if (oa == null) continue;
+                    if (!realAuth.ShouldCancelRestingEntry(oa.Name, IsSimAccount(oa))) continue;
+                    try { if (IsTerminalOrderState(o.OrderState)) continue; } catch { }
+                    toCancel.Add(kv);
+                }
+                foreach (var kv in toCancel) workingEntries.Remove(kv.Key);
+            }
+            foreach (var kv in toCancel)
+            {
+                string an = "";
+                try
+                {
+                    an = kv.Value.Account.Name;
+                    kv.Value.Account.Cancel(new[] { kv.Value });
+                    LogWarn("VLTraderTCPClient: REAL account '" + an + "' lost its entry right — cancelled RESTING entry "
+                            + kv.Key + " (entries only; brackets/stops untouched)");
+                }
+                catch (Exception ex)
+                {
+                    LogWarn("VLTraderTCPClient: cancel of RESTING real entry " + kv.Key + " on '" + an + "' FAILED: " + ex.Message);
+                }
+            }
+        }
+
+        // WorkingStopExitQty — the qty of the STOP orders already working on
+        // account a for this instrument on the exit side (Sell for a long,
+        // BuyToCover/Buy for a short): the protection that already covers the
+        // position. Targets (limits) are not counted, so a missing stop next
+        // to a resting target is still placed. Read-only.
+        private int WorkingStopExitQty(Account a, Instrument instrument, OrderAction exitSide)
+        {
+            int n = 0;
+            if (a == null || instrument == null) return 0;
+            string want = instrument.FullName;
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                {
+                    if (o == null || o.Instrument == null) continue;
+                    if (IsTerminalOrderState(o.OrderState)) continue;
+                    if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit) continue;
+                    if (!string.Equals(o.Instrument.FullName, want, StringComparison.OrdinalIgnoreCase)) continue;
+                    bool exitSideMatch = exitSide == OrderAction.Sell
+                        ? (o.OrderAction == OrderAction.Sell)
+                        : (o.OrderAction == OrderAction.BuyToCover || o.OrderAction == OrderAction.Buy);
+                    if (!exitSideMatch) continue;
+                    int left = o.Quantity - o.Filled;
+                    if (left > 0) n += left;
+                }
+            }
+            return n;
         }
 
         // Plan 4.4 Stage 1 — multi-timeframe BarsRequest subscriptions. Owns
@@ -801,6 +880,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // told it. Go re-sends it at accept while held.
                     maintenanceHeld = false;
                     maintenanceJobId = "";
+                    // REAL ACCOUNT (review P2-1, 2026-11-29) — a new connection may
+                    // be a RESTARTED bot with its own (lower) seq: reset ONLY the
+                    // real set's seq floor so its first real_account_auth (incl. a
+                    // Stop) is accepted. The map is kept: retained exit rights
+                    // survive until the bot's set replaces it.
+                    realAuth.ResetSeqFloor();
 
                     // P5.2 — hello MUST be the FIRST frame so the Go server
                     // can version-check before any data. On a mismatch the
@@ -2878,18 +2963,24 @@ namespace NinjaTrader.NinjaScript.AddOns
                     SendAck("place_protective_stop_error");
                     return;
                 }
-                // REAL ACCOUNT (2026-11-29) — reduce-only: on a real account a
-                // standalone stop is placed only against a position NT8 shows on
-                // the same side, so it can never open one.
+                // REAL ACCOUNT (2026-11-29; qty rule review P2-3) — reduce-only:
+                // on a real account a standalone stop is placed only against a
+                // position NT8 shows on the same side, for no more than the held
+                // qty, and not on top of stops that already cover it — so it can
+                // never open a position.
                 if (!IsSimAccount(ba))
                 {
                     MarketPosition rmp; int rq;
                     bool known = TryAccountPosition(ba, instrument, out rmp, out rq);
-                    bool sameSide = (side == "LONG" && rmp == MarketPosition.Long) || (side == "SHORT" && rmp == MarketPosition.Short);
-                    if (!known || rq == 0 || !sameSide)
+                    bool sameSide = known && ((side == "LONG" && rmp == MarketPosition.Long) || (side == "SHORT" && rmp == MarketPosition.Short));
+                    OrderAction exitSide = (side == "LONG") ? OrderAction.Sell : OrderAction.BuyToCover;
+                    int working = WorkingStopExitQty(ba, instrument, exitSide);
+                    string refuse = VLRealAccountAuth.CheckProtectiveStop(qty, known ? Math.Abs(rq) : 0, sameSide, working);
+                    if (refuse != null)
                     {
                         LogWarn("VLTraderTCPClient: place_protective_stop HARD-REFUSED for " + signalId
-                                + " — REAL account holds no position on the " + side + " side (reduce-only)");
+                                + " — " + refuse + " (side=" + side + " held=" + (known ? Math.Abs(rq) : 0)
+                                + " working_stops=" + working + ")");
                         SendAck("place_protective_stop_error");
                         return;
                     }

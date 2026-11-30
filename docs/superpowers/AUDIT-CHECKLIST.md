@@ -10813,3 +10813,21 @@ Reference: trader/veto_snapshot.go (armVetoSnapshot / lazyArmVetoSnapshot), trad
 - **Same kind (AddOn):** the AddOn's ACTIVE-account guard (~`HandleSignal` `IsSimAccount(account)`) and `account_select` stay SIM-only; only the NAMED target may be the real account, so a real order is never inferred from shared state.
 - **Known limits:** no real order has been sent by any test; real-broker partial fills, rejects, slippage and the fee/P&L fields of a non-SIM account are unproven. The broker-truth loss check refuses entries only (it does not trip the daily-loss latch or flatten).
 - **Reference:** `trader/ninjatrader/real_account_gate.go`, `provider/ninjatrader/real_account_auth.go`, `trader/real_account_wiring.go`, `api/handler_real_account.go`, `store/real_account_auth.go`, `ninjascript/VLRealAccountAuth.cs`, `ninjascript/vltrader_tcp_PROTOCOL.md` "Real account".
+
+## CLASS NN (assigned at merge) — a revocation that gates only NEW sends leaves orders that are ALREADY RESTING live (feat/real-account-select-1128 review round 2, 2026-11-29)
+
+- **Symptom (review, not shipped):** "Stop real entries" / a refused switch to SIM / the kill switch off at boot moved the real account to exits-only, but an armed limit or stop entry already working at NT8 stayed working and could fill after Stop.
+- **Fix rule:** a state change that removes an entry right also withdraws the resting entries it covered — entries only, never a stop, target or bracket leg. Go: `withdrawDueReason` → `real_account_exits_only <account>` (beat) + `WithdrawRealAccountEntriesNow` (API, immediate). AddOn: `CancelRestingRealEntriesWithoutEntryRight` on every set change.
+- **Pin:** `TestWithdrawOnRealAccountExitsOnly`, `TestWithdrawRealAccountEntriesNowCancelsAtOnce`, `TestAddonRealAccountCancelsRestingEntriesWhenEntriesOff`, harness `cancel:*`.
+
+## CLASS NN (assigned at merge) — a sequence floor outlives the peer PROCESS that set it (review round 2, 2026-11-29)
+
+- **Symptom (review, not shipped):** the AddOn refused any `real_account_auth` with a seq below the one it held; Go's seq restarted at 0 per process, so after a BOT restart with NT8 still running every set — including a Stop — was ignored. Seq 0 itself was also sent (and refused) on every connect with nothing confirmed.
+- **Fix rule:** a monotonic floor is scoped to the connection that set it (the AddOn resets ONLY the floor on each new connection, keeping the map so retained exit rights survive), and the sender seeds its counter per process from the clock so it never sends 0 and never goes backwards across restarts.
+- **Pin:** `TestRealAccountAuthSeqSeededPerProcessNeverZero`, `TestAddonRealAccountSeqFloorResetPerConnection`, harness `new connection:*`.
+
+## CLASS NN (assigned at merge) — "nothing seen" read as "flat": a missing or stale broker snapshot passed a flat / no-working-orders check (review round 2, 2026-11-29)
+
+- **Symptom (review, not shipped):** `RealAccountFlatForUpdate` and the account picker's `accountFlatOnBroker` skipped the working-order check when no order book had arrived and accepted a positions frame of any age.
+- **Fix rule:** one check, `RealAccountFlatOnBroker`: a positions frame AND an order book, each received within `trader.SnapshotMaxAge()` (2 × the order-snapshot interval); missing or stale = NOT flat. Ack recording holds `connMu` across the "current connection" check (an ack from a previous connection can never count). The broker-truth balance frame must be ≤ 75 s old.
+- **Pin:** `TestRealAccountFlatForUpdateNeedsFreshBooks`, `TestInstallationGateSimAccountsAcceptsConfirmedFlatRealAccount`, `TestSelectRealAccountRefusals` (stale / working-order rows), `TestSelectRealAccountRefusedWithoutAnOrderBook`, `TestRealAccountAuthAckFromPreviousConnectionNeverCounts`, `TestRealEntryPolicyRefusesStaleBalance`.

@@ -251,6 +251,10 @@ type TCPServer struct {
 	// TCPTrader.GetBalance once the first frame arrives.
 	acctMu       sync.RWMutex
 	acctBalances map[string]AccountBalancePayload // per-account snapshots keyed by account name (Issue 2A)
+	// acctBalancesReceived is each balance frame's LOCAL receipt time (real
+	// account 2026-11-29, review P3-8): the broker-truth loss check refuses a
+	// stale one. Guarded by acctMu, written beside acctBalances.
+	acctBalancesReceived map[string]time.Time
 	// Open-position read-back (positions frame) — per-account CURRENT open
 	// positions reported by the C# AddOn. Replaces the fill-only inference so
 	// GetPositions reflects NT8 truth across account switch-back + manual trades.
@@ -858,6 +862,7 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 		barCache:              NewBarCache(0),
 		barIngestCh:           make(chan barIngestMsg, ingestQueueCap()),
 		acctBalances:          make(map[string]AccountBalancePayload),
+		acctBalancesReceived:  make(map[string]time.Time),
 		acctPositionsReceived: make(map[string]time.Time),
 		entryReceipts:         make(map[string]*entryReceiptState),
 		exitReceipts:          make(map[string]*exitReceiptState),
@@ -868,6 +873,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 			BarsBack:   defaultAutoBarsBack,
 		},
 		logger: logger,
+		// Real account (2026-11-29, review P2-1): the seq is seeded PER PROCESS
+		// from the clock, so a restarted bot never sends a lower seq than the
+		// process before it, and the first (possibly empty) set is never seq 0.
+		realAuth: realAuthState{seq: realAuthSeqSeed()},
 	}
 }
 
@@ -907,6 +916,22 @@ func (s *TCPServer) AccountStateFor(account string) (AccountBalancePayload, bool
 	}
 	p, ok := s.acctBalances[account]
 	return p, ok
+}
+
+// AccountStateReceivedFor is AccountStateFor plus the frame's LOCAL receipt
+// time, read under the same lock (real account 2026-11-29, review P3-8). A
+// balance seeded without a time reads the zero time (= not fresh).
+func (s *TCPServer) AccountStateReceivedFor(account string) (AccountBalancePayload, time.Time, bool) {
+	s.acctMu.RLock()
+	defer s.acctMu.RUnlock()
+	if account == "" || s.acctBalances == nil {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	p, ok := s.acctBalances[account]
+	if !ok {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	return p, s.acctBalancesReceived[account], true
 }
 
 // PositionsFor returns the latest open-position snapshot for an account and
@@ -1668,11 +1693,21 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 // SeedAccountBalanceForTest injects a per-account balance snapshot (normally set
 // by account_balance frames). Tests only.
 func (s *TCPServer) SeedAccountBalanceForTest(account string, p AccountBalancePayload) {
+	s.SeedAccountBalanceForTestAt(account, p, time.Now())
+}
+
+// SeedAccountBalanceForTestAt is the seamed twin: the receipt instant is
+// passed IN. Tests only.
+func (s *TCPServer) SeedAccountBalanceForTestAt(account string, p AccountBalancePayload, receivedAt time.Time) {
 	s.acctMu.Lock()
 	if s.acctBalances == nil {
 		s.acctBalances = make(map[string]AccountBalancePayload)
 	}
+	if s.acctBalancesReceived == nil {
+		s.acctBalancesReceived = make(map[string]time.Time)
+	}
 	s.acctBalances[account] = p
+	s.acctBalancesReceived[account] = receivedAt
 	s.acctMu.Unlock()
 }
 
@@ -2752,6 +2787,10 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.acctBalances = make(map[string]AccountBalancePayload)
 			}
 			s.acctBalances[p.Account] = p
+			if s.acctBalancesReceived == nil {
+				s.acctBalancesReceived = make(map[string]time.Time)
+			}
+			s.acctBalancesReceived[p.Account] = time.Now()
 			s.acctMu.Unlock()
 			// Update current account if it changed
 			s.accountsListMu.Lock()

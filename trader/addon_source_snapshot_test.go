@@ -34,6 +34,7 @@ type addonSourceSnapshot struct{ build, sha string }
 var addonSourceSnapshots = []addonSourceSnapshot{
 	{build: "2026-10-22-d", sha: "c8f71a6556634b8803a168d4563d968d867f56ef34547ac9718a5c4f4b266a8c"},
 	{build: "2026-11-29-r", sha: "5fa6aebd101793c204f5c38e7999818d27752bb0c2027f80f2f356a53ccedbf5"}, // real account (2026-11-29)
+	{build: "2026-11-29-s", sha: "1c62d164b393d1b1e95075edcfe070d1063d0bab79e0dc01d116ed509e5e7bf6"}, // real account review round 2: seq floor per connection, resting-entry cancel, qty reduce-only stop
 }
 
 const addonSourceDir = "../ninjascript"

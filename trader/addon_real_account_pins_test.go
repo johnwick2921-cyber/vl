@@ -100,7 +100,7 @@ func TestAddonRealAccountExitGuards(t *testing.T) {
 	mustContain(t, "HandlePlaceProtectiveStop", ps,
 		"!(IsSimAccount(ba) || (resolved != null && realAuth.AllowsExit(ba.Name)))",
 		"|| !IsSessionAccount(ba.Name)",
-		"REAL account holds no position") // reduce-only
+		"VLRealAccountAuth.CheckProtectiveStop(") // reduce-only (side + qty)
 	// Cancels, moves and bracket modifies carry no SIM gate today — exits are
 	// never blocked, so none may gain one.
 	for _, m := range []string{"HandleCancelOrder", "HandleMoveStop", "HandleModifyBracket"} {
@@ -119,4 +119,55 @@ func TestAddonRealAccountStreamsAndSelect(t *testing.T) {
 	if strings.Contains(csMethodBody(t, src, "HandleAccountSelect"), "realAuth") {
 		t.Error("HandleAccountSelect must stay SIM-only")
 	}
+}
+
+// P2-1 (review 2026-11-29): each new TCP connection resets ONLY the real-set
+// seq floor (a restarted bot starts its own seq), BEFORE the hello — so the
+// restarted bot's first real_account_auth (incl. a Stop) is accepted. The map
+// itself is not cleared there (retained exit rights survive).
+func TestAddonRealAccountSeqFloorResetPerConnection(t *testing.T) {
+	loop := csMethodBody(t, realAddonSource(t), "RunConnectionLoop")
+	i := strings.Index(loop, "realAuth.ResetSeqFloor();")
+	if i < 0 {
+		t.Fatal("RunConnectionLoop must call realAuth.ResetSeqFloor() on each new connection")
+	}
+	if h := strings.Index(loop, "SendHello();"); h < 0 || i > h {
+		t.Error("the seq floor must be reset BEFORE the hello (Go sends real_account_auth right after accept)")
+	}
+	if strings.Contains(loop, "realAuth.Replace(") || strings.Contains(loop, "new VLRealAccountAuth(") {
+		t.Error("a new connection must not clear the real set (retained exit rights survive)")
+	}
+}
+
+// P2-2 (review 2026-11-29): when an account loses its entry right (Stop,
+// exits_only, revoke), the AddOn cancels that account's RESTING entries at
+// once — entries only: the bracket bookkeeping is never touched (a fill that
+// races the cancel still gets its protective bracket).
+func TestAddonRealAccountCancelsRestingEntriesWhenEntriesOff(t *testing.T) {
+	src := realAddonSource(t)
+	h := csMethodBody(t, src, "HandleRealAccountAuth")
+	r, c := strings.Index(h, "realAuth.Replace("), strings.Index(h, "CancelRestingRealEntriesWithoutEntryRight()")
+	if c < 0 || r < 0 || c < r {
+		t.Fatal("HandleRealAccountAuth must call CancelRestingRealEntriesWithoutEntryRight() after the set is replaced")
+	}
+	body := csMethodBody(t, src, "CancelRestingRealEntriesWithoutEntryRight")
+	mustContain(t, "CancelRestingRealEntriesWithoutEntryRight", body,
+		"workingEntries", "realAuth.ShouldCancelRestingEntry(", "IsSimAccount(", ".Cancel(new[]")
+	for _, banned := range []string{"placedBrackets", "pendingBrackets", "SlOrder", "TpOrder"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("the resting-entry cancel must not touch %s (exits/brackets are never cancelled)", banned)
+		}
+	}
+}
+
+// P2-3 (review 2026-11-29): the real-account protective stop is reduce-only by
+// QTY too: held qty from NT8, working stop qty on that account/instrument,
+// judged by the pure VLRealAccountAuth.CheckProtectiveStop.
+func TestAddonRealAccountProtectiveStopReduceOnlyQty(t *testing.T) {
+	src := realAddonSource(t)
+	ps := csMethodBody(t, src, "HandlePlaceProtectiveStop")
+	mustContain(t, "HandlePlaceProtectiveStop", ps,
+		"VLRealAccountAuth.CheckProtectiveStop(qty, ", "WorkingStopExitQty(ba, instrument, exitSide")
+	w := csMethodBody(t, src, "WorkingStopExitQty")
+	mustContain(t, "WorkingStopExitQty", w, "OrderType.StopMarket", "OrderType.StopLimit", "IsTerminalOrderState(")
 }

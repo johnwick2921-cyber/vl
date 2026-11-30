@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"vl/config"
 	ntwire "vl/provider/ninjatrader"
 )
 
@@ -17,11 +16,20 @@ type realGateFixture struct {
 	tr  *TCPTrader
 }
 
+// setAllowList states NT_ALLOWED_ACCOUNTS for the real-entry gate through its
+// seam — never config.Init(), which rewrites process globals that other tests'
+// background goroutines read (a -race failure on 288d3cd2c).
 func setAllowList(t *testing.T, v string) {
 	t.Helper()
-	t.Cleanup(config.Init) // runs AFTER t.Setenv restores the env (LIFO)
-	t.Setenv("NT_ALLOWED_ACCOUNTS", v)
-	config.Init()
+	var list []string
+	for _, a := range strings.Split(v, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			list = append(list, a)
+		}
+	}
+	prev := realAllowedAccounts
+	realAllowedAccounts = func() []string { return list }
+	t.Cleanup(func() { realAllowedAccounts = prev })
 }
 
 func newRealGateFixture(t *testing.T) *realGateFixture {
@@ -187,26 +195,26 @@ func TestRealAccountExitGate(t *testing.T) {
 	_ = f.srv.SetRealAccountAuthFor("t1", &ntwire.RealAccountAuthEntry{Account: "LTE1", Entries: false, MaxQty: 1}) // exits only, NOT acked
 	f.srv.SetFarSideBuildForTest("2026-10-22-d")
 	f.tr.SetRealEntryPolicy(nil)
-	if err := f.tr.exitAccountOK("LTE1", "protective stop"); err != nil {
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 1); err != nil {
 		t.Fatalf("an exit must never be blocked by the kill switch / ack / limits: %v", err)
 	}
 	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, time.Now())
-	if err := f.tr.exitAccountOK("LTE1", "protective stop"); err == nil || !strings.Contains(err.Error(), "flat") {
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 1); err == nil || !strings.Contains(err.Error(), "flat") {
 		t.Fatalf("a protective stop on a FLAT real account could open a position — refuse, got %v", err)
 	}
 	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{{Symbol: "MNQ", Quantity: -1, Side: "short"}}, time.Now())
 	f.tr.traderID = "t2"
-	if err := f.tr.exitAccountOK("LTE1", "protective stop"); err == nil {
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 1); err == nil {
 		t.Fatal("another trader's real account must be refused")
 	}
 	f.tr.traderID = "t1"
 	_ = f.srv.SetRealAccountAuthFor("t1", nil)
-	if err := f.tr.exitAccountOK("LTE1", "protective stop"); err == nil {
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 1); err == nil {
 		t.Fatal("an unconfirmed real account must be refused")
 	}
 	// SIM unchanged.
 	f.tr.boundAccount = "Sim101"
-	if err := f.tr.exitAccountOK("Sim101", "protective stop"); err != nil {
+	if err := f.tr.exitAccountOK("Sim101", "protective stop", "MNQ", "long", 1); err != nil {
 		t.Fatalf("SIM protective stop must pass: %v", err)
 	}
 }
@@ -218,10 +226,97 @@ func TestRealMaxContractsDefaultsToOne(t *testing.T) {
 			t.Fatalf("VL_REAL_MAX_CONTRACTS=%q → %d, want %d", v, got, want)
 		}
 	}
-	for v, want := range map[string]bool{"": false, "off": false, "ON": true, "on": true, "1": false, "true": false} {
+	// P3-1 (review 2026-11-29): STRICT — only the exact lowercase word "on"
+	// (surrounding whitespace trimmed) enables real entries. "ON", "On", "1",
+	// "true", "yes" and anything else stay OFF.
+	for v, want := range map[string]bool{"": false, "off": false, "on": true, " on ": true, "on\n": true,
+		"ON": false, "On": false, "oN": false, "1": false, "true": false, "yes": false, "o n": false} {
 		t.Setenv("VL_REAL_ACCOUNTS", v)
 		if got := RealAccountsOn(); got != want {
-			t.Fatalf("VL_REAL_ACCOUNTS=%q → %v, want %v (only the exact word on enables)", v, got, want)
+			t.Fatalf("VL_REAL_ACCOUNTS=%q → %v, want %v (only the exact lowercase word on enables)", v, got, want)
 		}
+	}
+}
+
+// P2-3 (review 2026-11-29): a standalone protective stop on a real account is
+// REDUCE-ONLY in Go too — it needs a position on the SAME side and its qty may
+// not exceed the held qty (a stop larger than the position would open the
+// opposite side when it triggers). A needed stop (qty ≤ held) always passes.
+func TestRealAccountExitGateReduceOnlyQty(t *testing.T) {
+	f := newRealGateFixture(t)
+	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{{Symbol: "MNQ", Quantity: 1, Side: "long"}}, time.Now())
+	t.Setenv("VL_REAL_ACCOUNTS", "off") // never read for an exit
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 1); err != nil {
+		t.Fatalf("a stop for the held qty must pass: %v", err)
+	}
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "long", 2); err == nil || !strings.Contains(err.Error(), "reduce-only") {
+		t.Fatalf("qty 2 against 1 held would open a short when it triggers — refuse (reduce-only), got %v", err)
+	}
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "short", 1); err == nil || !strings.Contains(err.Error(), "reduce-only") {
+		t.Fatalf("a SHORT-side stop against a LONG position would open a position — refuse, got %v", err)
+	}
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MES", "long", 1); err == nil {
+		t.Fatal("a stop for an instrument the account does not hold must be refused")
+	}
+	f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{{Symbol: "MNQ", Quantity: -2, Side: "short"}}, time.Now())
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "short", 2); err != nil {
+		t.Fatalf("a stop for 2 against 2 held short must pass: %v", err)
+	}
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "mnq", "SHORT", 1); err != nil {
+		t.Fatalf("case of symbol/side must not block a needed stop: %v", err)
+	}
+	if err := f.tr.exitAccountOK("LTE1", "protective stop", "MNQ", "short", 3); err == nil {
+		t.Fatal("qty 3 against 2 held must be refused")
+	}
+}
+
+// P2-4 (review 2026-11-29): the Update gate's "confirmed real account, flat,
+// no working orders" needs FRESH evidence for both halves. A missing or stale
+// positions frame, or a missing or stale order book, is NOT flat (fail
+// closed); a working order on a flat position is NOT flat (reviewer R5).
+func TestRealAccountFlatForUpdateNeedsFreshBooks(t *testing.T) {
+	const maxAge = 60 * time.Second
+	now := time.Now()
+	fresh := func(f *realGateFixture) {
+		f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, now)
+		f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{}}, now)
+	}
+	cases := []struct {
+		name string
+		mut  func(f *realGateFixture)
+		ok   bool
+		why  string
+	}{
+		{"flat, no working orders, both fresh", func(*realGateFixture) {}, true, ""},
+		{"working order on a flat position (R5)", func(f *realGateFixture) {
+			f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{
+				{OrderID: "o1", Symbol: "MNQ", Name: "sig-1", Action: "buy", Type: "limit", LimitPrice: 29000, Quantity: 1, State: "Working"}}}, now)
+		}, false, "working order"},
+		{"no order book received", func(f *realGateFixture) {
+			srv := ntwire.NewTCPServer(nil)
+			_ = srv.SetRealAccountAuthFor("t1", &ntwire.RealAccountAuthEntry{Account: "LTE1", Entries: true, MaxQty: 1})
+			srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, now)
+			f.tr.server = srv
+		}, false, "order book"},
+		{"stale order book", func(f *realGateFixture) {
+			f.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "LTE1", Orders: []ntwire.NT8Order{}}, now.Add(-10*time.Minute))
+		}, false, "order book"},
+		{"stale positions frame", func(f *realGateFixture) {
+			f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{}, now.Add(-10*time.Minute))
+		}, false, "positions"},
+		{"holds a position", func(f *realGateFixture) {
+			f.srv.SeedPositionsForTestAt("LTE1", []ntwire.OpenPosition{{Symbol: "MNQ", Side: "long", Quantity: 1}}, now)
+		}, false, "holds"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRealGateFixture(t)
+			fresh(f)
+			c.mut(f)
+			ok, why := f.tr.RealAccountFlatForUpdate("LTE1", "t1", maxAge)
+			if ok != c.ok || (c.why != "" && !strings.Contains(why, c.why)) {
+				t.Fatalf("RealAccountFlatForUpdate = %v %q, want %v naming %q", ok, why, c.ok, c.why)
+			}
+		})
 	}
 }

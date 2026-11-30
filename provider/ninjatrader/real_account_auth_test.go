@@ -208,3 +208,109 @@ func TestRealAccountAuthWireShape(t *testing.T) {
 		t.Fatalf("ack frame = %s %s", env.Type, env.Payload)
 	}
 }
+
+// P2-1 (review 2026-11-29): the seq is seeded PER PROCESS from the clock, so a
+// RESTARTED bot (NT8 kept running, the AddOn still holds the old process's
+// seq floor) never sends a LOWER seq than the process before it — and the
+// first frame on connect, with nothing confirmed, is a VALID empty set (seq >
+// 0), never seq 0 (which the AddOn's strict TryParse refuses with a WARN on
+// every connect).
+func TestRealAccountAuthSeqSeededPerProcessNeverZero(t *testing.T) {
+	old := startedServer(t, nil)
+	if err := old.SetRealAccountAuthFor("t1", &RealAccountAuthEntry{Account: "LTE1", Entries: true, MaxQty: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ { // the old process ran a while: many changes
+		_ = old.SetRealAccountAuthFor("t1", &RealAccountAuthEntry{Account: "LTE1", Entries: i%2 == 0, MaxQty: 1})
+	}
+	oldSeq, _ := old.realAuthSnapshot()
+
+	// The restarted bot: a NEW server, nothing confirmed yet.
+	s := startedServer(t, nil)
+	w := dialWire(t, s, HelloPayload{BuildID: MinAddonBuildRealAccount})
+	env, ok := w.next(FrameRealAccountAuth, 2*time.Second)
+	if !ok {
+		t.Fatal("connect must send the (empty) set")
+	}
+	p := decodeRealAuth(t, env)
+	if p.Seq == 0 {
+		t.Fatalf("the empty set on connect carries seq 0 — the AddOn refuses it (TryParse: seq must be > 0): %s", env.Payload)
+	}
+	if len(p.Accounts) != 0 {
+		t.Fatalf("nothing confirmed, got %+v", p)
+	}
+	if p.Seq <= oldSeq {
+		t.Fatalf("a restarted bot's seq %d must be above the previous process's %d (the AddOn ignores an older seq)", p.Seq, oldSeq)
+	}
+	// Stop real entries from the NEW process (entries=false) goes out with a
+	// seq above the old process's too.
+	if err := s.SetRealAccountAuthFor("t1", &RealAccountAuthEntry{Account: "LTE1", Entries: false, MaxQty: 1}); err != nil {
+		t.Fatal(err)
+	}
+	env, ok = w.next(FrameRealAccountAuth, 2*time.Second)
+	if !ok {
+		t.Fatal("the change must be sent")
+	}
+	if q := decodeRealAuth(t, env); q.Seq <= oldSeq || q.Seq <= p.Seq || q.Accounts[0].Entries {
+		t.Fatalf("stop from the new process: %+v (old seq %d)", q, oldSeq)
+	}
+	// The ack of that seq counts on this connection.
+	_ = WriteFrame(w.conn, FrameRealAccountAuthAck, RealAccountAuthAckPayload{Seq: decodeRealAuth(t, env).Seq, Accounts: []string{"LTE1"}})
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.RealAccountAuthAcked() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.RealAccountAuthAcked() {
+		t.Fatal("the new process's ack must count")
+	}
+}
+
+// R4 (review 2026-11-29): an ack that arrives on a PREVIOUS connection never
+// counts for the current one, even when it names the current seq and set (the
+// seq does not change across a reconnect, so only the connection tells them
+// apart).
+func TestRealAccountAuthAckFromPreviousConnectionNeverCounts(t *testing.T) {
+	s := startedServer(t, nil)
+	if err := s.SetRealAccountAuthFor("t1", &RealAccountAuthEntry{Account: "LTE1", Entries: true, MaxQty: 1}); err != nil {
+		t.Fatal(err)
+	}
+	w1 := dialWire(t, s, HelloPayload{BuildID: MinAddonBuildRealAccount})
+	env, ok := w1.next(FrameRealAccountAuth, 2*time.Second)
+	if !ok {
+		t.Fatal("no auth frame on the first connection")
+	}
+	seq := decodeRealAuth(t, env).Seq
+	s.connMu.Lock()
+	c1 := s.conn
+	s.connMu.Unlock()
+	if c1 == nil {
+		t.Fatal("fixture: no published connection")
+	}
+	_ = w1.conn.Close()
+	waitDisconnected(s)
+	w2 := dialWire(t, s, HelloPayload{BuildID: MinAddonBuildRealAccount})
+	if env, ok := w2.next(FrameRealAccountAuth, 2*time.Second); !ok || decodeRealAuth(t, env).Seq != seq {
+		t.Fatal("fixture: the reconnect must re-send the same seq")
+	}
+	if s.recordRealAuthAck(c1, RealAccountAuthAckPayload{Seq: seq, Accounts: []string{"LTE1"}}) {
+		t.Fatal("an ack from the PREVIOUS connection was recorded")
+	}
+	if s.RealAccountAuthAcked() {
+		t.Fatal("an ack from the PREVIOUS connection made the current set read acked")
+	}
+}
+
+// P3-8 (review 2026-11-29): the broker balance frame carries its RECEIPT time,
+// so the real-entry policy can refuse a stale one.
+func TestAccountBalanceReceiptTimeIsRecorded(t *testing.T) {
+	s := NewTCPServer(nil)
+	if _, _, ok := s.AccountStateReceivedFor("LTE1"); ok {
+		t.Fatal("no frame yet must read absent")
+	}
+	at := time.Now().Add(-3 * time.Minute)
+	s.SeedAccountBalanceForTestAt("LTE1", AccountBalancePayload{Account: "LTE1", RealizedPnL: -5}, at)
+	p, got, ok := s.AccountStateReceivedFor("LTE1")
+	if !ok || !got.Equal(at) || p.RealizedPnL != -5 {
+		t.Fatalf("balance = %+v received %v ok=%v, want received %v", p, got, ok, at)
+	}
+}

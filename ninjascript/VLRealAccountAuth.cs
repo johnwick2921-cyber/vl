@@ -9,6 +9,12 @@
 // closed. Exits are never revoked: an account dropped from the list is kept
 // EXITS-ONLY while the AddOn still sees a position or a working order on it.
 //
+// Seq (review P2-1, 2026-11-29): an OLDER seq is refused only on the SAME TCP
+// connection. Each new connection calls ResetSeqFloor() — the floor only, the
+// map is kept so retained exit rights survive — because a restarted bot (NT8
+// kept running) starts its own seq and its first set, incl. a Stop
+// (entries=false), must be accepted.
+//
 // Every guard that uses this set does so BESIDE the existing session-account
 // check (IsSessionAccount), never instead of it.
 using System;
@@ -108,6 +114,49 @@ namespace NinjaTrader.NinjaScript.AddOns
                 acked.Sort(StringComparer.Ordinal);
                 return acked;
             }
+        }
+
+        // ResetSeqFloor is called on each NEW TCP connection: the next set from
+        // the (possibly restarted) bot is accepted whatever its seq. ONLY the
+        // floor is reset — the map (incl. retained exit rights) is kept until
+        // the bot's set replaces it.
+        public void ResetSeqFloor()
+        {
+            lock (lk) { seq = 0; }
+        }
+
+        // ShouldCancelRestingEntry: a RESTING entry order on a non-SIM account
+        // that no longer has the entry right (exits only, revoked, retained,
+        // never listed) must be cancelled at once — it could fill after Stop.
+        // SIM is never touched. Entries only: the caller never cancels a stop,
+        // a target or any bracket leg.
+        public bool ShouldCancelRestingEntry(string accountName, bool isSim)
+        {
+            if (isSim) return false;
+            return !AllowsEntry(accountName);
+        }
+
+        // CheckProtectiveStop is the REDUCE-ONLY rule for a standalone
+        // protective stop on a real account (review P2-3): NT8 must show a
+        // position on the stop's side, the stop's qty may not exceed the held
+        // qty, and qty + the qty of the stops already working on that
+        // account/instrument may not exceed it either (a stop larger than what
+        // is left unprotected would open the opposite side when it triggers). A
+        // needed stop — held above the working stops, qty within the uncovered
+        // part — always passes. null = allowed, else the reason.
+        public static string CheckProtectiveStop(int qty, int heldQty, bool heldSameSide, int workingStopQty)
+        {
+            if (qty < 1)
+                return "qty " + qty + " is not a whole number of contracts >= 1";
+            if (!heldSameSide || heldQty <= 0)
+                return "REAL account holds no position on the stop's side (reduce-only)";
+            if (qty > heldQty)
+                return "qty " + qty + " is over the held " + heldQty + " (reduce-only)";
+            if (workingStopQty < 0) workingStopQty = 0;
+            if (qty + workingStopQty > heldQty)
+                return "qty " + qty + " + working stop qty " + workingStopQty + " is over the held "
+                       + heldQty + " — the position is already protected (reduce-only)";
+            return null;
         }
 
         public bool AllowsEntry(string name)
