@@ -911,9 +911,15 @@ func (w *Worker) stepBootVerify(ctx context.Context, j updaterjob.Job) stepResul
 			}
 			ev["manifest_build_id"] = f.AddonBuildID
 			since := *j.WatchSince
-			if err := w.poll(ctx, j, w.cfg.Budgets.PostBootAck, func() (string, error) {
+			// fix/nt8-autostart-1205: 2026-12-05 13:18:20 NinjaTrader crashed right
+			// after the new bot booted, and this wait ran out its budget on an ack
+			// no closed NinjaTrader could send. A NinjaTrader that is NOT running is
+			// started ONCE here, and the wait is given nt8ReconnectWait more.
+			aw := w.newAckWait(j.JobID, "boot_verify", ev)
+			check := func() (string, error) {
 				b, m := w.heldView(ctx, j.JobID)
 				if b != "" {
+					aw.check(ctx)
 					return b, nil
 				}
 				// One clock (#206 review fold): the ack was received at
@@ -924,6 +930,7 @@ func (w *Worker) stepBootVerify(ctx context.Context, j updaterjob.Job) stepResul
 				// older than WatchSince — a good release rolled back.
 				age := m.AddonAck.AgeMs
 				if age < 0 || time.Duration(age)*time.Millisecond > w.host.Now().Sub(since) {
+					aw.check(ctx)
 					return "addon_ack: waiting for the AddOn to ack the new process", nil
 				}
 				ev["acked_build_id"], ev["acked_age_ms"] = m.AddonAck.BuildID, strconv.FormatInt(age, 10)
@@ -932,7 +939,15 @@ func (w *Worker) stepBootVerify(ctx context.Context, j updaterjob.Job) stepResul
 					return fmt.Sprintf("addon_ack: the AddOn runs build %q, the release is %q", m.AddonAck.BuildID, f.AddonBuildID), nil
 				}
 				return "", nil
-			}); err != nil {
+			}
+			err := w.poll(ctx, j, w.cfg.Budgets.PostBootAck, check)
+			if err != nil && aw.started {
+				// NinjaTrader was started inside the wait: it needs its own time to
+				// load, connect and ack. One more bounded wait, never a third.
+				ev["nt8_autostart_wait"] = nt8ReconnectWait.String()
+				err = w.poll(ctx, j, nt8ReconnectWait, check)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1099,23 +1114,34 @@ func (w *Worker) stepRollback(ctx context.Context, j updaterjob.Job) stepResult 
 		// The place step restarted NT8 — restart it again so the old DLL loads.
 		if j.Addon.Restarted {
 			rs := w.host.Now()
-			r := newNT8Restart(w.winSeam(), addonExe(), w.host.Sleep)
-			if rerr := r.stop(ctx); rerr == nil {
-				rerr = r.start(ctx)
+			rev := map[string]string{}
+			// fix/nt8-autostart-1205: this used `if rerr := r.stop(ctx); rerr == nil
+			// { rerr = r.start(ctx) }` and then tested the OUTER rerr (RollbackTo's):
+			// the stop/start error lived only inside the if, so a failed stop — the
+			// CloseMainWindow of a NinjaTrader that had already crashed fails at once
+			// — skipped the start and the receipt still read "restarted" (job
+			// 6461660a, 2026-12-05 13:28:50, 0.3 s; NinjaTrader stayed closed until
+			// 15:08). Now: a running NinjaTrader is stopped and proven exited, a
+			// closed one is simply started, and the start is proven running.
+			nerr := w.rollbackRestartNT8(ctx, rev)
+			if nerr != nil {
+				rev["outcome"] = "failed"
+				receipts = append(receipts, w.receipt("nt8_rerestart", rs, rev, nerr))
+				return stepResult{receipts: receipts, err: nerr, reason: clipText("NT8 could not be restarted to load the old AddOn after the rollback: " + nerr.Error())}
 			}
-			if rerr != nil {
-				receipts = append(receipts, w.receipt("nt8_rerestart", rs, map[string]string{"outcome": "failed"}, rerr))
-				return stepResult{receipts: receipts, err: rerr, reason: clipText("NT8 could not be restarted to load the old AddOn after the rollback: " + rerr.Error())}
-			}
-			receipts = append(receipts, w.receipt("nt8_rerestart", rs, map[string]string{"outcome": "restarted"}, nil))
+			rev["outcome"] = "restarted"
+			receipts = append(receipts, w.receipt("nt8_rerestart", rs, rev, nil))
 			// F2 (release #34): never report rolled_back + "trading normal" while
 			// the AddOn is down — prove it came back on the OLD build over a NEW
 			// accept_seq, bounded at the same 5 minutes as the forward reconnect.
-			if aerr := w.verifyRollbackAddon(ctx, j); aerr != nil {
-				receipts = append(receipts, w.receipt("addon_rollback_reconnect", rs, map[string]string{"outcome": "failed"}, aerr))
+			aev := map[string]string{}
+			if aerr := w.verifyRollbackAddonEv(ctx, j, aev); aerr != nil {
+				aev["outcome"] = "failed"
+				receipts = append(receipts, w.receipt("addon_rollback_reconnect", rs, aev, aerr))
 				return stepResult{receipts: receipts, err: aerr, reason: clipText(aerr.Error())}
 			}
-			receipts = append(receipts, w.receipt("addon_rollback_reconnect", rs, map[string]string{"outcome": "reconnected"}, nil))
+			aev["outcome"] = "reconnected"
+			receipts = append(receipts, w.receipt("addon_rollback_reconnect", rs, aev, nil))
 		}
 	}
 	return stepResult{receipts: receipts}
@@ -1174,6 +1200,17 @@ func (w *Worker) stepReleaseHold(ctx context.Context, j updaterjob.Job) stepResu
 		res.set = func(k *updaterjob.Job) { k.Friends = friends }
 	}
 	return res
+}
+
+// autoRecoveryReleaseHold (fix/nt8-autostart-1205) is the hold release of the
+// recovery_needed self-clear (nt8_autostart.go tryAutoRecover): the step the
+// rollbackAddonDown recovery text asks a human to run LAST ("clear this job's
+// hold"), run only after the proof that text names (the AddOn acks this job's
+// hold on the OLD build over a new connection, health serves the pre-update
+// build). It lives here because steps.go is the one file that releases a hold
+// (TestWorkerHoldSeamCensus); ReleaseJob clears ONLY this job's own hold.
+func (w *Worker) autoRecoveryReleaseHold(jobID string) error {
+	return ReleaseJob(w.dataDir(), jobID)
 }
 
 // ensureNT8RunningAfterStop (m246) brings NinjaTrader back up after the updater

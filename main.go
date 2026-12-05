@@ -19,6 +19,7 @@ import (
 	"vl/config"
 	"vl/crypto"
 	"vl/expectancy"
+	"vl/internal/nt8watchlog"
 	"vl/internal/ownerpush"
 	"vl/internal/retention"
 	"vl/internal/tradealert"
@@ -448,6 +449,13 @@ func main() {
 		// per-trader switch are read per event; the line below is READ state.
 		tradealert.Wire(st, func(text string) error { return telegram.NotifyOwnerTrade(st, text) })
 		logger.Infof("📨 trade alerts: %s", tradealert.BootLine(st))
+		// fix/nt8-autostart-1205: the updater worker starts NinjaTrader when it is
+		// closed (and says when it cannot, or when NT8 runs unconnected); it has no
+		// Telegram, so it appends its events to a ledger this pump pushes from.
+		nt8Ledger := nt8watchlog.Path(filepath.Dir(cfg.DBPath))
+		nt8watchlog.Pump(context.Background(), nt8Ledger, ownerpush.Push, time.Now, 30*time.Second, logger.Infof)
+		logger.Infof("🔁 nt8 watchdog pushes: %s -> owner push (kinds %s, %s, %s, %s) · every 30s · events older than %s are not pushed", nt8Ledger,
+			nt8watchlog.KindStarted, nt8watchlog.KindStartFailed, nt8watchlog.KindNotConnected, nt8watchlog.KindRecovered, nt8watchlog.MaxAge)
 	} else {
 		logger.Infof("📨 trade alerts: trade_alerts=off (friend instance - no Telegram)")
 	}

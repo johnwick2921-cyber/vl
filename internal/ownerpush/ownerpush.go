@@ -149,6 +149,10 @@ var p0KindPrefixes = []string{
 	"nt8-link-down",
 	// Real NT8 account (2026-11-29): confirmed / entries off / entry refused.
 	"real-account-",
+	// fix/nt8-autostart-1205: the updater's NT8 watchdog (internal/nt8watchlog) —
+	// NinjaTrader closed and started again, could not be started, open but not
+	// connected, and the recovery_needed Update that cleared itself.
+	"nt8-started", "nt8-start-failed", "nt8-not-connected", "nt8-recovered",
 }
 
 // IsP0Key reports whether an owner-push key is a P0 kind (see p0KindPrefixes).

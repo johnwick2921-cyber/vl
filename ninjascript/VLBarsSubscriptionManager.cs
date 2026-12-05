@@ -31,6 +31,16 @@
 //   6. WRITELOCK — every send goes through VLTraderTCPClient.SendFrame()
 //                  which already takes writeLock; bar frames cannot
 //                  interleave with signal/fill/heartbeat bytes on the wire.
+//   7. CONNECTED GATE (AddOn 2026-12-05-a) — NO BarsRequest is made until a
+//                  data connection reports PriceStatus=Connected AND the
+//                  trading-hours template is loaded (VLBarsRequestGate). A
+//                  bars_subscribe (or a reconnect/watchdog rebuild) that
+//                  arrives earlier is QUEUED, logged with what it waits for,
+//                  and retried on the next connection-status change and on a
+//                  bounded backoff (2s .. 60s). 2026-12-05 13:18:20 CT: a
+//                  subscribe made while "lucid" was still Connecting crashed
+//                  NT8 inside SessionIterator.GetNextSession (NT8's own
+//                  thread-pool callback — uncatchable).
 //
 // Spec: docs/superpowers/plans/2026-05-22-nq-databento-ninjatrader.md
 //       (Plan 4.4 Deep Spec — "Wire protocol extension"; "NT8 SDK gotchas")
@@ -120,8 +130,26 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // Test seam: the callback harness sets this true so the 15s background
         // watchdog Timer is NOT started (it drives ticks deterministically via
-        // TickForTest). Default false = production behavior unchanged.
+        // TickForTest). Default false = production behavior unchanged. The gate
+        // retry timer obeys it too (the harness drives GateRetryTickForTest).
         internal static bool DisableWatchdogTimerForTest = false;
+
+        // ---- CONNECTED GATE (AddOn 2026-12-05-a) ----
+        // bars_subscribe payloads that arrived before NT8 could serve them, by
+        // symbol (upper-case). A second one for the same symbol MERGES (union of
+        // timeframes, the deeper bars_back) so a deep backfill request is never
+        // lost behind a normal one. Guarded by subsLock.
+        private readonly Dictionary<string, Dictionary<string, object>> pendingSubscribes =
+            new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+        // A reconnect / watchdog rebuild that was deferred (the live entries are
+        // KEPT untouched until the gate opens). Guarded by subsLock.
+        private bool pendingRecreate = false;
+        private readonly object gateLock = new object();
+        private Timer gateRetryTimer;          // one-shot, re-armed by ScheduleGateRetry
+        private int gateRetryAttempt = 0;      // index into the bounded backoff
+        private string lastGateWait = null;    // the last logged reason (log on change)
+        // Test seam: the delay the last ScheduleGateRetry asked for (harness reads it).
+        internal int LastGateRetryDelayMsForTest = -1;
 
         public VLBarsSubscriptionManager(
             Action<string, Dictionary<string, object>> sendFrame,
@@ -169,6 +197,19 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (timeframes == null || timeframes.Count == 0)
             {
                 logWarn("VLBarsSubscriptionManager: bars_subscribe missing timeframes");
+                return;
+            }
+
+            // CONNECTED GATE (2026-12-05-a): never ask NT8 for bars it cannot serve
+            // yet. Queue the subscribe and retry; nothing is sent to Go until the
+            // real subscribe runs (its "subscribed" ack stays the proof).
+            string waiting = ProbeWaitingFor();
+            if (waiting != null)
+            {
+                QueueSubscribe(symbol, timeframes, barsBack);
+                NoteGateWait("bars_subscribe " + symbol + " [" + string.Join(",", timeframes.ToArray())
+                             + "] barsBack=" + barsBack + " deferred", waiting);
+                ScheduleGateRetry(false);
                 return;
             }
 
@@ -269,6 +310,22 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             lock (subsLock)
             {
+                // CONNECTED GATE: a subscribe still queued for this symbol is
+                // withdrawn with it (whole symbol, or the named timeframes).
+                Dictionary<string, object> queued;
+                if (pendingSubscribes.TryGetValue(symbol, out queued))
+                {
+                    if (timeframes == null || timeframes.Count == 0)
+                        pendingSubscribes.Remove(symbol);
+                    else
+                    {
+                        var left = new List<object>();
+                        var qtfs = TryGetStringList(queued, "timeframes");
+                        if (qtfs != null) foreach (var t in qtfs) if (!timeframes.Contains(t)) left.Add(t);
+                        if (left.Count == 0) pendingSubscribes.Remove(symbol);
+                        else queued["timeframes"] = left;
+                    }
+                }
                 var toRemove = new List<string>();
                 foreach (var kv in active)
                 {
@@ -611,6 +668,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         /// </summary>
         public void OnConnectionReconnected()
         {
+            // CONNECTED GATE (2026-12-05-a): a rebuild disposes every live request and
+            // opens new ones — never while NT8 cannot serve them (the watchdog's fast
+            // guard fires exactly when no data flows, i.e. often while disconnected).
+            // The live entries are KEPT as they are; the rebuild runs when the gate opens.
+            string waiting = ProbeWaitingFor();
+            if (waiting != null)
+            {
+                lock (subsLock) { pendingRecreate = true; }
+                NoteGateWait("BarsRequest rebuild deferred", waiting);
+                ScheduleGateRetry(false);
+                return;
+            }
+            lock (subsLock) { pendingRecreate = false; }
             lock (subsLock)
             {
                 var toRecreate = new List<BarsRequestEntry>(active.Values);
@@ -876,10 +946,173 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             try { if (watchdogTimer != null) watchdogTimer.Dispose(); } catch { }
             watchdogTimer = null;
+            lock (gateLock)
+            {
+                try { if (gateRetryTimer != null) gateRetryTimer.Dispose(); } catch { }
+                gateRetryTimer = null;
+            }
             lock (subsLock)
             {
                 foreach (var kv in active) DisposeEntry(kv.Value);
                 active.Clear();
+                pendingSubscribes.Clear();
+                pendingRecreate = false;
+            }
+        }
+
+        // ==============================================================
+        // CONNECTED GATE (AddOn 2026-12-05-a)
+        // ==============================================================
+
+        /// <summary>
+        /// ProbeWaitingFor reads NT8 NOW — every connection's PriceStatus and the
+        /// session count of the trading-hours template the requests use — and asks
+        /// VLBarsRequestGate. null = a bars request may be made; else the reason.
+        /// Read failures WAIT (never "ready" on a value that was not read).
+        /// </summary>
+        public string ProbeWaitingFor()
+        {
+            var conns = new List<VLGateConnection>();
+            try
+            {
+                lock (Connection.Connections)
+                {
+                    foreach (Connection c in Connection.Connections)
+                    {
+                        if (c == null) continue;
+                        string name = "?";
+                        try { if (c.Options != null && !string.IsNullOrEmpty(c.Options.Name)) name = c.Options.Name; } catch { }
+                        conns.Add(new VLGateConnection(name, c.PriceStatus.ToString()));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return "the NT8 connection list (unreadable: " + ex.GetType().Name + ")";
+            }
+            int sessions = -1;
+            try
+            {
+                TradingHours th = TradingHours.Get(BARS_TRADING_HOURS);
+                if (th != null) sessions = th.Sessions != null ? th.Sessions.Count : 0;
+            }
+            catch { sessions = -1; }
+            return VLBarsRequestGate.WaitingFor(conns, sessions);
+        }
+
+        /// <summary>
+        /// Called by VLTraderTCPClient on EVERY NT8 connection-status update. If
+        /// anything is queued, the next retry runs after the short settle delay
+        /// (the backoff restarts: a status change is new information).
+        /// </summary>
+        public void OnDataConnectionStatusChanged()
+        {
+            bool anyPending;
+            lock (subsLock) { anyPending = pendingSubscribes.Count > 0 || pendingRecreate; }
+            if (anyPending) ScheduleGateRetry(true);
+        }
+
+        private void QueueSubscribe(string symbol, List<string> timeframes, int barsBack)
+        {
+            lock (subsLock)
+            {
+                Dictionary<string, object> prev;
+                var tfs = new List<object>();
+                int depth = barsBack;
+                if (pendingSubscribes.TryGetValue(symbol, out prev))
+                {
+                    var old = TryGetStringList(prev, "timeframes");
+                    if (old != null) foreach (var t in old) if (!tfs.Contains(t)) tfs.Add(t);
+                    int oldDepth = TryGetInt(prev, "bars_back", DEFAULT_BARS_BACK);
+                    if (oldDepth > depth) depth = oldDepth;
+                }
+                foreach (var t in timeframes) if (!tfs.Contains(t)) tfs.Add(t);
+                pendingSubscribes[symbol] = new Dictionary<string, object>
+                {
+                    ["symbol"]     = symbol,
+                    ["timeframes"] = tfs,
+                    ["bars_back"]  = (long)depth
+                };
+            }
+        }
+
+        private void NoteGateWait(string what, string waiting)
+        {
+            // Log every deferral, naming what it waits for; the reason line is
+            // repeated only when it changes (a long outage must not flood the log).
+            string line = "VLBarsSubscriptionManager: " + what + " — waiting for " + waiting;
+            lock (gateLock)
+            {
+                if (lastGateWait == waiting) { logInfo(line); return; }
+                lastGateWait = waiting;
+            }
+            logWarn(line);
+        }
+
+        private void ScheduleGateRetry(bool statusChanged)
+        {
+            int delay;
+            lock (gateLock)
+            {
+                if (statusChanged) gateRetryAttempt = 0;
+                delay = VLBarsRequestGate.RetryDelayMs(gateRetryAttempt);
+                LastGateRetryDelayMsForTest = delay;
+                if (DisableWatchdogTimerForTest) return; // the harness drives GateRetryTickForTest
+                if (gateRetryTimer == null)
+                    gateRetryTimer = new Timer(GateRetryTick, null, delay, Timeout.Infinite);
+                else
+                    gateRetryTimer.Change(delay, Timeout.Infinite);
+            }
+        }
+
+        private void GateRetryTick(object state)
+        {
+            try
+            {
+                List<Dictionary<string, object>> subs;
+                bool recreate;
+                lock (subsLock)
+                {
+                    if (pendingSubscribes.Count == 0 && !pendingRecreate) return;
+                    subs = new List<Dictionary<string, object>>(pendingSubscribes.Values);
+                    recreate = pendingRecreate;
+                }
+                string waiting = ProbeWaitingFor();
+                if (waiting != null)
+                {
+                    lock (gateLock) { gateRetryAttempt++; }
+                    NoteGateWait("still waiting (" + subs.Count + " subscribe(s) queued"
+                                 + (recreate ? ", a rebuild queued" : "") + ")", waiting);
+                    ScheduleGateRetry(false);
+                    return;
+                }
+                lock (gateLock) { gateRetryAttempt = 0; lastGateWait = null; }
+                lock (subsLock) { pendingSubscribes.Clear(); }
+                logInfo("VLBarsSubscriptionManager: NT8 data connection ready — running "
+                        + subs.Count + " queued subscribe(s)" + (recreate ? " and the queued rebuild" : ""));
+                // The rebuild first: it re-opens what is already live. A queued
+                // subscribe for a live key disposes + recreates it again, which is
+                // the N4 path (harmless, one extra re-read).
+                if (recreate) OnConnectionReconnected();
+                foreach (var p in subs) HandleBarsSubscribe(p);
+            }
+            catch (Exception ex)
+            {
+                logWarn("VLBarsSubscriptionManager: gate retry failed: " + ex.Message);
+                try { ScheduleGateRetry(false); } catch { }
+            }
+        }
+
+        // Test seams: drive one gate retry synchronously; read the queue.
+        internal void GateRetryTickForTest() { GateRetryTick(null); }
+        internal int PendingSubscribeCountForTest() { lock (subsLock) { return pendingSubscribes.Count; } }
+        internal bool PendingRecreateForTest() { lock (subsLock) { return pendingRecreate; } }
+        internal Dictionary<string, object> PendingSubscribeForTest(string symbol)
+        {
+            lock (subsLock)
+            {
+                Dictionary<string, object> p;
+                return pendingSubscribes.TryGetValue(symbol, out p) ? p : null;
             }
         }
 

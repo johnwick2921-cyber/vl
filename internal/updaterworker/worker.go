@@ -78,6 +78,15 @@ type Config struct {
 	// FriendHost is the box's tunnel IP friends reach their bots at. Empty =
 	// the friend sweep is disabled.
 	FriendHost string
+	// NT8Watchdog starts the NT8 watchdog + auto-recovery loop at Start
+	// (fix/nt8-autostart-1205). cmd/vl-updater serve sets it; tests drive the
+	// pass directly. NT8_AUTOSTART=off still disables every automatic start.
+	NT8Watchdog bool
+	// MarketOpenWithin is a TEST override of the watchdog's market window. nil
+	// (production) = the bot's own CME calendar read from /api/health (cme_open,
+	// cme_reopens_at — holidays and early closes included) and, when the bot
+	// cannot answer, the plain weekly Globex schedule (weeklyGlobexOpen).
+	MarketOpenWithin func(now time.Time, lead time.Duration) bool
 }
 
 // Worker owns ONE durable update job at a time.
@@ -136,6 +145,9 @@ type Worker struct {
 	// addonbuild.NT8Version(addonExe()), the FileVersion of NinjaTrader.Core.dll in
 	// the bin folder the build uses, read from the file (no Windows program).
 	nt8Version func() (string, error)
+
+	// wdMu keeps the NT8 watchdog's passes serial (fix/nt8-autostart-1205).
+	wdMu sync.Mutex
 }
 
 // New builds a worker. Nothing runs until Start.
@@ -254,6 +266,12 @@ func (w *Worker) Start(ctx context.Context) (StartReport, error) {
 		return rep, err
 	}
 	safe.GoNamed("updater-worker-run", func() { w.run(ctx) })
+	if w.cfg.NT8Watchdog {
+		// fix/nt8-autostart-1205: NT8 auto-start + recovery_needed self-clear.
+		safe.GoNamed("updater-nt8-watchdog", func() { w.runNT8Watchdog(ctx) })
+		w.logf("updater: nt8 watchdog: on — %s=%s · starts NinjaTrader when it is not running and the CME calendar is open or opens within %s (≤1 per %s, ≤%d per hour, then a P0) · never during an Update hold · never stops it · calendar=the bot's /api/health cme_open (weekly Globex schedule while the bot is down)",
+			nt8AutostartEnv, onOff(nt8AutostartEnabled()), wdMarketLead, wdMinGap, wdMaxPerHour)
+	}
 	if rep.Active != "" {
 		w.signal()
 		return rep, nil

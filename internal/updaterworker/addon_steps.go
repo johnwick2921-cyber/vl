@@ -785,6 +785,9 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 	oldSeq := j.Addon.OldAcceptSeq
 	var acked *AckView   // the ack that proved the reconnect
 	var readAt time.Time // when it was read (the updater's clock, before the read)
+	// fix/nt8-autostart-1205: NinjaTrader closed (crashed) while we wait for its
+	// ack is started ONCE, and the wait goes on instead of failing on "no ack".
+	aw := w.newAckWait(j.JobID, "addon_reconnect", ev)
 	err := func() error {
 		deadline := w.host.Now().Add(nt8ReconnectWait)
 		for {
@@ -798,6 +801,11 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 				if a.AcceptSeq > oldSeq && wantBuild != "" && a.BuildID == wantBuild {
 					acked = a
 					return nil
+				}
+			}
+			if aw.check(ctx) {
+				if d := w.host.Now().Add(nt8ReconnectWait); d.After(deadline) {
+					deadline = d
 				}
 			}
 			if !w.host.Now().Before(deadline) {
@@ -832,6 +840,13 @@ const rollbackAddonDown = "NinjaTrader did not come back after the rollback — 
 // recovery_needed — never rolled_back + "trading normal" while the AddOn is
 // down.
 func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) error {
+	return w.verifyRollbackAddonEv(ctx, j, map[string]string{})
+}
+
+// verifyRollbackAddonEv is verifyRollbackAddon recording into ev (the rollback's
+// receipt): fix/nt8-autostart-1205 starts a NinjaTrader that is NOT running
+// once inside this wait and extends it, instead of ending recovery_needed.
+func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev map[string]string) error {
 	oldSeq := uint64(0)
 	if j.Addon != nil {
 		oldSeq = j.Addon.OldAcceptSeq
@@ -846,6 +861,7 @@ func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) erro
 		}
 	}
 	deadline := w.host.Now().Add(nt8ReconnectWait)
+	aw := w.newAckWait(j.JobID, "addon_rollback_reconnect", ev)
 	for {
 		m, merr := w.app.Maintenance(ctx)
 		if merr != nil {
@@ -854,6 +870,11 @@ func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) erro
 		if a := m.AddonAck; a != nil {
 			if a.AcceptSeq > oldSeq && (oldBuild == "" || a.BuildID == oldBuild) {
 				return nil
+			}
+		}
+		if aw.check(ctx) {
+			if d := w.host.Now().Add(nt8ReconnectWait); d.After(deadline) {
+				deadline = d
 			}
 		}
 		if !w.host.Now().Before(deadline) {

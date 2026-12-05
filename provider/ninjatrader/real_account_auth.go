@@ -55,7 +55,10 @@ const (
 // entry after an NT8/AddOn restart (its cancel walked only workingEntries) and
 // its second wall did not refuse while a working entry rested, so it does not
 // count either.
-const MinAddonBuildRealAccount = "2026-11-29-t"
+// 2026-12-05-a (fix/nt8-autostart-1205): the connected gate (no bars request
+// until NT8's data connection is Connected) — every -t real-account behaviour
+// unchanged; the minimum follows the build so the box runs ONE AddOn.
+const MinAddonBuildRealAccount = "2026-12-05-a"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

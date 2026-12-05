@@ -904,3 +904,34 @@ disconnect retires it. No real entry is sent before the ack.
 - An AddOn restart (NT8 restart) starts with an empty set until Go re-sends.
 - A bot restart (NT8 keeps running): the new connection resets the AddOn's seq
   floor, so the new process's set is accepted and acked.
+
+## Connected gate (2026-12-05) — build `2026-12-05-a`
+
+No wire change: `PROTOCOL_VERSION`, every frame and every field are unchanged.
+This section records a TIMING rule the AddOn now keeps on its side of the wire.
+
+- The AddOn makes NO NinjaTrader bars request — a `bars_subscribe`'s
+  BarsRequests, the reconnect/watchdog rebuild (`OnConnectionReconnected`), or a
+  `bars_history_request` pull — until BOTH hold (`VLBarsRequestGate.WaitingFor`):
+  at least one NT8 connection reports `PriceStatus == Connected`, and the
+  trading-hours template the requests use (`CME US Index Futures ETH`) is loaded
+  with at least one session.
+- `bars_subscribe` received earlier is QUEUED per symbol (a second one for the
+  same symbol merges: the union of timeframes, the deeper `bars_back`), logged
+  with what it waits for, and run on the next connection-status change (after a
+  2 s settle) or on a bounded backoff (2 s, 4 s, 8 s, 16 s, 32 s, then every
+  60 s). Its `instrument_info` / `subscribed` / `subscribe_error` answers are
+  sent when it RUNS, never earlier: Go keeps the symbol `pending` meanwhile.
+  A `bars_unsubscribe` withdraws a queued subscribe for that symbol.
+- A deferred rebuild keeps the live requests untouched until the gate opens.
+- `bars_history_request` that arrives early is ANSWERED at once with
+  `bars_history_error` reason `unavailable: NT8 is not ready to serve bars yet —
+  waiting for …; retry later` (the Go side owns the retry).
+- Order, exit, protection, account and position handling never wait on this gate.
+
+Why: on 2026-12-05 13:18:18 CT a `bars_subscribe` (MNQ/ES, `bars_back` 2000)
+arrived while the only data connection was still `Connecting` and NT8 was
+loading its trading-hours templates; NT8 crashed at 13:18:20 with an unhandled
+`ArgumentOutOfRangeException` in `SessionIterator.GetNextSession` ←
+`BarsSeries.CountTradingDays` ← `RequestBarsBackSeriesRec` on its own thread-pool
+callback — a place no AddOn try/catch can reach.

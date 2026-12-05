@@ -34,6 +34,143 @@ class Program
         });
     }
 
+    static void SetFeeds(params (string name, NinjaTrader.Cbi.ConnectionStatus st)[] feeds)
+    {
+        NinjaTrader.Cbi.Connection.Connections.Clear();
+        foreach (var f in feeds)
+            NinjaTrader.Cbi.Connection.Connections.Add(new NinjaTrader.Cbi.Connection
+            {
+                Options = new NinjaTrader.Cbi.ConnectOptions { Name = f.name }, PriceStatus = f.st
+            });
+    }
+    static void ResetNT8()
+    {
+        SetFeeds(("lucid", NinjaTrader.Cbi.ConnectionStatus.Connected));
+        TradingHours.Current = new TradingHours();
+        TradingHours.ThrowOnGet = false;
+    }
+    static void SubscribeTfs(VLBarsSubscriptionManager m, string sym, int barsBack, params string[] tfs)
+    {
+        var l = new List<object>();
+        foreach (var t in tfs) l.Add(t);
+        m.HandleBarsSubscribe(new Dictionary<string, object> { { "symbol", sym }, { "timeframes", l }, { "bars_back", barsBack } });
+    }
+
+    static void GatePins()
+    {
+        var C = NinjaTrader.Cbi.ConnectionStatus.Connected;
+        var CING = NinjaTrader.Cbi.ConnectionStatus.Connecting;
+        var LOST = NinjaTrader.Cbi.ConnectionStatus.ConnectionLost;
+
+        // ---- G0: the pure decision ----
+        var g = new List<VLGateConnection> { new VLGateConnection("lucid", "Connecting") };
+        string w = VLBarsRequestGate.WaitingFor(g, 1);
+        Check(w != null && w.Contains("PriceStatus=Connected") && w.Contains("lucid=Connecting"), "G0 Connecting feed: WAIT, naming the feed and its status (" + w + ")");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, 1) == null, "G0 Connected feed + loaded hours: READY");
+        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, 0);
+        Check(w != null && w.Contains("trading-hours") && w.Contains("0 sessions"), "G0 Connected but 0 trading-hours sessions: WAIT (" + w + ")");
+        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, -1);
+        Check(w != null && w.Contains("unreadable"), "G0 trading hours unreadable: WAIT (" + w + ")");
+        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection>(), 1);
+        Check(w != null && w.Contains("no connection"), "G0 no connection at all: WAIT (" + w + ")");
+        Check(VLBarsRequestGate.WaitingFor(null, 1) != null, "G0 null connection list: WAIT");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("a", "ConnectionLost"), new VLGateConnection("b", "Disconnected") }, 1) != null, "G0 lost + disconnected: WAIT");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("a", "Connecting"), new VLGateConnection("b", "Connected") }, 1) == null, "G0 one feed Connected (another Connecting): READY");
+        Check(VLBarsRequestGate.RetryDelayMs(0) == 2000 && VLBarsRequestGate.RetryDelayMs(1) == 4000 && VLBarsRequestGate.RetryDelayMs(4) == 32000
+              && VLBarsRequestGate.RetryDelayMs(5) == 60000 && VLBarsRequestGate.RetryDelayMs(1000) == 60000 && VLBarsRequestGate.RetryDelayMs(-3) == 2000,
+              "G0 backoff 2s,4s,..,32s then 60s for ever (bounded)");
+
+        // ---- G1: the 2026-12-05 13:18:18 incident replay ----
+        ResetNT8();
+        SetFeeds(("lucid", CING));
+        var frames = new List<(string, Dictionary<string, object>)>();
+        var logs = new List<string>();
+        var m = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => logs.Add("I " + s), s => logs.Add("W " + s));
+        int created0 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m, "MNQ", 2000, "1m", "3m", "5m", "1d", "1w");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0, "G1 subscribe while 'lucid' Connecting: NO BarsRequest is made");
+        Check(frames.Count == 0, "G1 nothing is sent to Go yet (no instrument_info / subscribed)");
+        Check(m.PendingSubscribeCountForTest() == 1, "G1 the subscribe is QUEUED");
+        Check(logs.Any(l => l.Contains("deferred") && l.Contains("waiting for") && l.Contains("lucid=Connecting")), "G1 the log names what it waits for");
+        Check(m.LastGateRetryDelayMsForTest == 2000, "G1 a retry is scheduled (2s)");
+        m.GateRetryTickForTest(); // still Connecting
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 && m.PendingSubscribeCountForTest() == 1, "G1 retry while still Connecting: still nothing requested, still queued");
+        Check(m.LastGateRetryDelayMsForTest == 4000, "G1 backoff grows (4s)");
+        SetFeeds(("lucid", C));
+        m.OnDataConnectionStatusChanged();
+        Check(m.LastGateRetryDelayMsForTest == 2000, "G1 status change re-arms the retry at the settle delay (2s)");
+        m.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 + 5, "G1 Connected: the queued subscribe RUNS (5 BarsRequests)");
+        Check(frames.Any(f => f.Item1 == "subscribed") && frames.Any(f => f.Item1 == "instrument_info"), "G1 Connected: subscribed + instrument_info sent when it runs");
+        Check(m.PendingSubscribeCountForTest() == 0, "G1 queue drained");
+        m.DisposeAll();
+
+        // ---- G2: Connected but the trading-hours template not loaded yet ----
+        ResetNT8();
+        TradingHours.Current = new TradingHours { Sessions = new List<Session>() };
+        frames.Clear();
+        var m2 = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => { }, s => { });
+        int c2 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m2, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c2 && m2.PendingSubscribeCountForTest() == 1, "G2 0 trading-hours sessions: queued, nothing requested");
+        TradingHours.ThrowOnGet = true;
+        m2.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c2, "G2 TradingHours.Get throwing: still waits (never ready on an unread value)");
+        TradingHours.ThrowOnGet = false;
+        TradingHours.Current = new TradingHours();
+        m2.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c2 + 1 && m2.PendingSubscribeCountForTest() == 0, "G2 template loaded: the subscribe runs");
+        m2.DisposeAll();
+
+        // ---- G3: queued subscribes merge; G4: unsubscribe withdraws ----
+        ResetNT8();
+        SetFeeds(("lucid", LOST));
+        var m3 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        SubscribeTfs(m3, "MNQ", 500, "1m");
+        SubscribeTfs(m3, "MNQ", 2000, "5m", "1m");
+        SubscribeTfs(m3, "ES", 2000, "1m");
+        var q = m3.PendingSubscribeForTest("MNQ");
+        var qt = (List<object>)q["timeframes"];
+        Check(m3.PendingSubscribeCountForTest() == 2, "G3 one queue entry per symbol (MNQ, ES)");
+        Check(qt.Count == 2 && qt.Contains("1m") && qt.Contains("5m") && Convert.ToInt64(q["bars_back"]) == 2000, "G3 merge: union of timeframes and the DEEPER bars_back");
+        m3.HandleBarsUnsubscribe(new Dictionary<string, object> { { "symbol", "ES" } });
+        Check(m3.PendingSubscribeCountForTest() == 1 && m3.PendingSubscribeForTest("ES") == null, "G4 unsubscribe withdraws the queued subscribe");
+        m3.HandleBarsUnsubscribe(new Dictionary<string, object> { { "symbol", "MNQ" }, { "timeframes", new List<object> { "5m" } } });
+        var qt2 = (List<object>)m3.PendingSubscribeForTest("MNQ")["timeframes"];
+        Check(qt2.Count == 1 && (string)qt2[0] == "1m", "G4 unsubscribe of one timeframe trims the queued one");
+        m3.DisposeAll();
+
+        // ---- G5: a rebuild while the feed is down is deferred, live entries kept ----
+        ResetNT8();
+        frames.Clear();
+        var m5b = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => { }, s => { });
+        SubscribeTfs(m5b, "MNQ", 2000, "1m");
+        var r5b = NinjaTrader.Data.BarsRequest.Created.Last();
+        r5b.Bars = MakeBars(fakeNow - 60_000);
+        r5b.FireRequest();
+        int c5 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SetFeeds(("lucid", CING));
+        m5b.OnConnectionReconnected();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5, "G5 rebuild while Connecting: NO new BarsRequest");
+        Check(m5b.SampleEntriesForTest().Count == 1 && m5b.PendingRecreateForTest(), "G5 the live entry is KEPT and the rebuild is queued");
+        // ---- G6: the watchdog's fast guard while the feed is down asks nothing ----
+        for (int i = 0; i < 3; i++) { Advance(20_001); m5b.TickForTest(); }
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5, "G6 watchdog recreates while Connecting: still NO BarsRequest");
+        SetFeeds(("lucid", C));
+        m5b.OnDataConnectionStatusChanged();
+        m5b.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5 + 1 && !m5b.PendingRecreateForTest(), "G5 Connected: the queued rebuild runs once");
+        m5b.DisposeAll();
+
+        // ---- G7: nothing queued -> a status change schedules nothing ----
+        ResetNT8();
+        var m7 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        m7.OnDataConnectionStatusChanged();
+        Check(m7.LastGateRetryDelayMsForTest == -1, "G7 nothing queued: a status change schedules no retry");
+        m7.DisposeAll();
+        ResetNT8();
+    }
+
     static int Main()
     {
         VLBarsSubscriptionManager.ClockMs = () => fakeNow;
@@ -194,6 +331,11 @@ class Program
         m6.TickForTest();
         Check(NinjaTrader.Data.BarsRequest.Created.Count > beforeBackstop,
               "S6 backstop: minArrival (not oldest-market arrival) drives the 75-min recreate");
+
+        // ================================================================
+        // CONNECTED GATE (AddOn 2026-12-05-a) — fix/nt8-autostart-1205
+        // ================================================================
+        GatePins();
 
         Console.WriteLine(failures == 0 ? "ALL PASS" : failures + " FAILURE(S)");
         return failures == 0 ? 0 : 1;
