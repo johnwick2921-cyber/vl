@@ -36,7 +36,7 @@ var addonSourceSnapshots = []addonSourceSnapshot{
 	{build: "2026-11-29-r", sha: "5fa6aebd101793c204f5c38e7999818d27752bb0c2027f80f2f356a53ccedbf5"}, // real account (2026-11-29)
 	{build: "2026-11-29-s", sha: "1c62d164b393d1b1e95075edcfe070d1063d0bab79e0dc01d116ed509e5e7bf6"}, // real account review round 2: seq floor per connection, resting-entry cancel, qty reduce-only stop
 	{build: "2026-11-29-t", sha: "79b317e8a8c14eeaa6e0d65f280f6ca4950efe6dcc415fec17446148cf1c0c4b"}, // real account final review: cancel falls back to the account's Orders after a restart (entry only), report from the order's own account, second wall refuses while a working entry rests
-	{build: "2026-12-05-a", sha: "b251daa50b2cddb8da27250280edfeb30526fc85a45e77b7de6787b928ca9e85"}, // connected gate: no BarsRequest until a data connection is Connected and the trading hours are loaded (NT8 crash 2026-12-05 13:18:20)
+	{build: "2026-12-05-a", sha: "7eb5c44a4761be9f0b6c2335ec15024894d568f317bcfd2c82ca868f3294487b"}, // connected gate: no BarsRequest until a data connection is Connected and the trading hours are loaded (NT8 crash 2026-12-05 13:18:20)
 }
 
 const addonSourceDir = "../ninjascript"

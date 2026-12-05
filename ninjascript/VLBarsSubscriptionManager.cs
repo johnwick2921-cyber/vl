@@ -148,6 +148,9 @@ namespace NinjaTrader.NinjaScript.AddOns
         private Timer gateRetryTimer;          // one-shot, re-armed by ScheduleGateRetry
         private int gateRetryAttempt = 0;      // index into the bounded backoff
         private string lastGateWait = null;    // the last logged reason (log on change)
+        // When a data connection was first seen Connected by the gate (0 = none now):
+        // the trading-hours grace (VLBarsRequestGate.TradingHoursGraceMs) counts from it.
+        private long connectedSinceUtcMs = 0;
         // Test seam: the delay the last ScheduleGateRetry asked for (harness reads it).
         internal int LastGateRetryDelayMsForTest = -1;
 
@@ -997,7 +1000,17 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (th != null) sessions = th.Sessions != null ? th.Sessions.Count : 0;
             }
             catch { sessions = -1; }
-            return VLBarsRequestGate.WaitingFor(conns, sessions);
+            bool anyConnected = false;
+            foreach (var c in conns) if (c.PriceStatus == VLBarsRequestGate.Connected) anyConnected = true;
+            bool longEnough;
+            lock (gateLock)
+            {
+                long now = NowUtcMs();
+                if (!anyConnected) connectedSinceUtcMs = 0;
+                else if (connectedSinceUtcMs == 0) connectedSinceUtcMs = now;
+                longEnough = anyConnected && now - connectedSinceUtcMs >= VLBarsRequestGate.TradingHoursGraceMs;
+            }
+            return VLBarsRequestGate.WaitingFor(conns, sessions, longEnough);
         }
 
         /// <summary>

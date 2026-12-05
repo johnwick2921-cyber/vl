@@ -62,6 +62,25 @@ namespace NinjaTrader.NinjaScript.AddOns
         /// </summary>
         public static string WaitingFor(IList<VLGateConnection> connections, int tradingHoursSessions)
         {
+            return WaitingFor(connections, tradingHoursSessions, false);
+        }
+
+        /// <summary>How long a data connection must have read Connected before a
+        /// trading-hours template that STILL cannot be read stops blocking: an NT8
+        /// without the "CME US Index Futures ETH" template must not lose its bars
+        /// for ever — the request then uses the instrument's own hours, exactly as
+        /// before this gate. NT8's history server finishes loading the templates
+        /// while the connection is still Connecting (13:18:20.400 on 2026-12-05),
+        /// so two minutes after Connected is far past that window.</summary>
+        public const long TradingHoursGraceMs = 120000;
+
+        /// <summary>
+        /// WaitingFor with the grace: connectedLongEnough = a data connection has read
+        /// Connected for at least TradingHoursGraceMs. Then an unreadable or empty
+        /// template no longer blocks (the connection rule still does).
+        /// </summary>
+        public static string WaitingFor(IList<VLGateConnection> connections, int tradingHoursSessions, bool connectedLongEnough)
+        {
             var missing = new List<string>();
             bool anyConnected = false;
             var seen = new StringBuilder();
@@ -81,9 +100,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 missing.Add("a data connection with PriceStatus=Connected (now: "
                             + (seen.Length > 0 ? seen.ToString() : "no connection") + ")");
             }
-            if (tradingHoursSessions < 0)
+            bool graced = anyConnected && connectedLongEnough;
+            if (tradingHoursSessions < 0 && !graced)
                 missing.Add("the trading-hours template (unreadable)");
-            else if (tradingHoursSessions == 0)
+            else if (tradingHoursSessions == 0 && !graced)
                 missing.Add("the trading-hours template to load (0 sessions)");
             if (missing.Count == 0) return null;
             return string.Join(" and ", missing);

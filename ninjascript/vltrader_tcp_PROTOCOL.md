@@ -915,7 +915,9 @@ This section records a TIMING rule the AddOn now keeps on its side of the wire.
   `bars_history_request` pull — until BOTH hold (`VLBarsRequestGate.WaitingFor`):
   at least one NT8 connection reports `PriceStatus == Connected`, and the
   trading-hours template the requests use (`CME US Index Futures ETH`) is loaded
-  with at least one session.
+  with at least one session. A template that still cannot be read 2 minutes after a
+  connection first read Connected no longer blocks (the request then uses the
+  instrument's own hours, as before the gate); the connection rule never lapses.
 - `bars_subscribe` received earlier is QUEUED per symbol (a second one for the
   same symbol merges: the union of timeframes, the deeper `bars_back`), logged
   with what it waits for, and run on the next connection-status change (after a

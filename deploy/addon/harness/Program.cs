@@ -162,6 +162,26 @@ class Program
         Check(NinjaTrader.Data.BarsRequest.Created.Count == c5 + 1 && !m5b.PendingRecreateForTest(), "G5 Connected: the queued rebuild runs once");
         m5b.DisposeAll();
 
+        // ---- G8: a template that never loads stops blocking 2 min after Connected ----
+        ResetNT8();
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, -1, true) == null,
+              "G8 pure: unreadable template + Connected long enough: READY (instrument hours, as before the gate)");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connecting") }, -1, true) != null,
+              "G8 pure: the grace never lifts the connection rule");
+        TradingHours.ThrowOnGet = true;
+        var m8 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        int c8 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m8, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c8, "G8 template unreadable just after Connected: waits");
+        Advance(60_000);
+        m8.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c8, "G8 still waits 60s after Connected");
+        Advance(61_000);
+        m8.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c8 + 1, "G8 121s after Connected: the subscribe runs on the instrument's hours");
+        m8.DisposeAll();
+        ResetNT8();
+
         // ---- G7: nothing queued -> a status change schedules nothing ----
         ResetNT8();
         var m7 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
