@@ -100,32 +100,32 @@ type box struct {
 	lockAcquireErr      error
 
 	// knobs
-	flat                         bool
-	addonConnected               bool
-	pollHook                     func()          // run at every fake-host sleep boundary (planner-wait tests)
-	driveCtx                     context.Context // non-nil overrides the drive context (cancellation pins)
-	addonBuild                   string          // what the running AddOn reports
-	manifestBuild                string          // the signed manifest's addon.build_id
-	refuseBoot                   map[string]bool
-	watchFail                    map[string]bool
-	rollbackFail                 bool
-	rollbackDistFail             bool   // RollbackTo restores binary+RELEASE, fails at dist, no kill of its own
-	addonRestoreFail             bool   // fakeHost.AddonRestore returns an error
-	noReconnect                  bool   // the AddOn never reconnects after the NT8 restart (guard #3 timeout)
-	reconnectSameSeq             bool   // the AddOn reconnects on the SAME accept_seq after restart (#5a)
-	reconnectOldBuild            bool   // the AddOn reconnects reporting the OLD build after restart (#5b)
-	noRollbackReconnect          bool   // F2: the AddOn does NOT come back after the rollback's second restart
-	addonBuildBeforeRestart      string // the build the AddOn ran before the FORWARD restart (captured at Start-Process)
-	addonRestored                bool   // fakeHost.AddonRestore ran: the OLD DLL is back in bin/Custom
-	nt8Running                   bool   // the fake NT8 process is alive (tasklist sees it)
+	flat                    bool
+	addonConnected          bool
+	pollHook                func()          // run at every fake-host sleep boundary (planner-wait tests)
+	driveCtx                context.Context // non-nil overrides the drive context (cancellation pins)
+	addonBuild              string          // what the running AddOn reports
+	manifestBuild           string          // the signed manifest's addon.build_id
+	refuseBoot              map[string]bool
+	watchFail               map[string]bool
+	rollbackFail            bool
+	rollbackDistFail        bool   // RollbackTo restores binary+RELEASE, fails at dist, no kill of its own
+	addonRestoreFail        bool   // fakeHost.AddonRestore returns an error
+	noReconnect             bool   // the AddOn never reconnects after the NT8 restart (guard #3 timeout)
+	reconnectSameSeq        bool   // the AddOn reconnects on the SAME accept_seq after restart (#5a)
+	reconnectOldBuild       bool   // the AddOn reconnects reporting the OLD build after restart (#5b)
+	noRollbackReconnect     bool   // F2: the AddOn does NOT come back after the rollback's second restart
+	addonBuildBeforeRestart string // the build the AddOn ran before the FORWARD restart (captured at Start-Process)
+	addonRestored           bool   // fakeHost.AddonRestore ran: the OLD DLL is back in bin/Custom
+	nt8Running              bool   // the fake NT8 process is alive (tasklist sees it)
 	// fix/nt8-autostart-1205: CloseMainWindow on NO NinjaTrader process fails the
 	// way the real powershell does ("You cannot call a method on a null-valued
 	// expression", exit 1) — the rollback re-restart's swallowed-error incident.
 	closeFailsWhenNotRunning bool
 	// fix/nt8-autostart-1205: optional /api/health facts (absent when nil/"").
-	healthNT8     map[string]NT8LinkView
-	healthCMEOpen *bool
-	healthReopens string
+	healthNT8                    map[string]NT8LinkView
+	healthCMEOpen                *bool
+	healthReopens                string
 	nt8HangsOnClose              bool   // TOCTOU: CloseMainWindow does NOT exit NT8 (a dialog/hang)
 	startDoesNotBringUp          bool   // Start-Process returns success but NT8 never comes up (restart-evidence gap)
 	startDelayPolls              int    // Start-Process launches, but tasklist does not see NT8 for this many polls (delayed healthy start)

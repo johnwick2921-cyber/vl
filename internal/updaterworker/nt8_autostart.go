@@ -323,15 +323,28 @@ func (w *Worker) connectedNow(ctx context.Context) (connected, known bool, detai
 		return false, false, "no running trader reports NT8"
 	}
 	var parts []string
+	allDown := true
 	for id, l := range links {
 		if l.Link == "up" && l.FeedStatus == "Connected" {
 			return true, true, ""
+		}
+		// DOWN is a value READ as down: the link down, or a price status that is
+		// not Connected. "UNKNOWN (no feed_status received)" (an AddOn that has not
+		// reported yet) is unknown, never down.
+		switch {
+		case l.Link == "down":
+		case l.Link == "up" && (l.FeedStatus == "Disconnected" || l.FeedStatus == "ConnectionLost" || l.FeedStatus == "Connecting" || l.FeedStatus == "Disconnecting"):
+		default:
+			allDown = false
 		}
 		short := id
 		if len(short) > 12 {
 			short = short[len(short)-12:]
 		}
 		parts = append(parts, fmt.Sprintf("…%s link=%s feed=%s", short, orNA(l.Link), orNA(l.FeedStatus)))
+	}
+	if !allDown {
+		return false, false, strings.Join(parts, "; ")
 	}
 	return false, true, strings.Join(parts, "; ")
 }

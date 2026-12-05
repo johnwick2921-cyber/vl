@@ -19,7 +19,10 @@ import (
 // Windows seam (runWin) — no real NinjaTrader is ever probed or started.
 
 // winCalls counts the fake Windows commands the worker issued.
-type winCalls struct{ starts, closes, stops, probes int }
+type winCalls struct {
+	starts, closes, stops, probes int
+	startAt                       []time.Time // the rig clock at each Start-Process
+}
 
 // countWin wraps the rig's fake Windows seam with counters.
 func countWin(r *rig) *winCalls {
@@ -30,6 +33,7 @@ func countWin(r *rig) *winCalls {
 		switch {
 		case strings.Contains(joined, "Start-Process"):
 			c.starts++
+			c.startAt = append(c.startAt, r.clock.Now())
 		case strings.Contains(joined, "CloseMainWindow"):
 			c.closes++
 		case strings.Contains(joined, "Stop-Process"):
@@ -327,9 +331,14 @@ func TestWatchdogRateLimitAndGiveUp(t *testing.T) {
 	r, calls := wdRig(t, true)
 	r.set(func() { r.startDoesNotBringUp = true }) // every start "succeeds" but NT8 never stays up
 	st := &wdState{}
-	for i := 0; i < 70; i++ { // 70 one-minute ticks
+	for i := 0; i < 70; i++ { // 70 one-minute ticks (each failed start also spends its own verify wait)
 		r.w.watchdogTick(t.Context(), st)
 		r.clock.Advance(time.Minute)
+	}
+	for i := 1; i < len(calls.startAt); i++ {
+		if gap := calls.startAt[i].Sub(calls.startAt[i-1]); gap < wdMinGap {
+			t.Fatalf("starts %d and %d are %s apart, want ≥ %s", i, i+1, gap, wdMinGap)
+		}
 	}
 	if calls.starts != wdMaxPerHour {
 		t.Fatalf("Start-Process calls in 70 min = %d, want %d (≤1 per 10 min, ≤6 per hour, then stop)", calls.starts, wdMaxPerHour)
@@ -466,6 +475,16 @@ func TestWatchdogAlertsOpenButNotConnected(t *testing.T) {
 	if calls.starts != 0 || calls.closes != 0 || calls.stops != 0 {
 		t.Fatal("a running NT8 must never be started, closed or stopped")
 	}
+	// an UNKNOWN feed status (no feed_status received yet) is not "down": no new
+	// episode starts on it
+	st2 := &wdState{}
+	r.set(func() {
+		r.healthNT8 = map[string]NT8LinkView{"trader-a": {Link: "up", FeedStatus: "UNKNOWN (no feed_status received)"}}
+	})
+	r.w.watchdogTick(t.Context(), st2)
+	if !st2.notConnSince.IsZero() {
+		t.Fatal("an unknown feed status must not start a not-connected episode")
+	}
 	// connected again ends the episode; a new outage alerts again
 	r.set(func() { r.healthNT8 = map[string]NT8LinkView{"trader-a": {Link: "up", FeedStatus: "Connected"}} })
 	r.w.watchdogTick(t.Context(), st)
@@ -498,9 +517,20 @@ func TestRecoveryNeededClearsItselfWhenTheOldAddOnAcks(t *testing.T) {
 	if s, _ := ReadHoldFor(r.data, boxJobID); s != HoldOurs {
 		t.Fatal("cleared before the AddOn acked the old build")
 	}
-	// NinjaTrader back on the OLD AddOn, new connection
-	r.set(func() { r.addonSeq++; r.addonConnected = true; r.addonConnectedAt = r.clock.Now() })
+	// NinjaTrader back on the OLD AddOn, new connection — but its ack names
+	// ANOTHER job: not this job's proof, nothing changes
+	r.set(func() {
+		r.addonSeq++
+		r.addonConnected = true
+		r.addonConnectedAt = r.clock.Now()
+		r.ackJob = "job-other-0001abcd"
+	})
 	r.clock.Advance(time.Second)
+	r.w.tryAutoRecover(t.Context())
+	if s, _ := ReadHoldFor(r.data, boxJobID); s != HoldOurs {
+		t.Fatal("cleared on an ack that is not this job's hold")
+	}
+	r.set(func() { r.ackJob = "" })
 	r.w.tryAutoRecover(t.Context())
 	if s, _ := ReadHoldFor(r.data, boxJobID); s != HoldAbsent {
 		t.Fatalf("hold %s after the proof, want released", s)
