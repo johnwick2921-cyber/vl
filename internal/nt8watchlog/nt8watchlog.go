@@ -206,3 +206,22 @@ func Pump(ctx context.Context, path string, push func(key, text string) bool, no
 		}
 	})
 }
+
+// Find returns the newest event of kind with id (any age), if any.
+func Find(path, kind, id string) (Event, bool) {
+	evs, _, _, err := ReadFrom(path, 0)
+	if err != nil {
+		return Event{}, false
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == kind && evs[i].ID == id {
+			return evs[i], true
+		}
+	}
+	return Event{}, false
+}
+
+// RecoveredSuffix is what the bot's job view appends to a recovery_needed job's
+// recovery_reason once the worker recorded its self-clear (KindRecovered, id
+// "job-<job id>"): the job file itself is immutable once finished.
+const RecoveredSuffix = " — RECOVERED automatically: "

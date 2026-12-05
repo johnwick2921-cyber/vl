@@ -118,6 +118,14 @@ type box struct {
 	addonBuildBeforeRestart      string // the build the AddOn ran before the FORWARD restart (captured at Start-Process)
 	addonRestored                bool   // fakeHost.AddonRestore ran: the OLD DLL is back in bin/Custom
 	nt8Running                   bool   // the fake NT8 process is alive (tasklist sees it)
+	// fix/nt8-autostart-1205: CloseMainWindow on NO NinjaTrader process fails the
+	// way the real powershell does ("You cannot call a method on a null-valued
+	// expression", exit 1) — the rollback re-restart's swallowed-error incident.
+	closeFailsWhenNotRunning bool
+	// fix/nt8-autostart-1205: optional /api/health facts (absent when nil/"").
+	healthNT8     map[string]NT8LinkView
+	healthCMEOpen *bool
+	healthReopens string
 	nt8HangsOnClose              bool   // TOCTOU: CloseMainWindow does NOT exit NT8 (a dialog/hang)
 	startDoesNotBringUp          bool   // Start-Process returns success but NT8 never comes up (restart-evidence gap)
 	startDelayPolls              int    // Start-Process launches, but tasklist does not see NT8 for this many polls (delayed healthy start)
@@ -569,6 +577,10 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 	for _, a := range args {
 		if strings.Contains(a, "CloseMainWindow") {
 			b.mu.Lock()
+			if b.closeFailsWhenNotRunning && !b.nt8Running {
+				b.mu.Unlock()
+				return []byte("You cannot call a method on a null-valued expression."), errors.New("exit status 1")
+			}
 			if !b.nt8HangsOnClose {
 				b.nt8Running = false
 				b.addonConnected = false // the census disappears when NT8 exits
@@ -1254,7 +1266,19 @@ func (b *box) serveApp(w http.ResponseWriter, r *http.Request) {
 			rev = b.healthRev
 		}
 		b.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "time": "x", "revision": rev})
+		body := map[string]any{"status": "ok", "time": "x", "revision": rev}
+		b.mu.Lock()
+		if b.healthNT8 != nil {
+			body["nt8"] = b.healthNT8
+		}
+		if b.healthCMEOpen != nil {
+			body["cme_open"] = *b.healthCMEOpen
+		}
+		if b.healthReopens != "" {
+			body["cme_reopens_at"] = b.healthReopens
+		}
+		b.mu.Unlock()
+		json.NewEncoder(w).Encode(body)
 	case "/api/maintenance":
 		if auth() {
 			json.NewEncoder(w).Encode(b.maintenanceView())

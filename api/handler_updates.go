@@ -15,6 +15,7 @@ import (
 
 	"vl/auth"
 	"vl/config"
+	"vl/internal/nt8watchlog"
 	"vl/internal/updateauth"
 	"vl/internal/updatereadiness"
 	"vl/internal/updaterjob"
@@ -1085,5 +1086,15 @@ func (s *Server) handleUpdatesJob(c *gin.Context) {
 		c.JSON(http.StatusOK, updaterjob.Receipts(j))
 		return
 	}
-	c.JSON(http.StatusOK, updaterjob.View(j))
+	v := updaterjob.View(j)
+	// fix/nt8-autostart-1205: a recovery_needed job whose rollback finished by
+	// itself once NinjaTrader came back on the previous AddOn (the worker's
+	// self-clear, recorded in the nt8 ledger because a finished job file is
+	// immutable) says so in its recovery_reason. Same keys, same shape.
+	if j.State == updaterjob.StateRecoveryNeeded {
+		if e, ok := nt8watchlog.Find(nt8watchlog.Path(trader.MaintenanceDataDir()), nt8watchlog.KindRecovered, "job-"+j.JobID); ok {
+			v.RecoveryReason += nt8watchlog.RecoveredSuffix + e.Text
+		}
+	}
+	c.JSON(http.StatusOK, v)
 }

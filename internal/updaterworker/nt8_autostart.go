@@ -54,14 +54,17 @@ import (
 // every automatic NinjaTrader start (the Update's own restart step is unchanged).
 const nt8AutostartEnv = "NT8_AUTOSTART"
 
-// nt8AutostartEnabled reads the switch NOW (a test seam).
-var nt8AutostartEnabled = func() bool {
+// nt8AutostartFromEnv reads the switch NOW.
+func nt8AutostartFromEnv() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(nt8AutostartEnv))) {
 	case "off", "0", "false", "no":
 		return false
 	}
 	return true
 }
+
+// nt8AutostartEnabled is the switch read (a test seam over nt8AutostartFromEnv).
+var nt8AutostartEnabled = nt8AutostartFromEnv
 
 const (
 	// ackWaitProbeEvery bounds the tasklist probes inside an ack wait.
@@ -425,32 +428,23 @@ func (w *Worker) watchdogTick(ctx context.Context, st *wdState) {
 // ── 3. auto-recovery of rollbackAddonDown ───────────────────────────────────
 
 // autoRecoverable: a recovery_needed job whose ONLY unproven part is the AddOn's
-// return on the old build after a proven rollback, and that has not already
-// recovered itself.
+// return on the old build after a proven rollback.
 func autoRecoverable(j updaterjob.Job) bool {
-	if j.State != updaterjob.StateRecoveryNeeded || j.RecoveryReason != rollbackAddonDown {
-		return false
-	}
-	for _, r := range j.Receipts {
-		if r.Step == autoRecoveryStep {
-			return false
-		}
-	}
-	return true
+	return j.State == updaterjob.StateRecoveryNeeded && j.RecoveryReason == rollbackAddonDown
 }
 
-// autoRecoveryStep is the receipt the auto-recovery appends.
-const autoRecoveryStep = "auto_recovery"
-
-// autoRecoveredSuffix is appended to the job's recovery_reason (an existing key:
-// no new persisted key — Release 1 reads the file unchanged).
-const autoRecoveredSuffix = " — RECOVERED automatically"
+// recoveredEventID is the ledger id of a job's self-clear (nt8watchlog
+// KindRecovered): the bot's job view reads it (api handleUpdatesJob), because a
+// finished job file is IMMUTABLE (updaterjob.Write refuses to extend it) and
+// Release 1 must read every file — so the record lives beside it, not in it.
+func recoveredEventID(jobID string) string { return "job-" + jobID }
 
 // tryAutoRecover clears every auto-recoverable job whose proof now holds. The job
-// stays recovery_needed (the state table has no edge out of it, and Release 1
-// must read every file); what the recovery steps asked a human to do — prove the
-// AddOn is back on the previous build, clear this job's hold, release its lock —
-// is done here, and recorded as a receipt and in recovery_reason.
+// file stays recovery_needed (finished files are immutable; the state table has
+// no edge out of it; Release 1 must read it); what its recovery steps asked a
+// human to do LAST — prove the AddOn is back on the previous build, clear this
+// job's hold, release its lock — is done here, and recorded in the nt8watchlog
+// ledger (the owner push + the job view's recovery_reason) and the worker log.
 func (w *Worker) tryAutoRecover(ctx context.Context) {
 	w.mu.Lock()
 	busy := w.active != ""
@@ -464,6 +458,9 @@ func (w *Worker) tryAutoRecover(ctx context.Context) {
 	}
 	for _, j := range jobs {
 		if !autoRecoverable(j) {
+			continue
+		}
+		if _, done := nt8watchlog.Find(nt8watchlog.Path(w.dataDir()), nt8watchlog.KindRecovered, recoveredEventID(j.JobID)); done {
 			continue
 		}
 		if s, _ := ReadHoldFor(w.dataDir(), j.JobID); s != HoldOurs {
@@ -514,37 +511,18 @@ func (w *Worker) autoRecoverProof(ctx context.Context, j updaterjob.Job) string 
 
 func (w *Worker) autoRecover(j updaterjob.Job) {
 	start := w.host.Now()
-	ev := map[string]string{"proof": "the AddOn acks this job's hold on the old build over a new connection; health serves the pre-update build"}
-	if j.NT8 != nil {
-		ev["old_build"] = j.NT8.AckedBuildID
-	}
 	err := w.autoRecoveryReleaseHold(j.JobID)
-	if err == nil {
-		ev["hold"] = "released"
-	} else {
-		ev["hold"] = "release failed"
+	hold := "released"
+	if err != nil {
+		hold = "release failed: " + clipText(err.Error())
 	}
 	lrec := w.lockReleaseReceipt(lockSessionFor(j.JobID), w.host.Now())
-	if lrec.Evidence != nil {
-		ev["lock"] = lrec.Evidence["outcome"]
-	}
+	lock := lrec.Evidence["outcome"]
 	if err == nil && !lrec.OK {
 		err = fmt.Errorf("the main-tree lock: %s", lrec.Err)
 	}
-	rc := updaterjob.Receipt{Step: autoRecoveryStep, StartedAt: start, EndedAt: w.host.Now(), OK: err == nil, Evidence: ev}
 	if err != nil {
-		rc.Err = clipText(err.Error())
-	}
-	if _, uerr := w.update(j.JobID, updaterjob.StateRecoveryNeeded, updaterjob.PhaseDone, func(k *updaterjob.Job) error {
-		if err == nil {
-			k.RecoveryReason = clipText(k.RecoveryReason + autoRecoveredSuffix + " at " + ctClock(start) + ": NinjaTrader is back on the previous AddOn; this job's hold and lock were released")
-		}
-		return k.AddReceipt(rc, w.now(*k))
-	}); uerr != nil {
-		w.logf("updater: job %s: auto-recovery could not be recorded: %v", j.JobID, uerr)
-	}
-	if err != nil {
-		w.logf("updater: job %s: auto-recovery failed: %v (recovery_needed stays)", j.JobID, err)
+		w.logf("updater: job %s: auto-recovery failed (hold %s, lock %s): %v — recovery_needed stays, the steps in `vl-updater recovery` apply", j.JobID, hold, orNA(lock), err)
 		return
 	}
 	w.mu.Lock()
@@ -552,8 +530,13 @@ func (w *Worker) autoRecover(j updaterjob.Job) {
 		w.stopped = ""
 	}
 	w.mu.Unlock()
-	w.logf("updater: job %s: RECOVERED automatically — the AddOn is back on the previous build; hold and lock released", j.JobID)
-	w.pushNT8Event(nt8watchlog.KindRecovered, "job-"+j.JobID,
+	old := ""
+	if j.NT8 != nil {
+		old = j.NT8.AckedBuildID
+	}
+	w.logf("updater: job %s: RECOVERED automatically at %s — the AddOn acks this job's hold on the previous build %s over a new connection and health serves %s; hold %s, lock %s",
+		j.JobID, ctClock(start), orNA(old), j.Install.SHA, hold, orNA(lock))
+	w.pushNT8Event(nt8watchlog.KindRecovered, recoveredEventID(j.JobID),
 		"✅ vl — the Update "+j.ReleaseID+" finished its rollback at "+ctClock(start)+": NinjaTrader is back on the previous AddOn, the maintenance hold is released and trading resumed on the previous build.")
 }
 
