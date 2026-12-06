@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"vl/internal/nt8watchlog"
 	"vl/internal/updaterjob"
 	"vl/internal/updaterjob/release1schema"
+	"vl/internal/updaterwire"
+	ninjatrader "vl/provider/ninjatrader"
 )
 
 // release1Readable: the job file this round writes (new evidence keys, the new
@@ -539,3 +542,27 @@ func TestNotConnectedAlertNamesWhichLinkIsDown(t *testing.T) {
 		})
 	}
 }
+
+// GUIDE CONTENT LAW: the Updates guide names the round-2 rules from the code's
+// own constants — the off-switch file, the installer images, the 2-minute
+// confirmation, the AddOn build — and tells the owner THIS install runs on the
+// old updater (no automatic start inside its own steps).
+func TestGuideSaysTheRound2Rules(t *testing.T) {
+	g := updatesGuide(t)
+	for _, want := range []string{
+		"data/" + updaterwireDir() + "/" + nt8AutostartOffFile,
+		nt8InstallerImages[0], nt8InstallerImages[1],
+		"two checks at least " + strconv.Itoa(int(wdConfirm/time.Minute)) + " minutes apart",
+		"Today’s AddOn is " + ninjatrader.ExpectedAddonBuild,
+		"530f233cf",
+		"keep NinjaTrader open and watch this one install",
+		"no longer compares connection numbers",
+		"AddOn link down",
+	} {
+		if !strings.Contains(g, want) {
+			t.Errorf("the Updates guide must say %q", want)
+		}
+	}
+}
+
+func updaterwireDir() string { return updaterwire.UpdaterDirName }

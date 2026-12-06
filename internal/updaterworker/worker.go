@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vl/internal/updaterjob"
+	"vl/internal/updaterwire"
 	"vl/safe"
 )
 
@@ -269,8 +270,9 @@ func (w *Worker) Start(ctx context.Context) (StartReport, error) {
 	if w.cfg.NT8Watchdog {
 		// fix/nt8-autostart-1205: NT8 auto-start + recovery_needed self-clear.
 		safe.GoNamed("updater-nt8-watchdog", func() { w.runNT8Watchdog(ctx) })
-		w.logf("updater: nt8 watchdog: on — %s=%s · starts NinjaTrader when it is not running and the CME calendar is open or opens within %s (≤1 per %s, ≤%d per hour, then a P0) · never during an Update hold · never stops it · calendar=the bot's /api/health cme_open (weekly Globex schedule while the bot is down)",
-			nt8AutostartEnv, onOff(nt8AutostartEnabled()), wdMarketLead, wdMinGap, wdMaxPerHour)
+		off := w.autostartOff()
+		w.logf("updater: nt8 watchdog: on — automatic starts %s · starts NinjaTrader when it is read not running on two ticks ≥%s apart, no NinjaTrader installer (%s) runs, and the CME calendar is open or opens within %s (≤1 per %s, ≤%d per hour, then a P0) · never during an Update hold · never stops it · off switch: %s=off or the file data/%s/%s (read every tick; it also gates the Update waits' start and the rollback's NinjaTrader restart) · calendar=the bot's /api/health cme_open (weekly Globex schedule while the bot is down)",
+			orIf(off == "", "allowed now", "OFF now ("+off+")"), wdConfirm, strings.Join(nt8InstallerImages, ", "), wdMarketLead, wdMinGap, wdMaxPerHour, nt8AutostartEnv, updaterwire.UpdaterDirName, nt8AutostartOffFile)
 	}
 	if rep.Active != "" {
 		w.signal()

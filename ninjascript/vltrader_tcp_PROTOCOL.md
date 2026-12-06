@@ -905,7 +905,39 @@ disconnect retires it. No real entry is sent before the ack.
 - A bot restart (NT8 keeps running): the new connection resets the AddOn's seq
   floor, so the new process's set is accepted and acked.
 
-## Connected gate (2026-12-05) — build `2026-12-05-a`
+## Connected gate (2026-12-05) — build `2026-12-05-a`, revised in `2026-12-05-b`
+
+**`2026-12-05-b` (review round 2) replaces the connection rule of `-a`** (the
+`-a` text below is kept as the record): the connection that must read
+`PriceStatus == Connected` is the one that SERVES the requested instrument
+(`Instrument.GetMarketDataConnection()`, a public NinjaTrader.Core instance
+method — present in the box's NinjaTrader.Core.dll, read by reflection; when it
+returns null, throws, or names a connection not in `Connection.Connections`,
+EVERY price connection — every connection whose `PriceStatus` is not
+`Disconnected` — must qualify instead), never "any" connection (this box runs two
+price connections, `"lucid "` and `"tardeify"`), and it must have read
+`Connected` WITHOUT A BREAK for `ConnectedStableMs` = 30 s, counted from the
+AddOn's start (a connection already Connected then) or from its last transition
+into `Connected` (every `ConnectionStatusUpdate` carries the connection's name
+and its previous status to `OnDataConnectionStatusChanged(name, status, prev)`;
+any other status stops the clock). Reason: the crash came 19 ms after
+`HdsClient.ProcessStartupInfo` pushed the trading-hours updates
+(trace.20261205.00001 ~147–175), and that push is NOT ordered after `Connected`
+(the 15:09 run: it arrived 1.3 s BEFORE "lucid" read Connected), so "Connected
+now" is no proof NT8 has settled. The retry is scheduled for the moment the
+window completes; the trading-hours grace (2 min) counts from the same clock;
+`GateRetryTick` probes FIRST and then takes the queue in one `subsLock` section.
+A history pull is gated on ITS contract's serving connection. The `barsBack`
+(count) form of `BarsRequest` is KEPT: the `(instrument, from, to)` form would skip
+NT8's count-to-days conversion (`GetNewLookBackDays`/`CountTradingDays`, the crash
+path) but cannot give Go the same bars — a calendar window holds a variable bar
+count (weekends, holidays, the daily break, early closes), so it either delivers
+fewer than `bars_back` (Go sees less history than today) or over-fetches by an
+unknown margin — and that NT8's from/to path never walks the session iterator is
+not provable from the public API. Expect the first bars ~30 s after NinjaTrader
+opens or reconnects. Still no wire change.
+
+### `2026-12-05-a` (the first version, superseded above)
 
 No wire change: `PROTOCOL_VERSION`, every frame and every field are unchanged.
 This section records a TIMING rule the AddOn now keeps on its side of the wire.

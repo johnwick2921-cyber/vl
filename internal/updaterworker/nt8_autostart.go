@@ -43,12 +43,31 @@ import (
 //     30 min → start it (≤ once per 10 min, ≤ 6 tries per hour, then stop and P0
 //     "NT8 could not be started"); NT8 running but its data connection not
 //     Connected for 10 min → P0 "NT8 is open but not logged in/connected". Never
-//     during an Update (a running job, or any hold on disk — except the one
-//     recovery_needed case below, whose old AddOn is already restored). Never
-//     stops or kills NinjaTrader. NT8_AUTOSTART=off disables every auto-start.
+//     during an Update (a running job, or any hold on disk — except the
+//     recovery_needed cases below, whose old AddOn is already restored). Never
+//     stops or kills NinjaTrader. NT8_AUTOSTART=off (or the off-switch file)
+//     disables every auto-start.
 //  3. auto-recovery — a job that ended recovery_needed with rollbackAddonDown
 //     clears itself once the AddOn acks the OLD build again: the same proof
 //     verifyRollbackAddon waited for, read later.
+//
+// REVIEW ROUND 2 (independent review, 2026-12-05):
+//   - P1-1: the rollback / self-clear proof never compares accept_seq numbers
+//     (per bot process; the rollback restarts the bot — the old AddOn came back
+//     as seq 1 of the relaunched bot, the pre-update connection had been 1).
+//     It is rollbackAckProof: this job's held ack, the previous build, received
+//     after the rollback's NinjaTrader restart began, health on the pre-update
+//     build.
+//   - P2-1: a start needs "not running" on two reads ≥ wdConfirm apart (the ack
+//     waits: ≥ ackWaitProbeEvery), never while NinjaTrader's own updater
+//     (ntau.exe) or its MSI (msiexec.exe) runs; the off switch is also a FILE
+//     (data/updater/nt8-autostart.off, read every tick) and gates the rollback's
+//     NinjaTrader restart too (recovery_needed says so, and clears itself).
+//   - P3-4: the not-connected P0 names the AddOn link vs the data connection,
+//     and the AddOn-link one is not pushed twice for one outage.
+//   - P3-5/P3-6: a failed lock release in the self-clear is recorded and
+//     retried; a rollback whose re-restart failed (or was switched off) with the
+//     old DLL restored is watchdog- and self-clear-eligible.
 //
 // Owner pushes go through internal/nt8watchlog (a ledger the bot pushes from).
 
@@ -773,11 +792,11 @@ func (w *Worker) runNT8Watchdog(ctx context.Context) {
 	}
 }
 
-func onOff(b bool) string {
-	if b {
-		return "on"
+func orIf(cond bool, yes, no string) string {
+	if cond {
+		return yes
 	}
-	return "off"
+	return no
 }
 
 // rollbackRestartNT8 (fix/nt8-autostart-1205) restarts NinjaTrader after the

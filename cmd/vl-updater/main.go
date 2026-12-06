@@ -211,7 +211,8 @@ func serve(t updaterworker.Target, stderr io.Writer) int {
 		FriendHost:     strings.TrimSpace(os.Getenv("TUNNEL_IP")),
 		// fix/nt8-autostart-1205: the NT8 watchdog (auto-start when the market
 		// is open or opens within 30 min, never during an Update hold) and the
-		// recovery_needed self-clear. NT8_AUTOSTART=off disables every start.
+		// recovery_needed self-clear. NT8_AUTOSTART=off or the file
+		// data/updater/nt8-autostart.off (read every tick) disables every start.
 		// The market window is the bot's own calendar (/api/health cme_open,
 		// cme_reopens_at) and, while the bot is down, the weekly Globex schedule.
 		NT8Watchdog: true,
