@@ -1123,19 +1123,32 @@ func (w *Worker) stepRollback(ctx context.Context, j updaterjob.Job) stepResult 
 			// 6461660a, 2026-12-05 13:28:50, 0.3 s; NinjaTrader stayed closed until
 			// 15:08). Now: a running NinjaTrader is stopped and proven exited, a
 			// closed one is simply started, and the start is proven running.
+			// round 2 (P2-1/P3-3): NT8_AUTOSTART=off or the off-switch file gates
+			// this restart too. A rollback that therefore cannot load the old
+			// AddOn ends recovery_needed SAYING so (rollbackAutostartOffReason) —
+			// it clears itself once the owner opens NinjaTrader by hand and the
+			// old AddOn acks (autoRecoverable).
+			if off := w.autostartOff(); off != "" {
+				rev["outcome"] = "skipped: NT8 auto-start is off (" + off + ")"
+				oerr := errors.New(rollbackAutostartOffReason(off))
+				receipts = append(receipts, w.receipt("nt8_rerestart", rs, rev, oerr))
+				return stepResult{receipts: receipts, err: oerr, reason: clipText(oerr.Error())}
+			}
 			nerr := w.rollbackRestartNT8(ctx, rev)
 			if nerr != nil {
 				rev["outcome"] = "failed"
 				receipts = append(receipts, w.receipt("nt8_rerestart", rs, rev, nerr))
-				return stepResult{receipts: receipts, err: nerr, reason: clipText("NT8 could not be restarted to load the old AddOn after the rollback: " + nerr.Error())}
+				return stepResult{receipts: receipts, err: nerr, reason: clipText(rollbackReRestartFailed + ": " + nerr.Error())}
 			}
 			rev["outcome"] = "restarted"
 			receipts = append(receipts, w.receipt("nt8_rerestart", rs, rev, nil))
 			// F2 (release #34): never report rolled_back + "trading normal" while
-			// the AddOn is down — prove it came back on the OLD build over a NEW
-			// accept_seq, bounded at the same 5 minutes as the forward reconnect.
+			// the AddOn is down — prove it came back on the OLD build, bounded at
+			// the same 5 minutes as the forward reconnect. Round 2 (P1-1): the
+			// proof is an ack of THIS job received after rs (never an accept_seq
+			// floor — the rollback just restarted the bot, whose counter restarts).
 			aev := map[string]string{}
-			if aerr := w.verifyRollbackAddonEv(ctx, j, aev); aerr != nil {
+			if aerr := w.verifyRollbackAddonEv(ctx, j, aev, rs); aerr != nil {
 				aev["outcome"] = "failed"
 				receipts = append(receipts, w.receipt("addon_rollback_reconnect", rs, aev, aerr))
 				return stepResult{receipts: receipts, err: aerr, reason: clipText(aerr.Error())}
@@ -1200,6 +1213,19 @@ func (w *Worker) stepReleaseHold(ctx context.Context, j updaterjob.Job) stepResu
 		res.set = func(k *updaterjob.Job) { k.Friends = friends }
 	}
 	return res
+}
+
+// rollbackReRestartFailed prefixes the recovery reason of a rollback whose
+// NinjaTrader re-restart failed (the old DLL is already restored then).
+const rollbackReRestartFailed = "NT8 could not be restarted to load the old AddOn after the rollback"
+
+// rollbackAutostartOffPrefix / rollbackAutostartOffReason (round 2, P2-1): the
+// recovery reason of a rollback whose NinjaTrader re-restart the off switch
+// skipped — the previous AddOn is restored on disk but not loaded.
+const rollbackAutostartOffPrefix = "NT8 auto-start is off"
+
+func rollbackAutostartOffReason(off string) string {
+	return rollbackAutostartOffPrefix + " (" + off + "): the rollback did not restart NinjaTrader, so the previous AddOn is restored on disk but NOT loaded — restart NinjaTrader by hand; this Update clears itself once the AddOn acks the previous build"
 }
 
 // autoRecoveryReleaseHold (fix/nt8-autostart-1205) is the hold release of the

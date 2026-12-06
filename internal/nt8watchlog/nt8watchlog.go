@@ -42,7 +42,49 @@ const (
 	KindNotConnected = "nt8-not-connected"
 	// KindRecovered: a recovery_needed Update cleared itself.
 	KindRecovered = "nt8-recovered"
+	// KindRecoverLockPending (round 2, P3-5): a self-clear released the job's
+	// hold but its main-tree lock release failed; the worker retries the lock
+	// release every tick and records KindRecovered once it succeeds. This line
+	// is the durable record of that half-done step (a worker restart reads it).
+	KindRecoverLockPending = "nt8-recover-lock-pending"
 )
+
+// BotLinkDownKind is the bot's own NT8-link-down P0 kind (trader
+// alertKindNT8LinkDown, pinned equal by trader's parity test), whose episode id
+// is LinkDownEpisodeID(spell start).
+const BotLinkDownKind = "nt8-link-down"
+
+// LinkDownEpisodeID is the episode id of a link-down spell that started at t —
+// the bot's nt8-link-down key tail ("linkdown:<unix>") and the id the worker's
+// AddOn-link-down nt8-not-connected event carries for the SAME outage.
+func LinkDownEpisodeID(t time.Time) string { return fmt.Sprintf("linkdown:%d", t.Unix()) }
+
+// SupersededBy (round 2, P3-4: one P0 per outage) names the bot key that
+// already covers an event key, or "": the worker's "NT8 open but the AddOn link
+// is down" alert for a link-down spell the bot's nt8-link-down P0 already
+// reported is the same outage told twice. The pump skips it when that key was
+// spoken (ownerpush.Spoken).
+func SupersededBy(key string) string {
+	prefix := KindNotConnected + "|linkdown:"
+	if !strings.HasPrefix(key, prefix) {
+		return ""
+	}
+	return BotLinkDownKind + "|" + strings.TrimPrefix(key, KindNotConnected+"|")
+}
+
+// SuppressSuperseded wraps an owner push: a key SupersededBy a key spoken
+// already is not pushed (logged instead) and reads as not accepted.
+func SuppressSuperseded(push func(key, text string) bool, spoken func(key string) bool, logf func(string, ...any)) func(key, text string) bool {
+	return func(key, text string) bool {
+		if sup := SupersededBy(key); sup != "" && spoken != nil && spoken(sup) {
+			if logf != nil {
+				logf("nt8 watchdog pushes: %s not pushed — the bot's %s already told the owner about this outage (one P0 per outage)", key, sup)
+			}
+			return false
+		}
+		return push(key, text)
+	}
+}
 
 // MaxAge is how old an event may be and still be pushed.
 const MaxAge = 30 * time.Minute

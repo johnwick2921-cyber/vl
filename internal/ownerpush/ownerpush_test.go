@@ -294,3 +294,27 @@ func (c *testClock) Advance(d time.Duration) {
 	c.t = c.t.Add(d)
 	c.mu.Unlock()
 }
+
+// fix/nt8-autostart-1205 round 2 (P3-4): Spoken is true once a key was pushed or
+// withdrawn (the nt8 watchdog's pump asks it so one outage gets one P0), false
+// for a key never seen and on a nil pusher.
+func TestSpokenReportsPushedAndCancelledKeys(t *testing.T) {
+	s := &sink{}
+	p := New(s.send)
+	if p.Spoken("nt8-link-down|linkdown:1") {
+		t.Fatal("a key never pushed is not spoken")
+	}
+	p.Push("nt8-link-down|linkdown:1", "down")
+	p.Flush()
+	if !p.Spoken("nt8-link-down|linkdown:1") {
+		t.Fatal("a pushed key is spoken")
+	}
+	p.Cancel("nt8-link-down|linkdown:2")
+	if !p.Spoken("nt8-link-down|linkdown:2") {
+		t.Fatal("a withdrawn key is spoken for")
+	}
+	var nilP *Pusher
+	if nilP.Spoken("x|y") {
+		t.Fatal("nil pusher")
+	}
+}

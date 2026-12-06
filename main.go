@@ -453,7 +453,9 @@ func main() {
 		// closed (and says when it cannot, or when NT8 runs unconnected); it has no
 		// Telegram, so it appends its events to a ledger this pump pushes from.
 		nt8Ledger := nt8watchlog.Path(filepath.Dir(cfg.DBPath))
-		nt8watchlog.Pump(context.Background(), nt8Ledger, ownerpush.Push, time.Now, 30*time.Second, logger.Infof)
+		// round 2 (P3-4): an "AddOn link down" event for a spell the bot's own
+		// nt8-link-down P0 already reported is not pushed again (one P0 per outage).
+		nt8watchlog.Pump(context.Background(), nt8Ledger, nt8watchlog.SuppressSuperseded(ownerpush.Push, ownerpush.Spoken, logger.Infof), time.Now, 30*time.Second, logger.Infof)
 		logger.Infof("🔁 nt8 watchdog pushes: %s -> owner push (kinds %s, %s, %s, %s) · every 30s · events older than %s are not pushed", nt8Ledger,
 			nt8watchlog.KindStarted, nt8watchlog.KindStartFailed, nt8watchlog.KindNotConnected, nt8watchlog.KindRecovered, nt8watchlog.MaxAge)
 	} else {

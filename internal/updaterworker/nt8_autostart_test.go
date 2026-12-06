@@ -197,7 +197,7 @@ func TestRollbackStartsANT8ThatAlreadyCrashed(t *testing.T) {
 // The shadowed error, pinned on its own: a re-restart whose START fails must
 // read failed, never "restarted".
 func TestRollbackReRestartFailureIsNeverRestarted(t *testing.T) {
-	enableAutostart(t, false) // isolate the re-restart itself (no wait-time start)
+	enableAutostart(t, true) // round 2: off would now SKIP the re-restart (its own pin); the AddOn never reconnects, so NinjaTrader stays up and the wait starts nothing
 	r := newRig(t, withCSChanged())
 	writeFile(r.t, filepath.Join(r.nt8docs, "bin", "Custom", "VL.AddOn.dll"), "old AddOn DLL\n")
 	r.set(func() { r.noReconnect = true })
@@ -233,31 +233,40 @@ func TestDecideNT8Watchdog(t *testing.T) {
 	now := time.Date(2026, 12, 7, 9, 0, 0, 0, logger.CTLocation()) // a Monday
 	base := wdIn{Now: now, Enabled: true, MarketKnown: true, MarketWindow: true}
 	cases := []struct {
-		name string
-		in   func(wdIn) wdIn
-		st   wdState
-		want wdAction
+		name  string
+		in    func(wdIn) wdIn
+		st    wdState
+		want  wdAction
+		fresh bool // round 2: the FIRST not-running sample (no confirmed streak yet)
 	}{
-		{"closed + open market → start", func(i wdIn) wdIn { return i }, wdState{}, wdStart},
-		{"NT8_AUTOSTART=off", func(i wdIn) wdIn { i.Enabled = false; return i }, wdState{}, wdNone},
-		{"an Update job runs", func(i wdIn) wdIn { i.JobActive = "j1"; return i }, wdState{}, wdNone},
-		{"a hold is on disk", func(i wdIn) wdIn { i.HoldBlocks = "a maintenance hold"; return i }, wdState{}, wdNone},
-		{"probe error", func(i wdIn) wdIn { i.ProbeErr = errFakeStart; return i }, wdState{}, wdNone},
-		{"running", func(i wdIn) wdIn { i.Running = true; return i }, wdState{}, wdNone},
-		{"no calendar", func(i wdIn) wdIn { i.MarketKnown = false; return i }, wdState{}, wdNone},
-		{"market closed (weekend)", func(i wdIn) wdIn { i.MarketWindow = false; return i }, wdState{}, wdNone},
-		{"last try 9 min ago", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{now.Add(-9 * time.Minute)}}, wdNone},
-		{"last try 10 min ago", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{now.Add(-10 * time.Minute)}}, wdStart},
+		{"closed + open market, confirmed 2 min apart → start", func(i wdIn) wdIn { return i }, wdState{}, wdStart, false},
+		{"closed + open market, FIRST sample → confirm, no start", func(i wdIn) wdIn { return i }, wdState{}, wdNone, true},
+		{"closed, streak only 1 min old → no start", func(i wdIn) wdIn { return i }, wdState{notRunningSince: now.Add(-time.Minute)}, wdNone, false},
+		{"ntau.exe (NT8's own updater) running", func(i wdIn) wdIn { i.Installer = "ntau.exe"; return i }, wdState{}, wdNone, false},
+		{"msiexec.exe running", func(i wdIn) wdIn { i.Installer = "msiexec.exe"; return i }, wdState{}, wdNone, false},
+		{"installer probe error", func(i wdIn) wdIn { i.InstallerErr = errFakeStart; return i }, wdState{}, wdNone, false},
+		{"NT8_AUTOSTART=off", func(i wdIn) wdIn { i.Enabled = false; return i }, wdState{}, wdNone, false},
+		{"an Update job runs", func(i wdIn) wdIn { i.JobActive = "j1"; return i }, wdState{}, wdNone, false},
+		{"a hold is on disk", func(i wdIn) wdIn { i.HoldBlocks = "a maintenance hold"; return i }, wdState{}, wdNone, false},
+		{"probe error", func(i wdIn) wdIn { i.ProbeErr = errFakeStart; return i }, wdState{}, wdNone, false},
+		{"running", func(i wdIn) wdIn { i.Running = true; return i }, wdState{}, wdNone, false},
+		{"no calendar", func(i wdIn) wdIn { i.MarketKnown = false; return i }, wdState{}, wdNone, false},
+		{"market closed (weekend)", func(i wdIn) wdIn { i.MarketWindow = false; return i }, wdState{}, wdNone, false},
+		{"last try 9 min ago", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{now.Add(-9 * time.Minute)}}, wdNone, false},
+		{"last try 10 min ago", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{now.Add(-10 * time.Minute)}}, wdStart, false},
 		{"6 tries in the hour → give up", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{
 			now.Add(-59 * time.Minute), now.Add(-50 * time.Minute), now.Add(-40 * time.Minute),
-			now.Add(-30 * time.Minute), now.Add(-20 * time.Minute), now.Add(-10 * time.Minute)}}, wdGiveUp},
+			now.Add(-30 * time.Minute), now.Add(-20 * time.Minute), now.Add(-10 * time.Minute)}}, wdGiveUp, false},
 		{"6 tries but the oldest is > 1 h old", func(i wdIn) wdIn { return i }, wdState{attempts: []time.Time{
 			now.Add(-61 * time.Minute), now.Add(-50 * time.Minute), now.Add(-40 * time.Minute),
-			now.Add(-30 * time.Minute), now.Add(-20 * time.Minute), now.Add(-10 * time.Minute)}}, wdStart},
-		{"gave up stays quiet", func(i wdIn) wdIn { return i }, wdState{gaveUp: true}, wdNone},
+			now.Add(-30 * time.Minute), now.Add(-20 * time.Minute), now.Add(-10 * time.Minute)}}, wdStart, false},
+		{"gave up stays quiet", func(i wdIn) wdIn { return i }, wdState{gaveUp: true}, wdNone, false},
 	}
 	for _, c := range cases {
 		st := c.st
+		if st.notRunningSince.IsZero() && !c.fresh {
+			st.notRunningSince = now.Add(-wdConfirm) // a streak confirmed 2 min ago
+		}
 		if got, why := decideNT8Watchdog(c.in(base), &st); got != c.want {
 			t.Errorf("%s: action %d (%s), want %d", c.name, got, why, c.want)
 		}
@@ -307,6 +316,8 @@ func wdRig(t *testing.T, window bool) (*rig, *winCalls) {
 func TestWatchdogStartsAClosedNT8WhenTheMarketIsOpen(t *testing.T) {
 	r, calls := wdRig(t, true)
 	st := &wdState{}
+	r.w.watchdogTick(t.Context(), st) // round 2: the first not-running sample only
+	r.clock.Advance(wdConfirm)
 	r.w.watchdogTick(t.Context(), st)
 	if calls.starts != 1 {
 		t.Fatalf("Start-Process calls = %d, want 1", calls.starts)
@@ -410,7 +421,10 @@ func TestWatchdogNeverStartsOnAClosedWeekend(t *testing.T) {
 	r.clock.mu.Lock()
 	r.clock.t = time.Date(2026, 12, 6, 16, 31, 0, 0, logger.CTLocation())
 	r.clock.mu.Unlock()
-	r.w.watchdogTick(t.Context(), &wdState{})
+	sun := &wdState{}
+	r.w.watchdogTick(t.Context(), sun) // round 2: confirmed on a tick 2 min later
+	r.clock.Advance(wdConfirm)
+	r.w.watchdogTick(t.Context(), sun)
 	if calls.starts != 1 {
 		t.Fatalf("Sunday 16:31: want one start, got %d", calls.starts)
 	}
@@ -469,7 +483,7 @@ func TestWatchdogAlertsOpenButNotConnected(t *testing.T) {
 		r.clock.Advance(time.Minute)
 	}
 	evs := ledger(t, r)
-	if len(evs) != 1 || evs[0].Kind != nt8watchlog.KindNotConnected || !strings.Contains(evs[0].Text, "NT8 is open but not logged in/connected") {
+	if len(evs) != 1 || evs[0].Kind != nt8watchlog.KindNotConnected || !strings.Contains(evs[0].Text, "NT8 is open but its DATA CONNECTION is not Connected") {
 		t.Fatalf("want exactly one %s, got %+v", nt8watchlog.KindNotConnected, evs)
 	}
 	if calls.starts != 0 || calls.closes != 0 || calls.stops != 0 {
@@ -501,7 +515,7 @@ func TestWatchdogAlertsOpenButNotConnected(t *testing.T) {
 // hold and the lock are released, a receipt and the reason record it, the
 // worker unlatches — and the file stays readable by Release 1 (no new key).
 func TestRecoveryNeededClearsItselfWhenTheOldAddOnAcks(t *testing.T) {
-	enableAutostart(t, false) // the rollback's wait must not bring NT8 back here
+	enableAutostart(t, true) // round 2: off would skip the re-restart; the re-restarted NT8 stays up without reconnecting, so the wait starts nothing
 	r := newRig(t, withCSChanged())
 	writeFile(r.t, filepath.Join(r.nt8docs, "bin", "Custom", "VL.AddOn.dll"), "old AddOn DLL\n")
 	r.set(func() { r.noReconnect = true; r.noRollbackReconnect = true })
@@ -586,7 +600,7 @@ func TestRecoveryNeededOtherReasonsAreNeverAutoCleared(t *testing.T) {
 // (its old AddOn is restored — opening NT8 is the recovery step) and under no
 // other hold.
 func TestWatchdogStartsUnderARollbackAddonDownHoldOnly(t *testing.T) {
-	enableAutostart(t, false)
+	enableAutostart(t, true)
 	r := newRig(t, withCSChanged())
 	writeFile(r.t, filepath.Join(r.nt8docs, "bin", "Custom", "VL.AddOn.dll"), "old AddOn DLL\n")
 	r.set(func() { r.noReconnect = true; r.noRollbackReconnect = true })
@@ -597,7 +611,10 @@ func TestWatchdogStartsUnderARollbackAddonDownHoldOnly(t *testing.T) {
 	r.set(func() { r.nt8Running = false; r.addonConnected = false })
 	r.w.cfg.MarketOpenWithin = func(time.Time, time.Duration) bool { return true }
 	calls := countWin(r)
-	r.w.watchdogTick(t.Context(), &wdState{})
+	st := &wdState{}
+	r.w.watchdogTick(t.Context(), st)
+	r.clock.Advance(wdConfirm)
+	r.w.watchdogTick(t.Context(), st)
 	if calls.starts != 1 {
 		t.Fatalf("under the rollbackAddonDown hold the watchdog must open NT8 (starts %d)", calls.starts)
 	}

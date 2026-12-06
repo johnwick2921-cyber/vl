@@ -152,7 +152,13 @@ func (r nt8Restart) forceStop(ctx context.Context) error {
 // running ⇔ the image name appears as a CSV field; the localized
 // "INFO: No tasks …" line contains no image name and reads false.
 func (r nt8Restart) isRunning(ctx context.Context) (bool, error) {
-	out, err := r.run(ctx, "tasklist.exe", "/FI", "IMAGENAME eq "+nt8ImageName, "/FO", "CSV", "/NH")
+	return r.imageRunning(ctx, nt8ImageName)
+}
+
+// imageRunning is isRunning for any Windows image (round 2: the NT8 installer
+// check reads ntau.exe / msiexec.exe the same way).
+func (r nt8Restart) imageRunning(ctx context.Context, image string) (bool, error) {
+	out, err := r.run(ctx, "tasklist.exe", "/FI", "IMAGENAME eq "+image, "/FO", "CSV", "/NH")
 	if err != nil {
 		// execWindows uses CombinedOutput: on a run error the stderr is in out.
 		// Keep it (m246 — the receipt names the stderr, never just "exit 1").
@@ -163,12 +169,12 @@ func (r nt8Restart) isRunning(ctx context.Context) (bool, error) {
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		for _, field := range strings.Split(line, ",") {
-			if strings.EqualFold(strings.Trim(strings.TrimSpace(field), `"`), nt8ImageName) {
+			if strings.EqualFold(strings.Trim(strings.TrimSpace(field), `"`), image) {
 				return true, nil
 			}
 		}
 	}
-	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(nt8ImageName)), nil
+	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(image)), nil
 }
 
 // start launches the configured NT8 exe.

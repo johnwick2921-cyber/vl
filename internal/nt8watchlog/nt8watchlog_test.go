@@ -1,6 +1,7 @@
 package nt8watchlog
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -76,5 +77,28 @@ func TestFresh(t *testing.T) {
 	}
 	if Fresh(Event{}, now) {
 		t.Fatal("no time is never fresh")
+	}
+}
+
+// round 2 (P3-4): one P0 per outage — the pump does not push the worker's
+// "AddOn link down" event when the bot's nt8-link-down for the SAME spell was
+// spoken; any other event (or another spell) still goes out.
+func TestSuppressSupersededOneP0PerOutage(t *testing.T) {
+	spell := time.Date(2026, 12, 7, 14, 50, 0, 0, time.UTC)
+	spoken := map[string]bool{BotLinkDownKind + "|" + LinkDownEpisodeID(spell): true}
+	var pushed []string
+	push := SuppressSuperseded(func(key, text string) bool { pushed = append(pushed, key); return true },
+		func(k string) bool { return spoken[k] }, nil)
+	if push(KindNotConnected+"|"+LinkDownEpisodeID(spell), "x") {
+		t.Fatal("the AddOn-link alert for a spell nt8-link-down already reported must not be pushed")
+	}
+	push(KindNotConnected+"|"+LinkDownEpisodeID(spell.Add(time.Hour)), "x") // another spell
+	push(KindNotConnected+"|wd-1765119000", "x")                            // data connection variant
+	push(KindStarted+"|wd-1", "x")
+	if len(pushed) != 3 {
+		t.Fatalf("pushed %v, want the three other events", pushed)
+	}
+	if LinkDownEpisodeID(spell) != fmt.Sprintf("linkdown:%d", spell.Unix()) {
+		t.Fatalf("episode id %q", LinkDownEpisodeID(spell))
 	}
 }

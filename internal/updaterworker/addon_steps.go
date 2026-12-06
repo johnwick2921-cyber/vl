@@ -834,31 +834,67 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 const rollbackAddonDown = "NinjaTrader did not come back after the rollback — open NinjaTrader and check it is logged in"
 
 // verifyRollbackAddon (F2, release #34) proves, after the rollback's second
-// restart, that the AddOn came back on the OLD install's AddOn build over a NEW
-// accept_seq. It is bounded at nt8ReconnectWait (the same 5 minutes as the
-// forward reconnect). A timeout is never a silent pass: the caller ends
-// recovery_needed — never rolled_back + "trading normal" while the AddOn is
-// down.
-func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) error {
-	return w.verifyRollbackAddonEv(ctx, j, map[string]string{})
+// restart, that the AddOn came back on the OLD install's AddOn build. It is
+// bounded at nt8ReconnectWait (the same 5 minutes as the forward reconnect). A
+// timeout is never a silent pass: the caller ends recovery_needed — never
+// rolled_back + "trading normal" while the AddOn is down.
+//
+// fix/nt8-autostart-1205 round 2 (P1-1): the proof NO LONGER compares accept_seq
+// numbers. j.Addon.OldAcceptSeq was read from the PRE-update bot process, and the
+// rollback killed and relaunched the bot — whose accept_seq counter starts at 0
+// again (provider/ninjatrader/maintenance_wire.go). On 2026-12-05 the old AddOn
+// came back to the relaunched bot as accept_seq 1, the pre-update connection
+// had been 1, and `1 > 1` ended recovery_needed for ever. The proof is now
+// rollbackAckProof: THIS job's held ack, on the old build, received AFTER the
+// rollback's NinjaTrader restart began (restartedAt), with /api/health serving
+// the pre-update build.
+func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job, restartedAt time.Time) error {
+	return w.verifyRollbackAddonEv(ctx, j, map[string]string{}, restartedAt)
+}
+
+// rollbackOldBuild is the OLD install's AddOn build: what the AddOn actually
+// acked at the park, else the build the old install's own ninjascript declares.
+func rollbackOldBuild(j updaterjob.Job) string {
+	if j.NT8 == nil {
+		return ""
+	}
+	if j.NT8.AckedBuildID != "" {
+		return j.NT8.AckedBuildID
+	}
+	return j.NT8.OldInstallBuildID
+}
+
+// rollbackAckProof is "" when ack proves the OLD AddOn is back for this job:
+// it acks THIS job's hold (ackFor: held, this job id, fresh), it runs the old
+// build (an empty oldBuild — a job without the NT8 facts — accepts any build, as
+// before), and it was received after restartedAt (its monotonic age is no older
+// than the time since the restart began — the same one-clock rule boot_verify
+// uses against WatchSince). Never an accept_seq comparison: the counter is per
+// bot process and the rollback restarts the bot.
+func rollbackAckProof(a *AckView, jobID, oldBuild string, restartedAt, now time.Time) string {
+	if b := ackFor(a, jobID); b != "" {
+		return b
+	}
+	if oldBuild != "" && a.BuildID != oldBuild {
+		return fmt.Sprintf("addon_ack: the AddOn runs build %q, want the previous build %q", a.BuildID, oldBuild)
+	}
+	if restartedAt.IsZero() {
+		return "addon_ack: no NinjaTrader restart time on file to prove the ack against"
+	}
+	if since := now.Sub(restartedAt); time.Duration(a.AgeMs)*time.Millisecond > since {
+		return fmt.Sprintf("addon_ack: received %d ms ago — before the rollback's NinjaTrader restart began (%s ago)", a.AgeMs, since.Truncate(time.Millisecond))
+	}
+	return ""
 }
 
 // verifyRollbackAddonEv is verifyRollbackAddon recording into ev (the rollback's
 // receipt): fix/nt8-autostart-1205 starts a NinjaTrader that is NOT running
 // once inside this wait and extends it, instead of ending recovery_needed.
-func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev map[string]string) error {
-	oldSeq := uint64(0)
-	if j.Addon != nil {
-		oldSeq = j.Addon.OldAcceptSeq
-	}
-	// The OLD install's AddOn build: what the AddOn actually acked at the park,
-	// else the build the old install's own ninjascript declares.
-	oldBuild := ""
-	if j.NT8 != nil {
-		oldBuild = j.NT8.AckedBuildID
-		if oldBuild == "" {
-			oldBuild = j.NT8.OldInstallBuildID
-		}
+func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev map[string]string, restartedAt time.Time) error {
+	oldBuild := rollbackOldBuild(j)
+	preSHA := ""
+	if j.Install != nil {
+		preSHA = j.Install.SHA
 	}
 	deadline := w.host.Now().Add(nt8ReconnectWait)
 	aw := w.newAckWait(j.JobID, "addon_rollback_reconnect", ev)
@@ -867,11 +903,19 @@ func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev
 		if merr != nil {
 			return fmt.Errorf("maintenance read: %w", merr)
 		}
-		if a := m.AddonAck; a != nil {
-			if a.AcceptSeq > oldSeq && (oldBuild == "" || a.BuildID == oldBuild) {
-				return nil
+		why := rollbackAckProof(m.AddonAck, j.JobID, oldBuild, restartedAt, w.host.Now())
+		if why == "" && preSHA != "" {
+			if h, herr := w.app.Health(ctx); herr != nil || !revisionsAgree(h, preSHA) {
+				why = fmt.Sprintf("health serves %q, not the pre-update %s", h, preSHA)
 			}
 		}
+		if why == "" {
+			a := m.AddonAck
+			ev["acked_build_id"], ev["acked_age_ms"] = a.BuildID, strconv.FormatInt(a.AgeMs, 10)
+			ev["acked_accept_seq"] = strconv.FormatUint(a.AcceptSeq, 10) + " (informational: per bot process, never compared)"
+			return nil
+		}
+		ev["last_wait"] = clipText(why)
 		if aw.check(ctx) {
 			if d := w.host.Now().Add(nt8ReconnectWait); d.After(deadline) {
 				deadline = d
@@ -885,3 +929,4 @@ func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev
 		}
 	}
 }
+

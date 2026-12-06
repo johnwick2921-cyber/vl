@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"vl/internal/nt8watchlog"
 	"vl/internal/ownerpush"
 	"vl/kernel"
 	"vl/store"
@@ -62,7 +63,7 @@ const linkDownPreOpenLead = 30 * time.Minute
 
 // alertKindNT8LinkDown is the P0 kind. Like feed-down it describes the box's one
 // NT8 link, not a trader: N traders raise N rows, the owner is told once.
-const alertKindNT8LinkDown = "nt8-link-down"
+const alertKindNT8LinkDown = nt8watchlog.BotLinkDownKind // "nt8-link-down"
 
 // ntLinkStateFn reads the NT8 TCP link for at: connected; when down, the moment
 // it went down (the closing connection's disconnect stamp, or the listener's
@@ -101,7 +102,10 @@ func (at *AutoTrader) checkLinkDownWhileClosed(now time.Time) {
 	if since.IsZero() {
 		return // unmeasured is never guessed
 	}
-	episode := fmt.Sprintf("linkdown:%d", since.Unix())
+	// fix/nt8-autostart-1205 round 2 (P3-4): ONE id for the spell, shared with
+	// the updater worker's "AddOn link down" alert (nt8watchlog), so the owner is
+	// told about one outage once.
+	episode := nt8watchlog.LinkDownEpisodeID(since)
 	at.feedEpisodeMu.Lock()
 	active := at.linkDownEpisode == episode
 	at.feedEpisodeMu.Unlock()

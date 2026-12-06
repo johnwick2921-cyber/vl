@@ -3,8 +3,10 @@ package updaterworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -66,6 +68,56 @@ func nt8AutostartFromEnv() bool {
 // nt8AutostartEnabled is the switch read (a test seam over nt8AutostartFromEnv).
 var nt8AutostartEnabled = nt8AutostartFromEnv
 
+// nt8AutostartOffFile is the operator's off switch ON DISK (round 2, P2-1):
+// <data>/updater/nt8-autostart.off. Its presence turns every automatic
+// NinjaTrader start off exactly like NT8_AUTOSTART=off — the watchdog, the
+// Update waits' one start, and the rollback's NinjaTrader re-restart — and it is
+// read on EVERY tick/use, so the owner can lay it down (or move it away) without
+// restarting the worker.
+const nt8AutostartOffFile = "nt8-autostart.off"
+
+// autostartOff is "" when automatic NinjaTrader starts are allowed NOW, else
+// why not. A file that cannot be read (anything but "does not exist") reads OFF:
+// an unread switch never starts NinjaTrader.
+func (w *Worker) autostartOff() string {
+	if !nt8AutostartEnabled() {
+		return nt8AutostartEnv + "=off"
+	}
+	p := filepath.Join(w.dataDir(), updaterwire.UpdaterDirName, nt8AutostartOffFile)
+	_, err := os.Lstat(p)
+	switch {
+	case err == nil:
+		return "the off-switch file " + p + " is present"
+	case errors.Is(err, os.ErrNotExist):
+		return ""
+	}
+	return "the off-switch file " + p + " cannot be read (" + clipText(err.Error()) + ")"
+}
+
+// nt8InstallerImages are the Windows images that mean NinjaTrader is being
+// updated BY ITSELF (round 2, P2-1): ntau.exe is NinjaTrader's own auto-updater
+// (bin\ntau.exe; it writes Documents\NinjaTrader 8\NTAutoUpdateLog_<n>.txt:
+// 2026-11-28 17:35:03 it closed NinjaTrader, 17:35:13 forced it, ran
+// msiexec.exe on NinjaTrader.Install.msi 17:35:13–17:35:38 and relaunched
+// NinjaTrader at 17:35:46), and msiexec.exe is the Windows Installer running
+// that MSI. A start while either runs races the installer.
+var nt8InstallerImages = []string{"ntau.exe", "msiexec.exe"}
+
+// nt8InstallerRunning returns the first installer image tasklist sees ("" =
+// none). A probe error is returned (the caller never starts on it).
+func nt8InstallerRunning(ctx context.Context, r nt8Restart) (string, error) {
+	for _, img := range nt8InstallerImages {
+		up, err := r.imageRunning(ctx, img)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", img, err)
+		}
+		if up {
+			return img, nil
+		}
+	}
+	return "", nil
+}
+
 const (
 	// ackWaitProbeEvery bounds the tasklist probes inside an ack wait.
 	ackWaitProbeEvery = 30 * time.Second
@@ -78,6 +130,10 @@ const (
 	wdMarketLead = 30 * time.Minute
 	// wdNotConnectedAfter: NT8 running but not connected this long → alert.
 	wdNotConnectedAfter = 10 * time.Minute
+	// wdConfirm (round 2, P2-1): "not running" must be read on two consecutive
+	// ticks at least this far apart before a start — NinjaTrader's own
+	// auto-update closes it for ~33 s, and the owner's own restart races too.
+	wdConfirm = 2 * time.Minute
 )
 
 // ctClock renders a time as HH:MM CT for owner text.
@@ -112,6 +168,10 @@ type ackWaitNT8 struct {
 	ev        map[string]string
 	started   bool
 	lastProbe time.Time
+	// notRunningAt is the first of the consecutive "not running" probes (round
+	// 2): a start needs a second one ≥ ackWaitProbeEvery later, the same
+	// confirmation the watchdog asks for (NinjaTrader's own updater closes it).
+	notRunningAt time.Time
 }
 
 func (w *Worker) newAckWait(jobID, step string, ev map[string]string) *ackWaitNT8 {
@@ -127,8 +187,8 @@ func (a *ackWaitNT8) check(ctx context.Context) bool {
 	if !a.w.nt8AutomationArmed() {
 		return false
 	}
-	if !nt8AutostartEnabled() {
-		a.ev["nt8_autostart"] = "off (" + nt8AutostartEnv + "=off)"
+	if off := a.w.autostartOff(); off != "" {
+		a.ev["nt8_autostart"] = "off (" + off + ")"
 		return false
 	}
 	now := a.w.host.Now()
@@ -140,9 +200,24 @@ func (a *ackWaitNT8) check(ctx context.Context) bool {
 	running, err := r.isRunning(ctx)
 	if err != nil {
 		a.ev["nt8_autostart_probe_error"] = clipText(err.Error())
+		a.notRunningAt = time.Time{}
 		return false
 	}
 	if running {
+		a.notRunningAt = time.Time{}
+		return false
+	}
+	if inst, ierr := nt8InstallerRunning(ctx, r); ierr != nil || inst != "" {
+		if ierr != nil {
+			a.ev["nt8_autostart_installer_probe_error"] = clipText(ierr.Error())
+		} else {
+			a.ev["nt8_autostart_waits_for"] = inst + " (NinjaTrader's own update) at " + ctClock(now)
+		}
+		a.notRunningAt = time.Time{}
+		return false
+	}
+	if a.notRunningAt.IsZero() {
+		a.notRunningAt = now // confirm on the next probe
 		return false
 	}
 	a.started = true
@@ -169,12 +244,15 @@ func (a *ackWaitNT8) check(ctx context.Context) bool {
 type wdIn struct {
 	Now          time.Time
 	Enabled      bool
+	OffWhy       string // why !Enabled (NT8_AUTOSTART=off, or the off-switch file)
 	JobActive    string // the worker's running job id ("" = none)
 	HoldBlocks   string // "" = no hold blocks a start; else why
 	Running      bool
 	ProbeErr     error
-	MarketKnown  bool // a calendar is wired
-	MarketWindow bool // open, or opens within wdMarketLead
+	Installer    string // an NT8 installer image running ("" = none; read only when NT8 is not running)
+	InstallerErr error  // the installer probe failed (never starts on it)
+	MarketKnown  bool   // a calendar is wired
+	MarketWindow bool   // open, or opens within wdMarketLead
 }
 
 // wdState is the watchdog's memory (in-process: a worker restart forgets it).
@@ -184,6 +262,9 @@ type wdState struct {
 	// not-connected episode
 	notConnSince   time.Time
 	notConnAlerted bool
+	// notRunningSince: the first "not running" sample of the current unbroken
+	// streak (round 2, P2-1); zero after any other reading or a start.
+	notRunningSince time.Time
 	// last logged skip reason (log on change)
 	lastWhy string
 	// where the market window came from this tick (logged with a start)
@@ -209,9 +290,17 @@ func decideNT8Watchdog(in wdIn, st *wdState) (wdAction, string) {
 		}
 	}
 	st.attempts = kept
+	// Every reading below that is not "NinjaTrader read NOT running, nothing
+	// else in the way" breaks the confirmation streak.
+	streak := st.notRunningSince
+	st.notRunningSince = time.Time{}
 	switch {
 	case !in.Enabled:
-		return wdNone, nt8AutostartEnv + "=off"
+		why := in.OffWhy
+		if why == "" {
+			why = nt8AutostartEnv + "=off"
+		}
+		return wdNone, "auto-start is off: " + why
 	case in.JobActive != "":
 		return wdNone, "an Update job (" + in.JobActive + ") owns NinjaTrader"
 	case in.HoldBlocks != "":
@@ -221,10 +310,23 @@ func decideNT8Watchdog(in wdIn, st *wdState) (wdAction, string) {
 	case in.Running:
 		st.gaveUp = false
 		return wdNone, "NinjaTrader is running"
+	case in.InstallerErr != nil:
+		return wdNone, "the NinjaTrader installer check failed (" + clipText(in.InstallerErr.Error()) + ") — never starting over an install it cannot see"
+	case in.Installer != "":
+		return wdNone, "NinjaTrader's own update is running (" + in.Installer + ") — it closes and relaunches NinjaTrader itself"
 	case !in.MarketKnown:
 		return wdNone, "no market calendar is wired — never starting NinjaTrader on an unread schedule"
 	case !in.MarketWindow:
 		return wdNone, "the market is closed and does not open within 30 min"
+	}
+	st.notRunningSince = streak
+	if st.notRunningSince.IsZero() {
+		st.notRunningSince = in.Now
+	}
+	if in.Now.Sub(st.notRunningSince) < wdConfirm {
+		return wdNone, "NinjaTrader is not running since the sample at " + ctClock(st.notRunningSince) + " — confirming on a tick ≥ 2 min after it"
+	}
+	switch {
 	case st.gaveUp:
 		return wdNone, fmt.Sprintf("gave up after %d tries in an hour", wdMaxPerHour)
 	case len(st.attempts) >= wdMaxPerHour:
@@ -252,10 +354,16 @@ type BotHealthView struct {
 	CMEReopensAt string                 `json:"cme_reopens_at"`
 }
 
-// NT8LinkView mirrors one /api/health nt8 entry (the two fields read here).
+// NT8LinkView mirrors one /api/health nt8 entry (the fields read here).
 type NT8LinkView struct {
 	Link       string `json:"link"`
 	FeedStatus string `json:"feed_status"`
+	// LinkDownSince (round 2, P3-4) is the bot's own NT8-link-down spell start
+	// (RFC3339; absent while the link is up or unmeasured) — the SAME instant
+	// the bot's nt8-link-down P0 keys its episode on ("linkdown:<unix>"), so the
+	// worker's alert for that outage carries that id and the bot pushes it only
+	// when nt8-link-down has not already told the owner.
+	LinkDownSince string `json:"link_down_since,omitempty"`
 }
 
 // BotHealth is GET /api/health (no token: health is public).
@@ -307,26 +415,45 @@ func (w *Worker) marketWindow(ctx context.Context, now time.Time) (window, known
 	return weeklyGlobexOpen(now) || weeklyGlobexOpen(now.Add(wdMarketLead)), true, "weekly Globex schedule (bot calendar unread)"
 }
 
+// nt8Conn is one read of the NT8 link + data connection (connectedNow).
+type nt8Conn struct {
+	connected, known bool
+	// linkDown: every reading trader has the AddOn's TCP link DOWN (NinjaTrader
+	// runs, the AddOn is not linked to the bot) — as opposed to the link up with
+	// the data connection not Connected (round 2, P3-4: two different outages,
+	// two different owner actions).
+	linkDown bool
+	// linkDownSince: the bot's own link-down spell start (earliest reported).
+	linkDownSince time.Time
+	detail        string
+}
+
 // connectedNow reads whether any running trader sees NT8 linked with its price
 // feed Connected. known=false when nothing could be read (no trader, no reader).
-func (w *Worker) connectedNow(ctx context.Context) (connected, known bool, detail string) {
+func (w *Worker) connectedNow(ctx context.Context) nt8Conn {
 	hr, ok := w.app.(botHealthReader)
 	if !ok {
-		return false, false, "no health reader"
+		return nt8Conn{detail: "no health reader"}
 	}
 	h, err := hr.BotHealth(ctx)
 	if err != nil {
-		return false, false, "health: " + clipText(err.Error())
+		return nt8Conn{detail: "health: " + clipText(err.Error())}
 	}
 	links := h.NT8
 	if len(links) == 0 {
-		return false, false, "no running trader reports NT8"
+		return nt8Conn{detail: "no running trader reports NT8"}
 	}
 	var parts []string
-	allDown := true
+	allDown, allLinkDown := true, true
+	var since time.Time
 	for id, l := range links {
 		if l.Link == "up" && l.FeedStatus == "Connected" {
-			return true, true, ""
+			return nt8Conn{connected: true, known: true}
+		}
+		if l.Link != "down" {
+			allLinkDown = false
+		} else if t, perr := time.Parse(time.RFC3339, l.LinkDownSince); perr == nil && (since.IsZero() || t.Before(since)) {
+			since = t
 		}
 		// DOWN is a value READ as down: the link down, or a price status that is
 		// not Connected. "UNKNOWN (no feed_status received)" (an AddOn that has not
@@ -344,9 +471,30 @@ func (w *Worker) connectedNow(ctx context.Context) (connected, known bool, detai
 		parts = append(parts, fmt.Sprintf("…%s link=%s feed=%s", short, orNA(l.Link), orNA(l.FeedStatus)))
 	}
 	if !allDown {
-		return false, false, strings.Join(parts, "; ")
+		return nt8Conn{detail: strings.Join(parts, "; ")}
 	}
-	return false, true, strings.Join(parts, "; ")
+	c := nt8Conn{known: true, linkDown: allLinkDown, detail: strings.Join(parts, "; ")}
+	if allLinkDown {
+		c.linkDownSince = since
+	}
+	return c
+}
+
+// notConnectedEvent is the P0 for "NinjaTrader runs but the bot gets nothing"
+// (round 2, P3-4): it names WHICH link is down. The AddOn-link variant carries
+// the bot's own link-down spell id ("linkdown:<unix>", the id of its
+// nt8-link-down P0 for the same outage) so the bot's pump does not push it when
+// nt8-link-down already told the owner (nt8watchlog.SupersededBy) — one P0 per
+// outage.
+func notConnectedEvent(c nt8Conn, since time.Time) (id, text string) {
+	if c.linkDown {
+		id = "wd-" + strconv.FormatInt(since.Unix(), 10)
+		if !c.linkDownSince.IsZero() {
+			id = nt8watchlog.LinkDownEpisodeID(c.linkDownSince)
+		}
+		return id, "🚨 vl — NT8 is open but the VL AddOn is NOT linked to the bot (AddOn link down) since " + ctClock(since) + " (" + c.detail + "). NinjaTrader runs, but the AddOn's connection to the bot is down, so the bot gets no bars and cannot trade. In NinjaTrader check the Control Center log for the VL AddOn; restarting NinjaTrader reloads it."
+	}
+	return "wd-" + strconv.FormatInt(since.Unix(), 10), "🚨 vl — NT8 is open but its DATA CONNECTION is not Connected since " + ctClock(since) + " (" + c.detail + "). The AddOn is linked to the bot, but NinjaTrader's price feed is down: starting NinjaTrader cannot log in for you — in NinjaTrader connect the Tradovate data connection."
 }
 
 // watchdogHold says whether a hold on disk blocks a watchdog start. A hold
@@ -379,19 +527,24 @@ func (w *Worker) watchdogTick(ctx context.Context, st *wdState) {
 	active := w.active
 	w.mu.Unlock()
 	now := w.host.Now()
-	in := wdIn{Now: now, Enabled: nt8AutostartEnabled(), JobActive: active}
+	off := w.autostartOff()
+	in := wdIn{Now: now, Enabled: off == "", OffWhy: off, JobActive: active}
 	if in.Enabled && in.JobActive == "" {
 		in.HoldBlocks = w.watchdogHold()
 	}
 	r := newNT8Restart(w.winSeam(), addonExe(), w.host.Sleep)
 	if in.Enabled && in.JobActive == "" && in.HoldBlocks == "" {
 		in.Running, in.ProbeErr = r.isRunning(ctx)
+		if in.ProbeErr == nil && !in.Running {
+			in.Installer, in.InstallerErr = nt8InstallerRunning(ctx, r)
+		}
 		in.MarketWindow, in.MarketKnown, st.calSource = w.marketWindow(ctx, now)
 	}
 	act, why := decideNT8Watchdog(in, st)
 	switch act {
 	case wdStart:
 		st.attempts = append(st.attempts, now)
+		st.notRunningSince = time.Time{} // the next start is confirmed afresh
 		w.logf("updater: nt8 watchdog: %s (calendar: %s) — starting NinjaTrader (try %d of at most %d per hour)", why, st.calSource, len(st.attempts), wdMaxPerHour)
 		ev := map[string]string{}
 		if err := w.startAndVerifyNT8(ctx, r, ev); err != nil {
@@ -415,11 +568,11 @@ func (w *Worker) watchdogTick(ctx context.Context, st *wdState) {
 	}
 	// NT8 running: is it connected? (only inside the market window; only when read)
 	if in.Running && in.ProbeErr == nil && in.MarketKnown && in.MarketWindow {
-		connected, known, detail := w.connectedNow(ctx)
+		c := w.connectedNow(ctx)
 		switch {
-		case !known:
+		case !c.known:
 			// unknown is not "down": no episode starts or ends on it
-		case connected:
+		case c.connected:
 			st.notConnSince, st.notConnAlerted = time.Time{}, false
 		default:
 			if st.notConnSince.IsZero() {
@@ -427,8 +580,8 @@ func (w *Worker) watchdogTick(ctx context.Context, st *wdState) {
 			}
 			if !st.notConnAlerted && now.Sub(st.notConnSince) >= wdNotConnectedAfter {
 				st.notConnAlerted = true
-				w.pushNT8Event(nt8watchlog.KindNotConnected, "wd-"+strconv.FormatInt(st.notConnSince.Unix(), 10),
-					"🚨 vl — NT8 is open but not logged in/connected since "+ctClock(st.notConnSince)+" ("+detail+"). Starting NinjaTrader cannot log in for you: in NinjaTrader connect the Tradovate data connection.")
+				id, text := notConnectedEvent(c, st.notConnSince)
+				w.pushNT8Event(nt8watchlog.KindNotConnected, id, text)
 			}
 		}
 		return
@@ -441,9 +594,52 @@ func (w *Worker) watchdogTick(ctx context.Context, st *wdState) {
 // ── 3. auto-recovery of rollbackAddonDown ───────────────────────────────────
 
 // autoRecoverable: a recovery_needed job whose ONLY unproven part is the AddOn's
-// return on the old build after a proven rollback.
+// return on the old build after a proven rollback. Round 2 (P3-6): besides
+// rollbackAddonDown, a rollback whose NinjaTrader re-restart FAILED, or was
+// skipped by the off switch, qualifies once its OLD DLL is restored on disk
+// (addon_restore "restored") — opening NinjaTrader is then exactly the step its
+// recovery asks for, and the same proof clears it.
 func autoRecoverable(j updaterjob.Job) bool {
-	return j.State == updaterjob.StateRecoveryNeeded && j.RecoveryReason == rollbackAddonDown
+	if j.State != updaterjob.StateRecoveryNeeded {
+		return false
+	}
+	switch {
+	case j.RecoveryReason == rollbackAddonDown:
+		return true
+	case strings.HasPrefix(j.RecoveryReason, rollbackReRestartFailed), strings.HasPrefix(j.RecoveryReason, rollbackAutostartOffPrefix):
+		return oldAddonRestored(j)
+	}
+	return false
+}
+
+// oldAddonRestored: the rollback's addon_restore receipt says the previous DLL
+// is back in bin/Custom.
+func oldAddonRestored(j updaterjob.Job) bool {
+	rc, ok := lastReceiptOf(j, "addon_restore")
+	return ok && rc.OK && rc.Evidence["outcome"] == "restored"
+}
+
+func lastReceiptOf(j updaterjob.Job, step string) (updaterjob.Receipt, bool) {
+	for i := len(j.Receipts) - 1; i >= 0; i-- {
+		if j.Receipts[i].Step == step {
+			return j.Receipts[i], true
+		}
+	}
+	return updaterjob.Receipt{}, false
+}
+
+// rollbackRestartedAt is when the rollback's NinjaTrader restart began, read
+// from the job file: the nt8_rerestart receipt's start (also written when the
+// restart failed or was skipped), else the end of the addon_restore (the old DLL
+// on disk). Zero = no proof floor (the self-clear then never fires).
+func rollbackRestartedAt(j updaterjob.Job) time.Time {
+	if rc, ok := lastReceiptOf(j, "nt8_rerestart"); ok {
+		return rc.StartedAt
+	}
+	if rc, ok := lastReceiptOf(j, "addon_restore"); ok && rc.OK {
+		return rc.EndedAt
+	}
+	return time.Time{}
 }
 
 // recoveredEventID is the ledger id of a job's self-clear (nt8watchlog
@@ -469,18 +665,25 @@ func (w *Worker) tryAutoRecover(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	ledger := nt8watchlog.Path(w.dataDir())
 	for _, j := range jobs {
 		if !autoRecoverable(j) {
 			continue
 		}
-		if _, done := nt8watchlog.Find(nt8watchlog.Path(w.dataDir()), nt8watchlog.KindRecovered, recoveredEventID(j.JobID)); done {
+		if _, done := nt8watchlog.Find(ledger, nt8watchlog.KindRecovered, recoveredEventID(j.JobID)); done {
 			continue
 		}
-		if s, _ := ReadHoldFor(w.dataDir(), j.JobID); s != HoldOurs {
-			continue // a human already acted (or another hold is there): never touch it
+		hs, _ := ReadHoldFor(w.dataDir(), j.JobID)
+		if hs != HoldOurs {
+			// Round 2 (P3-5): THIS self-clear released the hold on an earlier
+			// pass and only its lock release failed (recorded in the ledger) —
+			// retry the lock release; any other hold state was a human's act.
+			if _, pending := nt8watchlog.Find(ledger, nt8watchlog.KindRecoverLockPending, recoveredEventID(j.JobID)); pending && hs == HoldAbsent {
+				w.autoRecoverLock(j, "released on an earlier pass")
+			}
+			continue
 		}
-		why := w.autoRecoverProof(ctx, j)
-		if why != "" {
+		if why := w.autoRecoverProof(ctx, j); why != "" {
 			continue
 		}
 		w.autoRecover(j)
@@ -488,29 +691,21 @@ func (w *Worker) tryAutoRecover(ctx context.Context) {
 }
 
 // autoRecoverProof is "" when the AddOn now acks THIS job's hold on the OLD
-// build over a NEW connection and the bot serves the pre-update build.
+// build, received after the rollback's NinjaTrader restart began, and the bot
+// serves the pre-update build. Round 2 (P1-1): never an accept_seq comparison —
+// j.Addon.OldAcceptSeq is a number from the pre-update bot process and the
+// rollback restarted the bot (its counter starts at 0 again).
 func (w *Worker) autoRecoverProof(ctx context.Context, j updaterjob.Job) string {
 	m, err := w.app.Maintenance(ctx)
 	if err != nil {
 		return "maintenance: " + err.Error()
 	}
-	a := m.AddonAck
-	if b := ackFor(a, j.JobID); b != "" {
-		return b
+	oldBuild := rollbackOldBuild(j)
+	if !validBuildID(oldBuild) {
+		return fmt.Sprintf("the job names no valid previous AddOn build (%q)", oldBuild)
 	}
-	oldSeq := uint64(0)
-	if j.Addon != nil {
-		oldSeq = j.Addon.OldAcceptSeq
-	}
-	oldBuild := ""
-	if j.NT8 != nil {
-		oldBuild = j.NT8.AckedBuildID
-		if oldBuild == "" {
-			oldBuild = j.NT8.OldInstallBuildID
-		}
-	}
-	if !validBuildID(oldBuild) || a.BuildID != oldBuild || a.AcceptSeq <= oldSeq {
-		return fmt.Sprintf("addon_ack: build %q seq %d, want the old build %q over a seq > %d", a.BuildID, a.AcceptSeq, oldBuild, oldSeq)
+	if why := rollbackAckProof(m.AddonAck, j.JobID, oldBuild, rollbackRestartedAt(j), w.host.Now()); why != "" {
+		return why
 	}
 	if j.Install == nil {
 		return "the job names no pre-update build"
@@ -523,19 +718,27 @@ func (w *Worker) autoRecoverProof(ctx context.Context, j updaterjob.Job) string 
 }
 
 func (w *Worker) autoRecover(j updaterjob.Job) {
-	start := w.host.Now()
-	err := w.autoRecoveryReleaseHold(j.JobID)
-	hold := "released"
-	if err != nil {
-		hold = "release failed: " + clipText(err.Error())
+	if err := w.autoRecoveryReleaseHold(j.JobID); err != nil {
+		w.logf("updater: job %s: auto-recovery: the hold release failed: %v — recovery_needed stays, retried next tick (the steps in `vl-updater recovery` apply)", j.JobID, err)
+		return
 	}
+	w.autoRecoverLock(j, "released")
+}
+
+// autoRecoverLock releases the job's main-tree lock and, once it is released,
+// finishes the self-clear (unlatch + the RECOVERED record). A failed lock
+// release (round 2, P3-5) is RECORDED (worker log + a KindRecoverLockPending
+// ledger line, once) and retried on every later pass — never left behind.
+func (w *Worker) autoRecoverLock(j updaterjob.Job, hold string) {
+	start := w.host.Now()
 	lrec := w.lockReleaseReceipt(lockSessionFor(j.JobID), w.host.Now())
 	lock := lrec.Evidence["outcome"]
-	if err == nil && !lrec.OK {
-		err = fmt.Errorf("the main-tree lock: %s", lrec.Err)
-	}
-	if err != nil {
-		w.logf("updater: job %s: auto-recovery failed (hold %s, lock %s): %v — recovery_needed stays, the steps in `vl-updater recovery` apply", j.JobID, hold, orNA(lock), err)
+	if !lrec.OK {
+		w.logf("updater: job %s: auto-recovery: hold %s, but the main-tree lock release failed (%s: %s) — recorded, retried every pass until it is released", j.JobID, hold, orNA(lock), lrec.Err)
+		if _, pending := nt8watchlog.Find(nt8watchlog.Path(w.dataDir()), nt8watchlog.KindRecoverLockPending, recoveredEventID(j.JobID)); !pending {
+			w.pushNT8Event(nt8watchlog.KindRecoverLockPending, recoveredEventID(j.JobID),
+				"⚠️ vl — the Update "+j.ReleaseID+" finished its rollback at "+ctClock(start)+" and its maintenance hold is released (trading resumed on the previous build), but its main-tree lock could not be released ("+clipText(lrec.Err)+"). The updater retries every minute; a new Update waits until it is released.")
+		}
 		return
 	}
 	w.mu.Lock()
@@ -543,12 +746,12 @@ func (w *Worker) autoRecover(j updaterjob.Job) {
 		w.stopped = ""
 	}
 	w.mu.Unlock()
-	old := ""
-	if j.NT8 != nil {
-		old = j.NT8.AckedBuildID
+	sha := ""
+	if j.Install != nil {
+		sha = j.Install.SHA
 	}
-	w.logf("updater: job %s: RECOVERED automatically at %s — the AddOn acks this job's hold on the previous build %s over a new connection and health serves %s; hold %s, lock %s",
-		j.JobID, ctClock(start), orNA(old), j.Install.SHA, hold, orNA(lock))
+	w.logf("updater: job %s: RECOVERED automatically at %s — the AddOn acks this job's hold on the previous build %s (received after the rollback's NinjaTrader restart) and health serves %s; hold %s, lock %s",
+		j.JobID, ctClock(start), orNA(rollbackOldBuild(j)), orNA(sha), hold, orNA(lock))
 	w.pushNT8Event(nt8watchlog.KindRecovered, recoveredEventID(j.JobID),
 		"✅ vl — the Update "+j.ReleaseID+" finished its rollback at "+ctClock(start)+": NinjaTrader is back on the previous AddOn, the maintenance hold is released and trading resumed on the previous build.")
 }

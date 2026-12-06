@@ -814,6 +814,33 @@ func Retry() int {
 	return p.Retry()
 }
 
+// Spoken reports whether a key has been spoken for on the process default
+// (pushed, in flight, held for a retry, or withdrawn by Cancel) — round 2 of
+// fix/nt8-autostart-1205: the nt8 watchdog's pump asks it so one outage gets one
+// P0. No default = false.
+func Spoken(key string) bool {
+	defMu.RLock()
+	p := def
+	defMu.RUnlock()
+	return p.Spoken(key)
+}
+
+// Spoken is the method behind the package Spoken.
+func (p *Pusher) Spoken(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.seen[key]; ok {
+		return true
+	}
+	if _, ok := p.inflight[key]; ok {
+		return true
+	}
+	return p.isHeldLocked(key)
+}
+
 // Cancel withdraws a held message on the process default. No default = no-op.
 func Cancel(key string) {
 	defMu.RLock()
