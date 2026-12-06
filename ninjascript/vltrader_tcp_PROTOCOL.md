@@ -812,3 +812,160 @@ pairs.
 - The exit-drive record for the signal is kept while any leg is live; it is
   dropped when the last leg exits.
 
+
+## Real account (2026-11-29) — build `2026-11-29-t` (first: `-r`)
+
+ONE owner-confirmed real (non-SIM) account per trader, one in the whole bot.
+Ships OFF on the Go side (`VL_REAL_ACCOUNTS=on` enables real entries). The
+frames are additive: `PROTOCOL_VERSION` is unchanged.
+
+### `real_account_auth` (Go server → C# AddOn)
+
+```json
+{"type":"real_account_auth","payload":{"seq":7,"accounts":[{"account":"LTE05060792090002","trader_id":"t1","entries":true,"max_qty":1}]}}
+```
+
+- Sent on EVERY connect and reconnect, right AFTER `account_register` (the real
+  account is also in that allow-list, and the AddOn checks both) and before the
+  queued-signal flush; and again on every change.
+- The FULL set each time: it REPLACES the AddOn's set. An EMPTY `accounts` list
+  is legal and revokes every entry right (unlike `account_register`).
+- `seq` is seeded PER BOT PROCESS from the clock (UnixNano at server start,
+  ≈1.8e18 — a whole number the AddOn parses as `long`) and rises on every
+  change, so it is never 0: the first frame on a connect with nothing confirmed
+  is a VALID empty set. On the SAME connection the AddOn ignores a `seq` older
+  than the one it holds. Each NEW TCP connection resets the AddOn's seq floor
+  (`ResetSeqFloor`, build `-s`) and KEEPS its map: a restarted bot (NT8 kept
+  running) is accepted — including a Stop (`entries:false`) — and retained exit
+  rights survive until the new set replaces them.
+- `entries` = new entries allowed (Go: state confirmed AND `VL_REAL_ACCOUNTS=on`);
+  `false` = exits only. `max_qty` = the AddOn refuses a real entry above it.
+- There is no exit flag: a listed account may always be exited. An account
+  dropped from the list is kept EXITS-ONLY while it holds a position or a
+  working order.
+- When an account loses its entry right (`entries:false`, dropped, retained),
+  the AddOn cancels that account's RESTING entry orders (`workingEntries`:
+  armed limit / stop entries) at once — entries only; stops, targets and the
+  bracket bookkeeping are never touched (build `-s`). After an NT8/AddOn
+  restart `workingEntries` is empty, so the AddOn also scans the Orders of every
+  non-SIM account it knows (the real set or the session allow-list) that has no
+  entry right, for the BOT's own resting entries — uuid-named, entry action
+  (Buy / SellShort), no OCO group (`VLRealAccountAuth.IsRestingBotEntry`) — and
+  cancels those; never a bracket leg, an exit or the owner's manual order
+  (build `-t`).
+- Strict parse: a malformed payload (seq ≤ 0, missing account/trader_id,
+  non-bool entries, non-integer max_qty, duplicate account) is refused whole and
+  changes nothing.
+
+### `real_account_auth_ack` (C# AddOn → Go server)
+
+```json
+{"type":"real_account_auth_ack","payload":{"seq":7,"accounts":["LTE05060792090002"]}}
+```
+
+The AddOn acks the set Go sent. Go counts the ack only on the current
+connection, for the current `seq`, with exactly the names it sent; a change or a
+disconnect retires it. No real entry is sent before the ack.
+
+### What the AddOn does with the set
+
+- Entry: the ACTIVE account guard stays SIM-only; a real entry must NAME its
+  account. The named target passes `IsSimAccount || AllowsEntry`, then the
+  second wall: a stop present, `1 ≤ qty ≤ max_qty`, the account flat, and no
+  working ENTRY order already resting on the account (any non-terminal
+  entry-shaped order, the owner's own included — `VLRealAccountAuth.IsWorkingEntryOrder`,
+  build `-t`). The session-account check (`IsSessionAccount`) still applies.
+- Cancel (`cancel_order`, build `-t`): when `workingEntries` has no entry for the
+  signal (an NT8/AddOn restart empties it), the AddOn looks in the Orders of the
+  NAMED account when it is non-SIM — or, with no account named, of every non-SIM
+  account in the real set — for the non-terminal ENTRY whose Name IS the signal
+  id (entry action, no OCO group, the id not a `-sl`/`-tp`/`-sl2`/`-tp2`/`-sl3`/
+  `-tp3`/`-lx` bracket or exit name: `VLRealAccountAuth.IsEntryOrderToCancel`)
+  and cancels it. The cancel-report echo is then read from that order's own
+  account (or the named non-SIM account), not the active SIM account. A SIM
+  account never takes the fallback: SIM behaviour is unchanged.
+- Close: a non-SIM account is closed only when the frame NAMED it and it is listed.
+- Protective stop: a named listed account, REDUCE-ONLY: a position on the same
+  side must be open, `qty ≤ held`, and `qty + working stop qty` (stop orders on
+  the exit side for that account/instrument; targets not counted) `≤ held`
+  (`VLRealAccountAuth.CheckProtectiveStop`, build `-s`). Go mirrors `qty ≤ held`.
+- Streams: positions, balances, order snapshots and position updates include
+  listed accounts.
+- `account_select` stays SIM-only.
+
+### Compatibility
+
+- An OLDER AddOn has no handler: the dispatch else-branch logs `unknown frame
+  type real_account_auth` and ignores it — SIM-only. It never acks, so Go never
+  sends a real entry (and Go also requires `FarSideProven(build, 2026-11-29-t)`;
+  a round-1 `-r` or round-2 `-s` AddOn acks but does not count — `-s` cannot
+  withdraw a real resting entry after an NT8 restart).
+- An OLDER Go never sends the frame: a NEW AddOn's set stays empty — SIM-only.
+- An AddOn restart (NT8 restart) starts with an empty set until Go re-sends.
+- A bot restart (NT8 keeps running): the new connection resets the AddOn's seq
+  floor, so the new process's set is accepted and acked.
+
+## Connected gate (2026-12-05) — build `2026-12-05-a`, revised in `2026-12-05-b`
+
+**`2026-12-05-b` (review round 2) replaces the connection rule of `-a`** (the
+`-a` text below is kept as the record): the connection that must read
+`PriceStatus == Connected` is the one that SERVES the requested instrument
+(`Instrument.GetMarketDataConnection()`, a public NinjaTrader.Core instance
+method — present in the box's NinjaTrader.Core.dll, read by reflection; when it
+returns null, throws, or names a connection not in `Connection.Connections`,
+EVERY price connection — every connection whose `PriceStatus` is not
+`Disconnected` — must qualify instead), never "any" connection (this box runs two
+price connections, `"lucid "` and `"tardeify"`), and it must have read
+`Connected` WITHOUT A BREAK for `ConnectedStableMs` = 30 s, counted from the
+AddOn's start (a connection already Connected then) or from its last transition
+into `Connected` (every `ConnectionStatusUpdate` carries the connection's name
+and its previous status to `OnDataConnectionStatusChanged(name, status, prev)`;
+any other status stops the clock). Reason: the crash came 19 ms after
+`HdsClient.ProcessStartupInfo` pushed the trading-hours updates
+(trace.20261205.00001 ~147–175), and that push is NOT ordered after `Connected`
+(the 15:09 run: it arrived 1.3 s BEFORE "lucid" read Connected), so "Connected
+now" is no proof NT8 has settled. The retry is scheduled for the moment the
+window completes; the trading-hours grace (2 min) counts from the same clock;
+`GateRetryTick` probes FIRST and then takes the queue in one `subsLock` section.
+A history pull is gated on ITS contract's serving connection. The `barsBack`
+(count) form of `BarsRequest` is KEPT: the `(instrument, from, to)` form would skip
+NT8's count-to-days conversion (`GetNewLookBackDays`/`CountTradingDays`, the crash
+path) but cannot give Go the same bars — a calendar window holds a variable bar
+count (weekends, holidays, the daily break, early closes), so it either delivers
+fewer than `bars_back` (Go sees less history than today) or over-fetches by an
+unknown margin — and that NT8's from/to path never walks the session iterator is
+not provable from the public API. Expect the first bars ~30 s after NinjaTrader
+opens or reconnects. Still no wire change.
+
+### `2026-12-05-a` (the first version, superseded above)
+
+No wire change: `PROTOCOL_VERSION`, every frame and every field are unchanged.
+This section records a TIMING rule the AddOn now keeps on its side of the wire.
+
+- The AddOn makes NO NinjaTrader bars request — a `bars_subscribe`'s
+  BarsRequests, the reconnect/watchdog rebuild (`OnConnectionReconnected`), or a
+  `bars_history_request` pull — until BOTH hold (`VLBarsRequestGate.WaitingFor`):
+  at least one NT8 connection reports `PriceStatus == Connected`, and the
+  trading-hours template the requests use (`CME US Index Futures ETH`) is loaded
+  with at least one session. A template that still cannot be read 2 minutes after a
+  connection first read Connected no longer blocks (the request then uses the
+  instrument's own hours, as before the gate); the connection rule never lapses.
+- `bars_subscribe` received earlier is QUEUED per symbol (a second one for the
+  same symbol merges: the union of timeframes, the deeper `bars_back`), logged
+  with what it waits for, and run on the next connection-status change (after a
+  2 s settle) or on a bounded backoff (2 s, 4 s, 8 s, 16 s, 32 s, then every
+  60 s). Its `instrument_info` / `subscribed` / `subscribe_error` answers are
+  sent when it RUNS, never earlier: Go keeps the symbol `pending` meanwhile.
+  A `bars_unsubscribe` withdraws a queued subscribe for that symbol.
+- A deferred rebuild keeps the live requests untouched until the gate opens.
+- `bars_history_request` that arrives early is ANSWERED at once with
+  `bars_history_error` reason `unavailable: NT8 is not ready to serve bars yet —
+  waiting for …; retry later` (the Go side owns the retry).
+- Order, exit, protection, account and position handling never wait on this gate.
+
+Why: on 2026-12-05 13:18:18 CT a `bars_subscribe` (MNQ/ES, `bars_back` 2000)
+arrived while the only data connection was still `Connecting` and NT8 was
+loading its trading-hours templates; NT8 crashed at 13:18:20 with an unhandled
+`ArgumentOutOfRangeException` in `SessionIterator.GetNextSession` ←
+`BarsSeries.CountTradingDays` ← `RequestBarsBackSeriesRec` on its own thread-pool
+callback — a place no AddOn try/catch can reach.

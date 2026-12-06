@@ -15,13 +15,33 @@ permissions:
   contents: read
   pull-requests: write
 
+env:
+  # kernel/mentor is split into this many jobs. The matrix below must list
+  # shards 1..MENTOR_SHARDS plus "rest"; the aggregator refuses anything else.
+  MENTOR_SHARDS: 6
+
 jobs:
-  test-coverage:
-    name: Go Unit Tests & Coverage
+  # 2026-11-29: the race suite is split across runners. One `go test` over
+  # ./... had to fit in the 6 h hosted-job cap, and kernel/mentor alone grew
+  # to ~22,000 s under -race (1,096 serial tests); PR #640 hit the 330m test
+  # timeout twice that day with every finished test passing. Two or more
+  # processes on one 4-vCPU runner cannot fix that: one mentor process kept
+  # 1.4 CPUs busy in a local -race run, so a runner gains 2-3x at most. "rest"
+  # runs every other package exactly as before, and each mentor shard runs a
+  # fixed, weighted slice of the mentor tests on its own runner. Every shard
+  # keeps -count=1, -race and -covermode=atomic. The required check is still
+  # ONE job named "Go Unit Tests & Coverage" (below): it passes only if every
+  # shard passed, every mentor test ran exactly once, every package was
+  # tested, and the merged profile covers all of them.
+  go-race-shards:
+    name: Go race tests [${{ matrix.shard }}]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [rest, '1', '2', '3', '4', '5', '6']
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -41,25 +61,110 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r .github/workflows/scripts/requirements.txt
-
       # setup-go already restores the module/build caches. A second module-cache
       # restore collided with those files and stalled before the tests (PR #116).
       - name: Download dependencies
         run: go mod download
 
+      - name: Run tests with coverage
+        env:
+          DATA_ENCRYPTION_KEY: "test-encryption-key-for-ci-only-not-production"
+          SHARD: ${{ matrix.shard }}
+        # m471: -count=1 so no result is read from the GOCACHE setup-go restored
+        # (this is the UTC leg of Q5; PR #625 read 20 packages from cache).
+        # m474: -timeout 330m stays; a shard now needs ~65 min.
+        # command.txt records the exact flags so the aggregator can refuse a
+        # shard that ran without -count=1, -race or atomic coverage.
+        run: |
+          set -euo pipefail
+          out="$PWD/shard-out"
+          mkdir "$out"
+          helper=.github/workflows/scripts/go_race_shards.py
+          slow="$(go list ./kernel/mentor)"
+          cmd=(go test -v -count=1 -race -timeout 330m -covermode=atomic -coverprofile="$out/coverage.out")
+          printf '%s\n' "${cmd[@]}" > "$out/command.txt"
+          if [ "$SHARD" = rest ]; then
+            go list ./... | grep -vxF "$slow" > "$out/packages.txt"
+            mapfile -t pkgs < "$out/packages.txt"
+            echo "rest: ${#pkgs[@]} packages (every package but $slow)"
+            "${cmd[@]}" "${pkgs[@]}"
+          else
+            go test -count=1 -race -covermode=atomic -list '.*' ./kernel/mentor > "$RUNNER_TEMP/list.raw"
+            python "$helper" tests "$RUNNER_TEMP/list.raw" > "$out/tests.all"
+            python "$helper" assign "$out/tests.all" "$MENTOR_SHARDS" "$SHARD" > "$out/tests.assigned"
+            printf '%s\n%s\n' "$SHARD/$MENTOR_SHARDS" "$slow" > "$out/shard.txt"
+            run="^($(paste -sd'|' "$out/tests.assigned"))\$"
+            "${cmd[@]}" -run "$run" ./kernel/mentor 2>&1 | tee "$RUNNER_TEMP/test.log"
+            python "$helper" ran "$RUNNER_TEMP/test.log" > "$out/tests.ran"
+            python "$helper" check-shard "$out/tests.assigned" "$out/tests.ran"
+          fi
+
+      - name: Upload shard result
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-race-shard-${{ matrix.shard }}
+          path: shard-out/
+          if-no-files-found: error
+          retention-days: 7
+          # a re-run of this shard replaces its own earlier result
+          overwrite: true
+
+  test-coverage:
+    name: Go Unit Tests & Coverage
+    needs: go-race-shards
+    # Runs when a shard failed too, so the required check reports failure
+    # instead of "skipped". A cancelled run stays cancelled (not success).
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Every race shard passed
+        env:
+          SHARDS_RESULT: ${{ needs.go-race-shards.result }}
+        run: |
+          if [ "$SHARDS_RESULT" != success ]; then
+            echo "::error::race shards result: $SHARDS_RESULT — at least one 'Go race tests [..]' job did not pass; see that job's log"
+            exit 1
+          fi
+          echo "all race shards: success"
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r .github/workflows/scripts/requirements.txt
+
       - name: Verify Go coverage tool
         run: |
           go tool cover -h || echo "Warning: go tool cover not available"
 
-      - name: Run tests with coverage
-        env:
-          DATA_ENCRYPTION_KEY: "test-encryption-key-for-ci-only-not-production"
+      - name: Download shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: go-race-shard-*
+          path: shards
+
+      - name: Verify every package and test ran, merge coverage
         run: |
-          go test -v -race -timeout 60m -coverprofile=coverage.out -covermode=atomic ./...
+          set -euo pipefail
+          helper=.github/workflows/scripts/go_race_shards.py
+          go list ./... > all-packages.txt
+          python "$helper" verify shards "$MENTOR_SHARDS" "$(go list ./kernel/mentor)" all-packages.txt
+          python "$helper" merge coverage.out shards/go-race-shard-*/coverage.out
 
       - name: Calculate coverage and generate report
         id: coverage

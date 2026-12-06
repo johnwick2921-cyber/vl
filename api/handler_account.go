@@ -26,11 +26,24 @@ type GetAccountsResponse struct {
 	Current  string        `json:"current"`  // the NT8 connection's streamed current account
 	Selected string        `json:"selected"` // the trader's PERSISTED chosen account ("" = none → gated)
 	Accounts []AccountInfo `json:"accounts"` // list of all available accounts
+	// Real (2026-11-29): this trader's real-account state, absent when it has
+	// none. RealAccountsOn mirrors VL_REAL_ACCOUNTS=on (READ, per request).
+	Real           *RealAccountState `json:"real,omitempty"`
+	RealAccountsOn bool              `json:"real_accounts_on"`
+}
+
+// RealAccountState is the trader's stored real-account row, for the picker.
+type RealAccountState struct {
+	Account string `json:"account"`
+	State   string `json:"state"` // confirmed | exits_only
 }
 
 // SelectAccountRequest is the request structure for POST /api/account/select.
 type SelectAccountRequest struct {
 	Account string `json:"account" binding:"required"` // e.g. "Sim101"
+	// ConfirmRealAccount (2026-11-29): for a NON-SIM account, the owner types
+	// the account name; it must equal Account exactly or nothing changes.
+	ConfirmRealAccount string `json:"confirm_real_account,omitempty"`
 }
 
 // SelectAccountResponse is the response structure for POST /api/account/select.
@@ -97,11 +110,16 @@ func (s *Server) handleGetAccounts(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, GetAccountsResponse{
-		Current:  current,
-		Selected: selected,
-		Accounts: apiAccounts,
-	})
+	resp := GetAccountsResponse{
+		Current:        current,
+		Selected:       selected,
+		Accounts:       apiAccounts,
+		RealAccountsOn: ntTrader.RealAccountsOn(),
+	}
+	if row, err := s.store.RealAccountAuth().Get(traderID); err == nil && row != nil && row.Active() {
+		resp.Real = &RealAccountState{Account: row.Account, State: row.State}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // handleSelectAccount switches the selected account to the one specified in the request.
@@ -169,11 +187,13 @@ func (s *Server) handleSelectAccount(c *gin.Context) {
 		return
 	}
 
-	// SERVER-SIDE SIM GUARD: reject non-SIM accounts
+	// SERVER-SIDE SIM GUARD: a non-SIM account takes the REAL-account path
+	// (2026-11-29, handler_real_account.go): typed name, kill switch on,
+	// allow-list, one real account in the bot, both accounts flat. Nothing
+	// else may bind a non-SIM account.
 	if !targetAccount.IsSim {
-		logger.Warnf("api/account/select: attempted to select non-SIM account %s", req.Account)
-		c.JSON(http.StatusBadRequest,
-			gin.H{"error": "Non-SIM accounts not selectable for auto-trading"})
+		logger.Warnf("api/account/select: non-SIM account %s requested for trader %s — real-account path", req.Account, traderID)
+		s.selectRealAccount(c, userID, traderID, autoTrader, tcpServer, req)
 		return
 	}
 
@@ -218,6 +238,12 @@ func (s *Server) handleSelectAccount(c *gin.Context) {
 				mapStringPairs("trader_id", traderID, "other_trader", otherName, "other_trader_id", otherID, "account", req.Account, "symbol", thisSymbol))
 			return
 		}
+	}
+
+	// REAL ACCOUNT (2026-11-29) — leaving a real account for SIM: flat →
+	// released (done); not flat → exits_only now and the rebind refused.
+	if !s.leaveRealAccount(c, traderID, autoTrader, tcpServer) {
+		return
 	}
 
 	//

@@ -22,10 +22,22 @@ namespace NinjaTrader.Data
         public int MaxIndex { get; set; }
     }
 
+    public class Session { }
+
     public class TradingHours
     {
         public TimeZoneInfo TimeZoneInfo { get; set; } = TimeZoneInfo.Utc;
-        public static TradingHours Get(string name) { return new TradingHours(); }
+        // CONNECTED GATE harness: the template's sessions (NT8 8.1 TradingHours.Sessions).
+        // Default ONE session = a loaded template, so the pre-gate pins run unchanged.
+        public List<Session> Sessions { get; set; } = new List<Session> { new Session() };
+        // Test hook: what Get returns (null = "not found"); ThrowOnGet makes Get throw.
+        public static TradingHours Current = new TradingHours();
+        public static bool ThrowOnGet = false;
+        public static TradingHours Get(string name)
+        {
+            if (ThrowOnGet) throw new InvalidOperationException("trading hours not ready");
+            return Current;
+        }
     }
 
     public class Bars
@@ -62,6 +74,19 @@ namespace NinjaTrader.Data
 
 namespace NinjaTrader.Cbi
 {
+    // CONNECTED GATE harness: the NT8 connection list the gate reads.
+    public enum ConnectionStatus { Connected = 0, Connecting = 1, ConnectionLost = 2, Disconnected = 3, Disconnecting = 4 }
+    public class ConnectOptions { public string Name { get; set; } = ""; }
+    public class Connection
+    {
+        public ConnectOptions Options { get; set; } = new ConnectOptions();
+        public ConnectionStatus PriceStatus { get; set; } = ConnectionStatus.Connected;
+        // Default ONE connected feed, so the pre-gate pins run unchanged.
+        public static List<Connection> Connections = new List<Connection>
+        {
+            new Connection { Options = new ConnectOptions { Name = "lucid" }, PriceStatus = ConnectionStatus.Connected }
+        };
+    }
     public class MasterInstrument
     {
         public string Name { get; set; } = "";
@@ -72,5 +97,10 @@ namespace NinjaTrader.Cbi
     {
         public string FullName { get; set; } = "";
         public MasterInstrument MasterInstrument { get; set; } = new MasterInstrument();
+        // CONNECTED GATE harness (2026-12-05-b): NT8's Instrument.GetMarketDataConnection()
+        // (public instance method of NinjaTrader.Core). Default null = unread (the
+        // gate then requires every price connection).
+        public static Func<Instrument, Connection> ServingForTest = null;
+        public Connection GetMarketDataConnection() { return ServingForTest != null ? ServingForTest(this) : null; }
     }
 }

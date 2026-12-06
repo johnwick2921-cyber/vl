@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <!-- The ACTUAL production real-account set + its JSON parser (no NT8
+         assemblies): the pins run against the real code, not a copy. -->
+    <Compile Include="../../../../ninjascript/VLRealAccountAuth.cs" />
+    <Compile Include="../../../../ninjascript/ConnectJsonParser.cs" />
+  </ItemGroup>
+</Project>

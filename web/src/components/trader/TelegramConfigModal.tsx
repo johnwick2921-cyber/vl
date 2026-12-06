@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '../../lib/api'
-import type { TelegramConfig, AIModel } from '../../types'
+import type { TelegramConfig, AIModel, TradeAlertSettings } from '../../types'
 import { t, type Language } from '../../i18n/translations'
 import { VlSelect } from '../ui/select'
 
@@ -503,6 +503,9 @@ export function TelegramConfigModal({
                     }}
                   />
 
+                  {/* Trade alerts — per-trader switch (2026-11-28) */}
+                  <TradeAlertsSection language={language} />
+
                   {/* What you can do */}
                   <div
                     className="p-4 rounded-xl space-y-2"
@@ -651,6 +654,111 @@ function BoundModelSelector({
           {isSaving ? '...' : t('telegram.save', language)}
         </button>
       </div>
+    </div>
+  )
+}
+
+// TradeAlertsSection — the per-trader switch for the Telegram trade alerts
+// (a message when a position opens, is added to, partly closes or closes).
+// Default ON; the owner turns one trader off here. TRADE_ALERTS=off in the
+// bot's environment turns every trader off and is shown, never hidden.
+export function TradeAlertsSection({ language }: { language: Language }) {
+  const [settings, setSettings] = useState<TradeAlertSettings | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [savingId, setSavingId] = useState<string | null>(null)
+
+  useEffect(() => {
+    api
+      .getTradeAlerts()
+      .then((s) => setSettings(s))
+      .catch(() => setLoadFailed(true))
+  }, [])
+
+  const toggle = async (traderId: string, enabled: boolean) => {
+    if (savingId) return
+    setSavingId(traderId)
+    try {
+      await api.setTradeAlert(traderId, enabled)
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              traders: prev.traders.map((tr) =>
+                tr.trader_id === traderId ? { ...tr, enabled } : tr
+              ),
+            }
+          : prev
+      )
+      toast.success(t('telegram.tradeAlertsSaved', language))
+    } catch {
+      toast.error(t('telegram.tradeAlertsSaveFailed', language))
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  return (
+    <div
+      className="p-4 rounded-xl space-y-3"
+      style={{ background: '#0B0E11', border: '1px solid #2B3139' }}
+      data-testid="trade-alerts-section"
+    >
+      <div
+        className="text-xs font-semibold uppercase tracking-wide"
+        style={{ color: '#848E9C' }}
+      >
+        {t('telegram.tradeAlertsTitle', language)}
+      </div>
+      <div className="text-xs" style={{ color: '#848E9C' }}>
+        {t('telegram.tradeAlertsDesc', language)}
+      </div>
+      {settings && !settings.env_enabled && (
+        <div
+          className="text-xs px-3 py-2 rounded-lg"
+          style={{ background: 'rgba(240, 185, 11, 0.08)', color: '#F0B90B' }}
+          data-testid="trade-alerts-env-off"
+        >
+          {t('telegram.tradeAlertsEnvOff', language)}
+        </div>
+      )}
+      {loadFailed && (
+        <div className="text-xs" style={{ color: '#F6465D' }}>
+          {t('telegram.tradeAlertsLoadFailed', language)}
+        </div>
+      )}
+      {settings && settings.traders.length === 0 && (
+        <div className="text-xs" style={{ color: '#848E9C' }}>
+          {t('telegram.tradeAlertsNoTraders', language)}
+        </div>
+      )}
+      {settings?.traders.map((tr) => (
+        <div
+          key={tr.trader_id}
+          className="flex items-center justify-between gap-3 text-sm"
+        >
+          <span className="truncate" style={{ color: '#EAECEF' }}>
+            {tr.name || tr.trader_id.slice(0, 8)}
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={tr.enabled}
+            aria-label={`${t('telegram.tradeAlertsTitle', language)}: ${tr.name}`}
+            disabled={savingId !== null}
+            onClick={() => toggle(tr.trader_id, !tr.enabled)}
+            className="px-3 py-1 rounded-lg text-xs font-bold transition-all disabled:opacity-50"
+            style={{
+              background: tr.enabled ? '#0ECB81' : '#2B3139',
+              color: tr.enabled ? '#000' : '#848E9C',
+              minWidth: 52,
+            }}
+          >
+            {tr.enabled
+              ? t('telegram.tradeAlertsOn', language)
+              : t('telegram.tradeAlertsOff', language)}
+          </button>
+        </div>
+      ))}
     </div>
   )
 }

@@ -75,3 +75,37 @@ func TestF1FallbackCoveredDateUsesOwnStaticEvents(t *testing.T) {
 		}
 	}
 }
+
+// integ P3-1 (2026-11-29): the non-trading test used to probe CMEClosedReason
+// at NOON of the trade date. Under CME's real hours a 12:00-halt holiday reads
+// "early close 12:00" at noon and Good Friday 2026 (halt 08:15) reads closed at
+// noon, so both were treated as non-trading days with NO news windows — while
+// CME trades their mornings and Good Friday 2026-04-03 07:30 CT is the March
+// NFP print. The test is now "is any trading expected on that trading date".
+func TestF1FallbackShortenedDayKeepsTheMorningPrintWindow(t *testing.T) {
+	for _, date := range []string{
+		"2026-04-03", // Good Friday 2026: CME halts 08:15 — the 07:30 NFP is inside the session
+		"2026-01-19", // MLK Day 2026: CME halts 12:00
+		"2026-11-26", // Thanksgiving 2026: CME halts 12:00
+		"2026-11-27", // day after Thanksgiving: CME halts 12:15
+	} {
+		at, _ := f0Trader(t)
+		f1StaticFile(t)
+		got := at.t1WindowsFor(date, f1Sess)
+		if len(got) != 1 || got[0].Start != 7*60+20 || got[0].End != 7*60+35 {
+			t.Fatalf("%s trades its morning: want the one standard 07:20-07:35 CT print window, got %d %+v", date, len(got), got)
+		}
+	}
+}
+
+// The same rule keeps real non-trading dates window-free: a full CME closure
+// (Christmas, New Year's Day 2027, Good Friday 2027) and a Saturday.
+func TestF1FallbackFullClosureHasNoWindows(t *testing.T) {
+	for _, date := range []string{"2026-12-25", "2027-01-01", "2027-03-26", "2026-10-03"} {
+		at, _ := f0Trader(t)
+		f1StaticFile(t)
+		if got := at.t1WindowsFor(date, f1Sess); len(got) != 0 {
+			t.Fatalf("%s has no trading: want 0 windows, got %+v", date, got)
+		}
+	}
+}

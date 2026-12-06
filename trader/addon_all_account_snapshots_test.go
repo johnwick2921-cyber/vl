@@ -36,7 +36,8 @@ func TestAddonSendAllOrderSnapshotsEnumeratesAccounts(t *testing.T) {
 	if !strings.Contains(src, "foreach (var a in Account.All)") {
 		t.Fatal("SendAllOrderSnapshots must enumerate Account.All (every account), not just the active one")
 	}
-	if !strings.Contains(src, "bool target = IsSimAccount(a);") {
+	// Real account (2026-11-29): SIM, plus the owner-confirmed real account.
+	if !strings.Contains(src, "bool target = IsSimAccount(a) || realAuth.Contains(a.Name);") {
 		t.Fatal("SendAllOrderSnapshots lost the SIM filter")
 	}
 	if !strings.Contains(src, `if (target) SendOrderSnapshot(a, reason ?? "periodic");`) {

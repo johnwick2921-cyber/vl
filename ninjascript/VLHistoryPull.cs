@@ -51,15 +51,22 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly Action<string> logWarn;
         private readonly Dictionary<string, VLHistoryPullEntry> inFlight =
             new Dictionary<string, VLHistoryPullEntry>();
+        // CONNECTED GATE (AddOn 2026-12-05-a, -b): null = NT8 can serve a bars
+        // request for this instrument now (its serving data connection Connected
+        // and held 30 s); else what it waits for (VLBarsRequestGate via the bars
+        // manager).
+        private readonly Func<Instrument, string> gateWaitingFor;
 
         public VLHistoryPullManager(
             Action<string, Dictionary<string, object>> sendFrame,
             Action<string> logInfo,
-            Action<string> logWarn)
+            Action<string> logWarn,
+            Func<Instrument, string> gateWaitingFor = null)
         {
             this.sendFrame = sendFrame;
             this.logInfo = logInfo;
             this.logWarn = logWarn;
+            this.gateWaitingFor = gateWaitingFor;
         }
 
         /// <summary>Handles one bars_history_request frame.</summary>
@@ -97,6 +104,21 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (instrument == null)
             {
                 SendError(requestId, contract, "unavailable: instrument " + contract + " not found on this platform");
+                return;
+            }
+
+            // CONNECTED GATE (2026-12-05-a; -b: THIS contract's serving connection,
+            // held Connected 30 s): a pull made while NT8's data connection
+            // is still connecting can crash NT8 inside its own session iterator
+            // (2026-12-05 13:18:20). Answered, never silent: the Go side owns the
+            // retry of a history import.
+            string waiting = null;
+            try { waiting = gateWaitingFor != null ? gateWaitingFor(instrument) : null; }
+            catch (Exception gex) { waiting = "the NT8 connection state (unreadable: " + gex.GetType().Name + ")"; }
+            if (waiting != null)
+            {
+                logWarn("VLHistoryPull: " + contract + " " + timeframe + " deferred — waiting for " + waiting);
+                SendError(requestId, contract, "unavailable: NT8 is not ready to serve bars yet — waiting for " + waiting + "; retry later");
                 return;
             }
 

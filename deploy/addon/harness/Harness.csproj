@@ -7,7 +7,12 @@
     <AssemblyName>VLAddonHarness</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The sibling harnesses (realauth/, connectjson/) are their own projects with
+         their own Program; the default glob must not pull them in here (CS0101). -->
+    <Compile Remove="realauth/**;connectjson/**;bin/**;obj/**" />
     <!-- Compile the ACTUAL production manager source against the stubs below. -->
     <Compile Include="..\..\..\ninjascript\VLBarsSubscriptionManager.cs" Link="VLBarsSubscriptionManager.cs" />
+    <!-- CONNECTED GATE (AddOn 2026-12-05-a): the pure decision the manager asks. -->
+    <Compile Include="..\..\..\ninjascript\VLBarsRequestGate.cs" Link="VLBarsRequestGate.cs" />
   </ItemGroup>
 </Project>
