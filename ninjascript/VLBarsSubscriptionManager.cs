@@ -31,9 +31,11 @@
 //   6. WRITELOCK — every send goes through VLTraderTCPClient.SendFrame()
 //                  which already takes writeLock; bar frames cannot
 //                  interleave with signal/fill/heartbeat bytes on the wire.
-//   7. CONNECTED GATE (AddOn 2026-12-05-a) — NO BarsRequest is made until a
-//                  data connection reports PriceStatus=Connected AND the
-//                  trading-hours template is loaded (VLBarsRequestGate). A
+//   7. CONNECTED GATE (AddOn 2026-12-05-a, rules revised in -b) — NO
+//                  BarsRequest is made until the data connection SERVING the
+//                  instrument has read PriceStatus=Connected without a break
+//                  for 30 s AND the trading-hours template is loaded
+//                  (VLBarsRequestGate). A
 //                  bars_subscribe (or a reconnect/watchdog rebuild) that
 //                  arrives earlier is QUEUED, logged with what it waits for,
 //                  and retried on the next connection-status change and on a
@@ -148,9 +150,20 @@ namespace NinjaTrader.NinjaScript.AddOns
         private Timer gateRetryTimer;          // one-shot, re-armed by ScheduleGateRetry
         private int gateRetryAttempt = 0;      // index into the bounded backoff
         private string lastGateWait = null;    // the last logged reason (log on change)
-        // When a data connection was first seen Connected by the gate (0 = none now):
-        // the trading-hours grace (VLBarsRequestGate.TradingHoursGraceMs) counts from it.
-        private long connectedSinceUtcMs = 0;
+        // Per data connection (by name): since when it has been Connected WITHOUT
+        // A BREAK (2026-12-05-b). Reset on EVERY transition into Connected (the
+        // status event, OnDataConnectionStatusChanged) and seeded at the AddOn's
+        // start for a connection already Connected then; removed the moment it
+        // reads anything else. The 30 s stability window and the trading-hours
+        // grace both count from it. Guarded by gateLock.
+        private readonly Dictionary<string, long> connectedSinceUtcMs =
+            new Dictionary<string, long>(StringComparer.Ordinal);
+        // When the last probe waited ONLY for the stability window: ms until it
+        // completes (the retry is scheduled for then). Guarded by gateLock.
+        private long stableRetryInMs = 0;
+        // Test seam: the pre-gate pins (S1..S6) predate the 30 s window and set 0;
+        // -1 = production (VLBarsRequestGate.ConnectedStableMs).
+        internal static long StableMsOverrideForTest = -1;
         // Test seam: the delay the last ScheduleGateRetry asked for (harness reads it).
         internal int LastGateRetryDelayMsForTest = -1;
 
@@ -162,6 +175,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             this.sendFrame = sendFrame;
             this.logInfo   = logInfo  ?? (s => { });
             this.logWarn   = logWarn ?? (s => { });
+
+            // CONNECTED GATE (2026-12-05-b): a connection already Connected when the
+            // AddOn starts counts its 30 s from NOW (NT8 does not say since when).
+            ReadConnections();
 
             // Start the stall watchdog (logs bar age each tick; recreates on a
             // genuine stall). Ticks do nothing until a subscription is streaming.
@@ -203,10 +220,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return;
             }
 
-            // CONNECTED GATE (2026-12-05-a): never ask NT8 for bars it cannot serve
-            // yet. Queue the subscribe and retry; nothing is sent to Go until the
+            // CONNECTED GATE (2026-12-05-a; -b: the symbol's SERVING data connection,
+            // held Connected 30 s): never ask NT8 for bars it cannot serve yet.
+            // Queue the subscribe and retry; nothing is sent to Go until the
             // real subscribe runs (its "subscribed" ack stays the proof).
-            string waiting = ProbeWaitingFor();
+            string waiting = ProbeWaitingFor(new List<string> { symbol });
             if (waiting != null)
             {
                 QueueSubscribe(symbol, timeframes, barsBack);
@@ -675,7 +693,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // opens new ones — never while NT8 cannot serve them (the watchdog's fast
             // guard fires exactly when no data flows, i.e. often while disconnected).
             // The live entries are KEPT as they are; the rebuild runs when the gate opens.
-            string waiting = ProbeWaitingFor();
+            string waiting = ProbeWaitingFor(GateSymbols());
             if (waiting != null)
             {
                 lock (subsLock) { pendingRecreate = true; }
@@ -964,16 +982,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         // ==============================================================
-        // CONNECTED GATE (AddOn 2026-12-05-a)
+        // CONNECTED GATE (AddOn 2026-12-05-a; review round 2 = 2026-12-05-b)
         // ==============================================================
 
         /// <summary>
-        /// ProbeWaitingFor reads NT8 NOW — every connection's PriceStatus and the
-        /// session count of the trading-hours template the requests use — and asks
-        /// VLBarsRequestGate. null = a bars request may be made; else the reason.
-        /// Read failures WAIT (never "ready" on a value that was not read).
+        /// ReadConnections reads every NT8 connection NOW (name, PriceStatus) and
+        /// keeps the continuous-Connected clock: a connection read Connected with no
+        /// clock yet starts one now; one read anything else loses its clock. Returns
+        /// null when the list cannot be read.
         /// </summary>
-        public string ProbeWaitingFor()
+        private List<VLGateConnection> ReadConnections()
         {
             var conns = new List<VLGateConnection>();
             try
@@ -983,15 +1001,120 @@ namespace NinjaTrader.NinjaScript.AddOns
                     foreach (Connection c in Connection.Connections)
                     {
                         if (c == null) continue;
-                        string name = "?";
-                        try { if (c.Options != null && !string.IsNullOrEmpty(c.Options.Name)) name = c.Options.Name; } catch { }
-                        conns.Add(new VLGateConnection(name, c.PriceStatus.ToString()));
+                        conns.Add(new VLGateConnection(ConnName(c), c.PriceStatus.ToString()));
                     }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                return "the NT8 connection list (unreadable: " + ex.GetType().Name + ")";
+                return null;
+            }
+            lock (gateLock)
+            {
+                long now = NowUtcMs();
+                var live = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var c in conns)
+                {
+                    if (c.PriceStatus != VLBarsRequestGate.Connected) { connectedSinceUtcMs.Remove(c.Name); continue; }
+                    long since;
+                    if (!connectedSinceUtcMs.TryGetValue(c.Name, out since)) { since = now; connectedSinceUtcMs[c.Name] = now; }
+                    c.ConnectedForMs = now - since;
+                    live.Add(c.Name);
+                }
+                // a connection that left the list lost its clock too
+                var gone = new List<string>();
+                foreach (var k in connectedSinceUtcMs.Keys) if (!live.Contains(k)) gone.Add(k);
+                foreach (var k in gone) connectedSinceUtcMs.Remove(k);
+            }
+            return conns;
+        }
+
+        private static string ConnName(Connection c)
+        {
+            string name = "?";
+            try { if (c != null && c.Options != null && !string.IsNullOrEmpty(c.Options.Name)) name = c.Options.Name; } catch { }
+            return name;
+        }
+
+        /// <summary>
+        /// ServingName is the name of the connection NT8 serves this instrument's
+        /// market data from (Instrument.GetMarketDataConnection, a public
+        /// NinjaTrader.Core instance method), or null when it cannot be read — the
+        /// gate then requires EVERY price connection.
+        /// </summary>
+        private static string ServingName(Instrument instrument)
+        {
+            if (instrument == null) return null;
+            try
+            {
+                Connection c = instrument.GetMarketDataConnection();
+                return c == null ? null : ConnName(c);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The symbols the live side asks for now (queued + active).</summary>
+        private List<string> GateSymbols()
+        {
+            var syms = new List<string>();
+            lock (subsLock)
+            {
+                foreach (var k in pendingSubscribes.Keys) if (!syms.Contains(k)) syms.Add(k);
+                foreach (var e in active.Values) if (e != null && e.Symbol != null && !syms.Contains(e.Symbol)) syms.Add(e.Symbol);
+            }
+            return syms;
+        }
+
+        /// <summary>
+        /// ProbeWaitingFor reads NT8 NOW — every connection's PriceStatus and how
+        /// long it has been Connected without a break, the connection that serves
+        /// each of these symbols, and the session count of the trading-hours
+        /// template the requests use — and asks VLBarsRequestGate. null = a bars
+        /// request may be made; else the reason. Read failures WAIT (never "ready"
+        /// on a value that was not read).
+        /// </summary>
+        public string ProbeWaitingFor(IList<string> symbols)
+        {
+            var instruments = new List<Instrument>();
+            if (symbols != null)
+            {
+                foreach (var sym in symbols)
+                {
+                    if (string.IsNullOrEmpty(sym)) continue;
+                    Instrument ins = null;
+                    try { string how; ins = VLInstrumentLookup.Resolve(sym, null, out how); } catch { ins = null; }
+                    instruments.Add(ins); // null = its serving connection is unknown
+                }
+            }
+            return ProbeWaitingForInstruments(instruments);
+        }
+
+        /// <summary>ProbeWaitingFor for an instrument already resolved (the history
+        /// pull names its contract).</summary>
+        public string ProbeWaitingFor(Instrument instrument)
+        {
+            return ProbeWaitingForInstruments(new List<Instrument> { instrument });
+        }
+
+        private string ProbeWaitingForInstruments(IList<Instrument> instruments)
+        {
+            var conns = ReadConnections();
+            if (conns == null) return "the NT8 connection list (unreadable)";
+            // The serving connection of EVERY instrument; one unread = all unread
+            // (the gate falls back to every price connection).
+            var serving = new List<string>();
+            if (instruments == null || instruments.Count == 0) serving = null;
+            else
+            {
+                foreach (var ins in instruments)
+                {
+                    string n = ServingName(ins);
+                    if (n == null) { serving = null; break; }
+                    if (!serving.Contains(n)) serving.Add(n);
+                }
             }
             int sessions = -1;
             try
@@ -1000,29 +1123,41 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (th != null) sessions = th.Sessions != null ? th.Sessions.Count : 0;
             }
             catch { sessions = -1; }
-            bool anyConnected = false;
-            foreach (var c in conns) if (c.PriceStatus == VLBarsRequestGate.Connected) anyConnected = true;
-            bool longEnough;
-            lock (gateLock)
-            {
-                long now = NowUtcMs();
-                if (!anyConnected) connectedSinceUtcMs = 0;
-                else if (connectedSinceUtcMs == 0) connectedSinceUtcMs = now;
-                longEnough = anyConnected && now - connectedSinceUtcMs >= VLBarsRequestGate.TradingHoursGraceMs;
-            }
-            return VLBarsRequestGate.WaitingFor(conns, sessions, longEnough);
+            long stableMs = StableMsOverrideForTest >= 0 ? StableMsOverrideForTest : VLBarsRequestGate.ConnectedStableMs;
+            long retryIn;
+            string w = VLBarsRequestGate.WaitingFor(conns, serving, sessions, stableMs, out retryIn);
+            lock (gateLock) { stableRetryInMs = w == null ? 0 : retryIn; }
+            return w;
         }
 
         /// <summary>
-        /// Called by VLTraderTCPClient on EVERY NT8 connection-status update. If
-        /// anything is queued, the next retry runs after the short settle delay
-        /// (the backoff restarts: a status change is new information).
+        /// Called by VLTraderTCPClient on EVERY NT8 connection-status update (the
+        /// connection's name, its PriceStatus and the previous one). A transition
+        /// INTO Connected restarts that connection's continuous-Connected clock —
+        /// a reconnect is a new 30 s window, never the remains of the old one; any
+        /// other status stops it. If anything is queued, the next retry runs after
+        /// the short settle delay (the backoff restarts: a status change is new
+        /// information) or when the window completes.
         /// </summary>
-        public void OnDataConnectionStatusChanged()
+        public void OnDataConnectionStatusChanged(string connectionName, string priceStatus, string previousPriceStatus)
         {
+            string name = string.IsNullOrEmpty(connectionName) ? "?" : connectionName;
+            lock (gateLock)
+            {
+                if (priceStatus == VLBarsRequestGate.Connected)
+                {
+                    if (previousPriceStatus != VLBarsRequestGate.Connected || !connectedSinceUtcMs.ContainsKey(name))
+                        connectedSinceUtcMs[name] = NowUtcMs();
+                }
+                else connectedSinceUtcMs.Remove(name);
+            }
             bool anyPending;
             lock (subsLock) { anyPending = pendingSubscribes.Count > 0 || pendingRecreate; }
-            if (anyPending) ScheduleGateRetry(true);
+            if (anyPending)
+            {
+                ProbeWaitingFor(GateSymbols()); // refresh the stability retry time
+                ScheduleGateRetry(true);
+            }
         }
 
         private void QueueSubscribe(string symbol, List<string> timeframes, int barsBack)
@@ -1069,6 +1204,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (statusChanged) gateRetryAttempt = 0;
                 delay = VLBarsRequestGate.RetryDelayMs(gateRetryAttempt);
+                // Waiting only for the 30 s window: retry right when it completes.
+                if (stableRetryInMs > 0)
+                {
+                    long d = stableRetryInMs + 250;
+                    if (d > VLBarsRequestGate.RetryMaxMs) d = VLBarsRequestGate.RetryMaxMs;
+                    delay = (int)d;
+                }
                 LastGateRetryDelayMsForTest = delay;
                 if (DisableWatchdogTimerForTest) return; // the harness drives GateRetryTickForTest
                 if (gateRetryTimer == null)
@@ -1082,26 +1224,35 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             try
             {
+                lock (subsLock)
+                {
+                    if (pendingSubscribes.Count == 0 && !pendingRecreate) return;
+                }
+                // Probe FIRST (review round 2, P3-1), then take the queue in ONE
+                // subsLock section: a subscribe that arrives after the copy finds
+                // the gate open and runs itself; nothing can be cleared unseen.
+                string waiting = ProbeWaitingFor(GateSymbols());
+                if (waiting != null)
+                {
+                    int queued; bool rq;
+                    lock (subsLock) { queued = pendingSubscribes.Count; rq = pendingRecreate; }
+                    lock (gateLock) { gateRetryAttempt++; }
+                    NoteGateWait("still waiting (" + queued + " subscribe(s) queued"
+                                 + (rq ? ", a rebuild queued" : "") + ")", waiting);
+                    ScheduleGateRetry(false);
+                    return;
+                }
                 List<Dictionary<string, object>> subs;
                 bool recreate;
                 lock (subsLock)
                 {
-                    if (pendingSubscribes.Count == 0 && !pendingRecreate) return;
                     subs = new List<Dictionary<string, object>>(pendingSubscribes.Values);
+                    pendingSubscribes.Clear();
                     recreate = pendingRecreate;
                 }
-                string waiting = ProbeWaitingFor();
-                if (waiting != null)
-                {
-                    lock (gateLock) { gateRetryAttempt++; }
-                    NoteGateWait("still waiting (" + subs.Count + " subscribe(s) queued"
-                                 + (recreate ? ", a rebuild queued" : "") + ")", waiting);
-                    ScheduleGateRetry(false);
-                    return;
-                }
                 lock (gateLock) { gateRetryAttempt = 0; lastGateWait = null; }
-                lock (subsLock) { pendingSubscribes.Clear(); }
-                logInfo("VLBarsSubscriptionManager: NT8 data connection ready — running "
+                logInfo("VLBarsSubscriptionManager: NT8 data connection ready (Connected and held "
+                        + (VLBarsRequestGate.ConnectedStableMs / 1000) + "s) — running "
                         + subs.Count + " queued subscribe(s)" + (recreate ? " and the queued rebuild" : ""));
                 // The rebuild first: it re-opens what is already live. A queued
                 // subscribe for a live key disposes + recreates it again, which is
@@ -1120,6 +1271,10 @@ namespace NinjaTrader.NinjaScript.AddOns
         internal void GateRetryTickForTest() { GateRetryTick(null); }
         internal int PendingSubscribeCountForTest() { lock (subsLock) { return pendingSubscribes.Count; } }
         internal bool PendingRecreateForTest() { lock (subsLock) { return pendingRecreate; } }
+        internal long ConnectedForMsForTest(string name)
+        {
+            lock (gateLock) { long v; return connectedSinceUtcMs.TryGetValue(name, out v) ? NowUtcMs() - v : -1; }
+        }
         internal Dictionary<string, object> PendingSubscribeForTest(string symbol)
         {
             lock (subsLock)

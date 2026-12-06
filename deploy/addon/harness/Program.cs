@@ -43,11 +43,24 @@ class Program
                 Options = new NinjaTrader.Cbi.ConnectOptions { Name = f.name }, PriceStatus = f.st
             });
     }
+    static NinjaTrader.Cbi.Connection Feed(string name)
+    {
+        return NinjaTrader.Cbi.Connection.Connections.First(c => c.Options.Name == name);
+    }
+    // A status transition as NT8 raises it: the list changes, then the event.
+    static void Status(VLBarsSubscriptionManager m, string name, NinjaTrader.Cbi.ConnectionStatus st)
+    {
+        var c = Feed(name);
+        var prev = c.PriceStatus;
+        c.PriceStatus = st;
+        m.OnDataConnectionStatusChanged(name, st.ToString(), prev.ToString());
+    }
     static void ResetNT8()
     {
         SetFeeds(("lucid", NinjaTrader.Cbi.ConnectionStatus.Connected));
         TradingHours.Current = new TradingHours();
         TradingHours.ThrowOnGet = false;
+        NinjaTrader.Cbi.Instrument.ServingForTest = null;
     }
     static void SubscribeTfs(VLBarsSubscriptionManager m, string sym, int barsBack, params string[] tfs)
     {
@@ -55,27 +68,54 @@ class Program
         foreach (var t in tfs) l.Add(t);
         m.HandleBarsSubscribe(new Dictionary<string, object> { { "symbol", sym }, { "timeframes", l }, { "bars_back", barsBack } });
     }
+    static string W(long held, string st = "Connected", int sessions = 1)
+    {
+        long r;
+        return VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", st, held) }, null, sessions, VLBarsRequestGate.ConnectedStableMs, out r);
+    }
 
     static void GatePins()
     {
+        // The gate pins run on the PRODUCTION stability window (the S-pins above
+        // predate it and ran with 0).
+        VLBarsSubscriptionManager.StableMsOverrideForTest = -1;
         var C = NinjaTrader.Cbi.ConnectionStatus.Connected;
         var CING = NinjaTrader.Cbi.ConnectionStatus.Connecting;
         var LOST = NinjaTrader.Cbi.ConnectionStatus.ConnectionLost;
+        var DISC = NinjaTrader.Cbi.ConnectionStatus.Disconnected;
+        long STABLE = VLBarsRequestGate.ConnectedStableMs;
+        long rin;
 
         // ---- G0: the pure decision ----
-        var g = new List<VLGateConnection> { new VLGateConnection("lucid", "Connecting") };
-        string w = VLBarsRequestGate.WaitingFor(g, 1);
+        Check(STABLE == 30000, "G0 the stability window is 30 s");
+        string w = W(-1, "Connecting");
         Check(w != null && w.Contains("PriceStatus=Connected") && w.Contains("lucid=Connecting"), "G0 Connecting feed: WAIT, naming the feed and its status (" + w + ")");
-        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, 1) == null, "G0 Connected feed + loaded hours: READY");
-        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, 0);
-        Check(w != null && w.Contains("trading-hours") && w.Contains("0 sessions"), "G0 Connected but 0 trading-hours sessions: WAIT (" + w + ")");
-        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, -1);
+        Check(W(STABLE) == null, "G0 Connected and held 30 s + loaded hours: READY");
+        w = W(STABLE - 1);
+        Check(w != null && w.Contains("29s of the 30s"), "G0 Connected for 29.999 s: WAIT (" + w + ")");
+        w = W(0);
+        Check(w != null, "G0 Connected this very instant (the 13:18:20 shape): WAIT");
+        VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected", 12000) }, null, 1, STABLE, out rin);
+        Check(rin == STABLE - 12000, "G0 waiting only on the window: retry when it completes (" + rin + " ms)");
+        w = W(STABLE, "Connected", 0);
+        Check(w != null && w.Contains("trading-hours") && w.Contains("0 sessions"), "G0 held but 0 trading-hours sessions: WAIT (" + w + ")");
+        w = W(STABLE, "Connected", -1);
         Check(w != null && w.Contains("unreadable"), "G0 trading hours unreadable: WAIT (" + w + ")");
-        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection>(), 1);
+        w = VLBarsRequestGate.WaitingFor(new List<VLGateConnection>(), null, 1, STABLE, out rin);
         Check(w != null && w.Contains("no connection"), "G0 no connection at all: WAIT (" + w + ")");
-        Check(VLBarsRequestGate.WaitingFor(null, 1) != null, "G0 null connection list: WAIT");
-        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("a", "ConnectionLost"), new VLGateConnection("b", "Disconnected") }, 1) != null, "G0 lost + disconnected: WAIT");
-        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("a", "Connecting"), new VLGateConnection("b", "Connected") }, 1) == null, "G0 one feed Connected (another Connecting): READY");
+        Check(VLBarsRequestGate.WaitingFor(null, null, 1, STABLE, out rin) != null, "G0 null connection list: WAIT");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("a", "ConnectionLost"), new VLGateConnection("b", "Disconnected") }, null, 1, STABLE, out rin) != null, "G0 lost + disconnected: WAIT");
+        // the SERVING connection, never "any"
+        var two = new List<VLGateConnection> { new VLGateConnection("lucid ", "Connected", 600000), new VLGateConnection("tardeify", "Connecting") };
+        w = VLBarsRequestGate.WaitingFor(two, new List<string> { "tardeify" }, 1, STABLE, out rin);
+        Check(w != null && w.Contains("serving") && w.Contains("tardeify"), "G0 the serving connection Connecting while another is Connected for 10 min: WAIT (" + w + ")");
+        Check(VLBarsRequestGate.WaitingFor(two, new List<string> { "lucid " }, 1, STABLE, out rin) == null, "G0 the serving connection ('lucid ', trailing space) held: READY while another Connects");
+        w = VLBarsRequestGate.WaitingFor(two, null, 1, STABLE, out rin);
+        Check(w != null && w.Contains("every price connection"), "G0 serving unread: EVERY price connection must hold (" + w + ")");
+        w = VLBarsRequestGate.WaitingFor(two, new List<string> { "playback" }, 1, STABLE, out rin);
+        Check(w != null, "G0 a serving name not in the list: falls back to every price connection (WAIT)");
+        var withOff = new List<VLGateConnection> { new VLGateConnection("lucid", "Connected", STABLE), new VLGateConnection("orders-only", "Disconnected") };
+        Check(VLBarsRequestGate.WaitingFor(withOff, null, 1, STABLE, out rin) == null, "G0 fallback ignores a connection whose price feed is off (Disconnected)");
         Check(VLBarsRequestGate.RetryDelayMs(0) == 2000 && VLBarsRequestGate.RetryDelayMs(1) == 4000 && VLBarsRequestGate.RetryDelayMs(4) == 32000
               && VLBarsRequestGate.RetryDelayMs(5) == 60000 && VLBarsRequestGate.RetryDelayMs(1000) == 60000 && VLBarsRequestGate.RetryDelayMs(-3) == 2000,
               "G0 backoff 2s,4s,..,32s then 60s for ever (bounded)");
@@ -96,20 +136,102 @@ class Program
         m.GateRetryTickForTest(); // still Connecting
         Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 && m.PendingSubscribeCountForTest() == 1, "G1 retry while still Connecting: still nothing requested, still queued");
         Check(m.LastGateRetryDelayMsForTest == 4000, "G1 backoff grows (4s)");
-        SetFeeds(("lucid", C));
-        m.OnDataConnectionStatusChanged();
-        Check(m.LastGateRetryDelayMsForTest == 2000, "G1 status change re-arms the retry at the settle delay (2s)");
+        Status(m, "lucid", C);
+        Check(m.LastGateRetryDelayMsForTest == STABLE + 250, "G1 Connected: the retry is set for the end of the 30 s window (" + m.LastGateRetryDelayMsForTest + ")");
+        m.GateRetryTickForTest(); // 0 ms after Connected — the 13:18:20 crash instant
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0, "G1 0 s after Connected: STILL nothing requested (the crash came 19 ms after the hours push)");
+        Advance(29_000);
         m.GateRetryTickForTest();
-        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 + 5, "G1 Connected: the queued subscribe RUNS (5 BarsRequests)");
-        Check(frames.Any(f => f.Item1 == "subscribed") && frames.Any(f => f.Item1 == "instrument_info"), "G1 Connected: subscribed + instrument_info sent when it runs");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 && m.PendingSubscribeCountForTest() == 1, "G1 29 s after Connected: still queued");
+        Advance(1_250);
+        m.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created0 + 5, "G1 held 30 s: the queued subscribe RUNS (5 BarsRequests)");
+        Check(frames.Any(f => f.Item1 == "subscribed") && frames.Any(f => f.Item1 == "instrument_info"), "G1 subscribed + instrument_info sent when it runs");
         Check(m.PendingSubscribeCountForTest() == 0, "G1 queue drained");
         m.DisposeAll();
 
-        // ---- G2: Connected but the trading-hours template not loaded yet ----
+        // ---- G9: the trading-hours push lands 1.3 s BEFORE Connected (15:09 run) ----
+        ResetNT8();
+        SetFeeds(("lucid", CING));
+        TradingHours.Current = new TradingHours(); // hours ALREADY loaded while still Connecting
+        var m9 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        Advance(1_300);
+        Status(m9, "lucid", C);
+        Advance(19);
+        int c9 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m9, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c9, "G9 hours loaded + Connected 19 ms ago: NO request (the -a gate would have asked here)");
+        Advance(STABLE);
+        m9.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c9 + 1, "G9 held 30 s: runs");
+        m9.DisposeAll();
+
+        // ---- G10: the SERVING connection (two price connections on this box) ----
+        ResetNT8();
+        SetFeeds(("lucid ", C), ("tardeify", CING));
+        NinjaTrader.Cbi.Instrument.ServingForTest = ins => Feed("tardeify");
+        var m10 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        Advance(STABLE * 4); // 'lucid ' has been Connected for 2 min
+        int c10 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m10, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c10, "G10 MNQ served by 'tardeify' (Connecting) while 'lucid ' is Connected 2 min: NO request");
+        Status(m10, "tardeify", C);
+        Advance(STABLE + 1);
+        m10.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c10 + 1, "G10 'tardeify' held 30 s: runs");
+        m10.DisposeAll();
+        // serving unread → every price connection: one Connecting holds it
+        ResetNT8();
+        SetFeeds(("lucid ", C), ("tardeify", LOST));
+        var m10b = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        Advance(STABLE * 4);
+        int c10b = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m10b, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c10b, "G10 serving connection unread + 'tardeify' ConnectionLost: NO request (every price connection)");
+        Status(m10b, "tardeify", DISC);
+        m10b.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c10b + 1, "G10 serving unread + the other feed's price OFF (Disconnected): 'lucid ' held → runs");
+        m10b.DisposeAll();
+
+        // ---- G11: a reconnect is a NEW 30 s window (the clock resets on Connected) ----
+        ResetNT8();
+        var m11 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        Advance(STABLE * 2);
+        SubscribeTfs(m11, "MNQ", 2000, "1m");
+        int c11 = NinjaTrader.Data.BarsRequest.Created.Count;
+        Check(m11.SampleEntriesForTest().Count == 1, "G11 held 60 s since the AddOn started: the subscribe ran");
+        Status(m11, "lucid", LOST);
+        Advance(5_000);
+        Status(m11, "lucid", C);
+        Check(m11.ConnectedForMsForTest("lucid") == 0, "G11 the Connected transition restarted the clock (0 ms)");
+        m11.OnConnectionReconnected(); // the TCP client's recreate on the fresh Connected
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c11 && m11.PendingRecreateForTest(), "G11 rebuild 0 s after the reconnect: deferred, live entry kept");
+        Advance(STABLE + 250);
+        m11.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c11 + 1 && !m11.PendingRecreateForTest(), "G11 held 30 s after the reconnect: the rebuild runs once");
+        // a repeated Connected event WITHOUT a drop does not restart the clock
+        Advance(10_000);
+        m11.OnDataConnectionStatusChanged("lucid", "Connected", "Connected");
+        Check(m11.ConnectedForMsForTest("lucid") >= STABLE, "G11 Connected -> Connected (no drop) keeps the clock");
+        m11.DisposeAll();
+
+        // ---- G12: the AddOn's own start counts as the window's start ----
+        ResetNT8();
+        var m12 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
+        int c12 = NinjaTrader.Data.BarsRequest.Created.Count;
+        SubscribeTfs(m12, "MNQ", 2000, "1m");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c12 && m12.LastGateRetryDelayMsForTest == STABLE + 250, "G12 NT8 Connected before the AddOn started: the first request waits 30 s from the AddOn start");
+        Advance(STABLE + 250);
+        m12.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c12 + 1, "G12 30 s after the AddOn start: runs");
+        m12.DisposeAll();
+
+        // ---- G2: held but the trading-hours template not loaded yet ----
         ResetNT8();
         TradingHours.Current = new TradingHours { Sessions = new List<Session>() };
         frames.Clear();
         var m2 = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => { }, s => { });
+        Advance(STABLE);
         int c2 = NinjaTrader.Data.BarsRequest.Created.Count;
         SubscribeTfs(m2, "MNQ", 2000, "1m");
         Check(NinjaTrader.Data.BarsRequest.Created.Count == c2 && m2.PendingSubscribeCountForTest() == 1, "G2 0 trading-hours sessions: queued, nothing requested");
@@ -144,35 +266,39 @@ class Program
         ResetNT8();
         frames.Clear();
         var m5b = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => { }, s => { });
+        Advance(STABLE);
         SubscribeTfs(m5b, "MNQ", 2000, "1m");
         var r5b = NinjaTrader.Data.BarsRequest.Created.Last();
         r5b.Bars = MakeBars(fakeNow - 60_000);
         r5b.FireRequest();
         int c5 = NinjaTrader.Data.BarsRequest.Created.Count;
-        SetFeeds(("lucid", CING));
+        Status(m5b, "lucid", CING);
         m5b.OnConnectionReconnected();
         Check(NinjaTrader.Data.BarsRequest.Created.Count == c5, "G5 rebuild while Connecting: NO new BarsRequest");
         Check(m5b.SampleEntriesForTest().Count == 1 && m5b.PendingRecreateForTest(), "G5 the live entry is KEPT and the rebuild is queued");
         // ---- G6: the watchdog's fast guard while the feed is down asks nothing ----
         for (int i = 0; i < 3; i++) { Advance(20_001); m5b.TickForTest(); }
         Check(NinjaTrader.Data.BarsRequest.Created.Count == c5, "G6 watchdog recreates while Connecting: still NO BarsRequest");
-        SetFeeds(("lucid", C));
-        m5b.OnDataConnectionStatusChanged();
+        Status(m5b, "lucid", C);
         m5b.GateRetryTickForTest();
-        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5 + 1 && !m5b.PendingRecreateForTest(), "G5 Connected: the queued rebuild runs once");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5, "G6 0 s after Connected: the rebuild still waits");
+        Advance(STABLE + 250);
+        m5b.GateRetryTickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c5 + 1 && !m5b.PendingRecreateForTest(), "G5 held 30 s: the queued rebuild runs once");
         m5b.DisposeAll();
 
         // ---- G8: a template that never loads stops blocking 2 min after Connected ----
         ResetNT8();
-        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected") }, -1, true) == null,
-              "G8 pure: unreadable template + Connected long enough: READY (instrument hours, as before the gate)");
-        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connecting") }, -1, true) != null,
+        long rg;
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connected", VLBarsRequestGate.TradingHoursGraceMs) }, null, -1, STABLE, out rg) == null,
+              "G8 pure: unreadable template + Connected 2 min: READY (instrument hours, as before the gate)");
+        Check(VLBarsRequestGate.WaitingFor(new List<VLGateConnection> { new VLGateConnection("lucid", "Connecting") }, null, -1, STABLE, out rg) != null,
               "G8 pure: the grace never lifts the connection rule");
         TradingHours.ThrowOnGet = true;
         var m8 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
         int c8 = NinjaTrader.Data.BarsRequest.Created.Count;
         SubscribeTfs(m8, "MNQ", 2000, "1m");
-        Check(NinjaTrader.Data.BarsRequest.Created.Count == c8, "G8 template unreadable just after Connected: waits");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == c8, "G8 template unreadable just after the AddOn start: waits");
         Advance(60_000);
         m8.GateRetryTickForTest();
         Check(NinjaTrader.Data.BarsRequest.Created.Count == c8, "G8 still waits 60s after Connected");
@@ -185,7 +311,7 @@ class Program
         // ---- G7: nothing queued -> a status change schedules nothing ----
         ResetNT8();
         var m7 = new VLBarsSubscriptionManager((t, p) => { }, s => { }, s => { });
-        m7.OnDataConnectionStatusChanged();
+        m7.OnDataConnectionStatusChanged("lucid", "Connected", "Connecting");
         Check(m7.LastGateRetryDelayMsForTest == -1, "G7 nothing queued: a status change schedules no retry");
         m7.DisposeAll();
         ResetNT8();
@@ -195,6 +321,9 @@ class Program
     {
         VLBarsSubscriptionManager.ClockMs = () => fakeNow;
         VLBarsSubscriptionManager.DisableWatchdogTimerForTest = true; // deterministic ticks only, no 15s background timer
+        // The S-pins predate the CONNECTED GATE's 30 s stability window (2026-12-05-b);
+        // GatePins runs the production window.
+        VLBarsSubscriptionManager.StableMsOverrideForTest = 0;
         var frames = new List<(string, Dictionary<string, object>)>();
 
         // ---- S1: raw-empty seed - readiness + no false ARRIVAL ----

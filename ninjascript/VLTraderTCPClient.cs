@@ -101,7 +101,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   is loaded (VLBarsRequestGate); earlier requests are queued and retried
         //   on the next status change / a 2s..60s backoff. A subscribe made while
         //   "lucid" was Connecting crashed NT8 on 2026-12-05 13:18:20.
-        private const string  VL_BUILD_ID             = "2026-12-05-a";
+        // 2026-12-05-b (fix/nt8-autostart-1205 review round 2): the gate keys on
+        //   the data connection that SERVES the instrument
+        //   (Instrument.GetMarketDataConnection; every price connection when it
+        //   cannot be read), which must have read Connected WITHOUT A BREAK for
+        //   30 s (from the AddOn's start or its last transition into Connected —
+        //   every status event restarts the clock): NT8's trading-hours push is
+        //   not ordered after Connected (15:09 run: 1.3 s before). The gate retry
+        //   probes first and takes the queue in one lock. Count-form BarsRequest
+        //   kept (from/to evaluated: not the same bars to Go).
+        private const string  VL_BUILD_ID             = "2026-12-05-b";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or
@@ -668,7 +677,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // disposable, per-request BarsRequests for EXPLICIT contract
                 // names; it never touches the live subscriptions.
                 historyPulls = new VLHistoryPullManager(SendFrame, LogInfo, LogWarn,
-                    () => barsManager != null ? barsManager.ProbeWaitingFor() : null); // CONNECTED GATE (2026-12-05-a)
+                    ins => barsManager != null ? barsManager.ProbeWaitingFor(ins) : null); // CONNECTED GATE (2026-12-05-b: the contract's serving connection, held 30 s)
 
                 // P0 feed freshness — re-emit feed_status ~1/min so the Go side
                 // sees the truthful market-timestamp freshness even when there is
@@ -800,10 +809,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                             + ") — recreating BarsRequests via OnConnectionReconnected");
                     barsManager?.OnConnectionReconnected();
                 }
-                // CONNECTED GATE (2026-12-05-a): every status change re-checks a
+                // CONNECTED GATE (2026-12-05-a, -b): every status change re-checks a
                 // subscribe/rebuild queued while NT8 could not serve bars (it runs
-                // after the settle delay, off this NT8 event thread).
-                barsManager?.OnDataConnectionStatusChanged();
+                // after the settle delay / the 30 s window, off this NT8 event
+                // thread), and a transition INTO Connected restarts that
+                // connection's continuous-Connected clock (2026-12-05-b).
+                string statusConn = "?";
+                try { if (eCopy.Connection != null && eCopy.Connection.Options != null && !string.IsNullOrEmpty(eCopy.Connection.Options.Name)) statusConn = eCopy.Connection.Options.Name; } catch { }
+                barsManager?.OnDataConnectionStatusChanged(statusConn, priceStatus, prevPriceStatus);
 
                 // TRACK A — forward the price-feed status to Go so the bot can gate
                 // opens/closes when the feed is down (the SIM rejects "no market

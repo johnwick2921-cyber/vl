@@ -58,7 +58,9 @@ const (
 // 2026-12-05-a (fix/nt8-autostart-1205): the connected gate (no bars request
 // until NT8's data connection is Connected) — every -t real-account behaviour
 // unchanged; the minimum follows the build so the box runs ONE AddOn.
-const MinAddonBuildRealAccount = "2026-12-05-a"
+// 2026-12-05-b (review round 2): the gate keys on the serving data connection
+// held Connected 30 s — real-account behaviour unchanged; the minimum follows.
+const MinAddonBuildRealAccount = "2026-12-05-b"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

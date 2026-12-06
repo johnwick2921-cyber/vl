@@ -97,5 +97,10 @@ namespace NinjaTrader.Cbi
     {
         public string FullName { get; set; } = "";
         public MasterInstrument MasterInstrument { get; set; } = new MasterInstrument();
+        // CONNECTED GATE harness (2026-12-05-b): NT8's Instrument.GetMarketDataConnection()
+        // (public instance method of NinjaTrader.Core). Default null = unread (the
+        // gate then requires every price connection).
+        public static Func<Instrument, Connection> ServingForTest = null;
+        public Connection GetMarketDataConnection() { return ServingForTest != null ? ServingForTest(this) : null; }
     }
 }
