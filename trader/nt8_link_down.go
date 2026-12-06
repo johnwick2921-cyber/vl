@@ -63,7 +63,9 @@ const linkDownPreOpenLead = 30 * time.Minute
 
 // alertKindNT8LinkDown is the P0 kind. Like feed-down it describes the box's one
 // NT8 link, not a trader: N traders raise N rows, the owner is told once.
-const alertKindNT8LinkDown = nt8watchlog.BotLinkDownKind // "nt8-link-down"
+// A string LITERAL (TestOwnerPushP0Census reads kinds from source); round 2
+// pins it equal to nt8watchlog.BotLinkDownKind (TestLinkDownKeyIsTheWorkersSupersededKey).
+const alertKindNT8LinkDown = "nt8-link-down"
 
 // ntLinkStateFn reads the NT8 TCP link for at: connected; when down, the moment
 // it went down (the closing connection's disconnect stamp, or the listener's
