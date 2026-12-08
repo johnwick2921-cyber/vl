@@ -66,6 +66,7 @@ trader/armed_executor.go:declineHadFreshMet:declineHadFreshMetAt
 trader/armed_executor.go:maybeManageArmedOrders:maybeManageArmedOrdersAt
 # W3 (W-EXEC-TRUTH, 2026-09-23): the live-bar armed pass and the strict nudge.
 trader/armed_event_pass.go:armedEventPass:armedEventPassAt
+trader/mentor_expiry_sweep.go:mentorExpirySweepPass:mentorExpirySweepPassAt
 
 # Stage A telemetry clocks (no trading verdict changes)
 researchsnapshot/archive.go:Save:saveAt

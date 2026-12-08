@@ -183,7 +183,7 @@ func (at *AutoTrader) mentorPlacementDue(now time.Time) bool {
 	if err != nil {
 		return false
 	}
-	nowMs := now.UnixMilli()
+	nowMs := at.armExpiryClockMs(now) // P2-C: the pass's own expiry clock
 	for _, r := range rows {
 		if !mentorAuthoredRow(r) || r.State != store.StateArmed {
 			continue
@@ -364,6 +364,11 @@ func (at *AutoTrader) mentorEvalOnce(bars []market.Kline) bool {
 	// STALLED-SETUP ALARM (release #22): after this tick's emits are counted,
 	// fire the once-per-day P1 for any kind with emitted >= 3 and placed == 0.
 	at.mentorStallAlarmCheck(mentorClockNow())
+	// P2-C (2026-12-07): this bar is now TICKED — its keep/cancel/extend
+	// intents are dispatched above — so its close becomes the expiry clock's
+	// bar half. An order whose expiry is this close is expired from here on,
+	// even while this box's wall clock still reads the closing second.
+	at.noteMentorBarClock(mentor.BarCloseInstant(last))
 	// B3 (release #3b) item 4: place at the authoring event, not on the 2-min
 	// scan — a 1-candle mentor arm must not expire before the scan runs.
 	if mentorPlaceEnv() {

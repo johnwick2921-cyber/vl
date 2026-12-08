@@ -1548,6 +1548,10 @@ func (at *AutoTrader) runArmedPlacementAtFiltered(bars []market.Kline, sinceMs i
 	}
 	at.confirmPendingCancels(ledger, cancelFn, now)
 
+	// P2-C (2026-12-07): ONE expiry clock for the whole pass — the later of the
+	// wall clock and the close of the newest 1m bar the mentor evaluator ticked
+	// (mentor_expiry_sweep.go). Read once, like the one-contract guard.
+	expiryNowMs := at.armExpiryClockMs(now)
 	for _, r := range rows {
 		if r.TraderID != at.id {
 			continue
@@ -1555,70 +1559,9 @@ func (at *AutoTrader) runArmedPlacementAtFiltered(bars []market.Kline, sinceMs i
 		if keep != nil && !keep(r) {
 			continue
 		}
-		// N12 (REVIEW-309 r2, PR B 2026-10-03) — per-order EXPIRY, not a
-		// blanket timer. The evaluator's intent stores expiry_ms when it
-		// places a stop-limit (DS-102): a level touch or a single ISB expires
-		// at the close of the next 1m candle, ISB stacking is extended by the
-		// evaluator while the candles stay inside, the swing runs its own 5m
-		// rule. The pass cancels an unfilled order at now >= expiry_ms through
-		// the existing settlement path; no expiry stored → this code never
-		// sweeps it (additive, OFF by absence).
-		//
-		// N3 P1 (2026-10-04): a working order with a PARTIAL fill cancels the
-		// REMAINDER at expiry (never "keep forever") — the filled part keeps
-		// its bracket; only the unfilled contracts are cancelled.
-		if r.ExpiryMs > 0 && now.UnixMilli() >= r.ExpiryMs &&
-			r.State == store.StateWorking && r.FillQuantity > 0 {
-			if remain := mentorRemainderToCancel(r); remain > 0 {
-				total := *r.Contracts
-				if strings.TrimSpace(r.SignalID) != "" {
-					if v := at.cancelSafetyFor(r, now); !v.Allow {
-						at.logWarnf("🛟 armed remainder cancel REFUSED: %s %s signal=%s — %s", r.Session, r.Scenario, shortID(r.SignalID), v.Why)
-					} else if cerr := nt.CancelOrder(r.SignalID); cerr != nil {
-						at.logWarnf("✕ armed remainder cancel SEND failed: %s %s: %v", r.Session, r.Scenario, cerr)
-					}
-				}
-				at.armLifecycleWrite("request_cancel(remainder)", r,
-					ledger.RequestCancel(r.ID, fmt.Sprintf("stop-limit expiry: remainder cancelled %d of %d", remain, total), now.UnixMilli()))
-				at.logInfof("⏳ armed %s row %d partial fill at expiry — remainder cancelled %d of %d (the filled part keeps its bracket)",
-					r.Scenario, r.ID, remain, total)
-				// B1 (L2): a PART fill whose remainder is cancelled at expiry must
-				// still be handed to the mentor exit drive (BE / 1:1 / trail) — the
-				// filled quantity is the FINAL position, register it now. G1/G2 was
-				// already fed at first fill via mentorEnqueueFill, so no re-enqueue.
-				// Defensive fold (CTO 2026-10-05): register ONLY when the signal is
-				// not already live — never reset an in-flight position's BE/1:1/
-				// trail state. I4 shares this helper (the cancel-settled path).
-				at.mentorRegisterPartialFillIfAbsent(r)
-			}
-			continue
-		}
-		if armExpired(r, now.UnixMilli()) {
-			// REVIEW-313 F2: an expired row that was NEVER SENT (armed, no
-			// signal id) ends terminal here. No regime can settle a
-			// cancel_pending row with signal_id="" — the snapshot regime
-			// answers "no signal id", no report can arrive, and the
-			// re-request refuses the empty id — so it would otherwise WARN
-			// and bump the unconfirmed counter every pass, forever. Kill the
-			// authorization in the ledger, like cancelOtherArmsInPlan does.
-			if store.IsUnplacedArm(r.State, r.SignalID) {
-				at.armLifecycleWrite("set_state(expired)", r, ledger.SetState(r.ID, "expired", "stop-limit expiry elapsed — never placed"))
-				continue
-			}
-			// REVIEW-313 F1: the cancel frame goes out on THIS pass (the
-			// gate_changed shape), not on the settlement pass ~90s later. A
-			// gap through the trigger with a resting stop-limit must not wait
-			// for the re-request to cancel — a fill in that window lands at a
-			// stale price, which is the exact N12 hazard the column closes.
-			if strings.TrimSpace(r.SignalID) != "" {
-				if v := at.cancelSafetyFor(r, now); !v.Allow {
-					at.logWarnf("🛟 armed expiry cancel REFUSED: %s %s signal=%s — %s", r.Session, r.Scenario, shortID(r.SignalID), v.Why)
-				} else if cerr := nt.CancelOrder(r.SignalID); cerr != nil {
-					at.logWarnf("✕ armed expiry cancel SEND failed: %s %s: %v", r.Session, r.Scenario, cerr)
-				}
-			}
-			at.armLifecycleWrite("request_cancel(expiry_elapsed)", r,
-				ledger.RequestCancel(r.ID, "stop-limit expiry elapsed", now.UnixMilli()))
+		// N12 / N3 P1 / REVIEW-313 F1+F2 — the per-order expiry, compared on
+		// the EXPIRY CLOCK, never the wall clock alone (applyArmExpiryAt).
+		if at.applyArmExpiryAt(ledger, nt, r, now, expiryNowMs, "pass") {
 			continue
 		}
 		if scope.skips(r.Scenario) {
