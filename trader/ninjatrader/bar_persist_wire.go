@@ -3,6 +3,7 @@ package ninjatrader
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"vl/market"
@@ -21,12 +22,15 @@ import (
 // it, only the first wires.
 var wireBarPersistenceOnce sync.Once
 
-// contractFor is the ONE place this file resolves a symbol's contract.
+// contractFor is the ONE place this file resolves a symbol's CURRENT contract.
+// AUDIT-FIX R3 F1: it is no longer what a bar is stamped with — a bar carries
+// its own frame's contract (ntwire.Bar.Contract, stamped at drain); this is
+// the fallback for a bar that names none (an AddOn older than 2026-09-11) and
+// the contract the rehydrate reads the store for.
 //
 // ROLL WAVE (2026-09-10). Source order, and the order is the point:
-//  1. the AddOn's most recent `subscribed` ACK for the symbol — the frame that
-//     names the instrument (the hello carries only build_id; bar frames carry
-//     no instrument at all);
+//  1. the AddOn's most recent `subscribed` ACK for the symbol (the hello
+//     carries only build_id);
 //  2. if no ACK has arrived THIS PROCESS yet (the first seconds after a boot),
 //     the contract of the newest usable bar already in the store — the last
 //     thing the broker told a previous process. Labelled as a fallback wherever
@@ -66,6 +70,13 @@ func barRowsForPersist(symbol, tf, contract string, historical bool, closed []nt
 	}
 	rows := make([]store.BarHistoryDB, 0, len(closed))
 	for _, b := range closed {
+		// AUDIT-FIX R3 F1: a bar carries its FRAME's contract from the drain
+		// (ntwire.Bar.Contract); `contract` is only the fallback for a bar that
+		// names none (a caller outside the drain path).
+		c := contract
+		if bc := strings.TrimSpace(b.Contract); bc != "" {
+			c = bc
+		}
 		bs := feedSrc
 		if b.Source == ntwire.BarSourceMixed {
 			bs = store.BarSourceMixed
@@ -78,11 +89,22 @@ func barRowsForPersist(symbol, tf, contract string, historical bool, closed []nt
 			Symbol: symbol, TF: tf, OpenTimeMs: kernel.ReanchorCMEStub(tf, b.T),
 			O: b.O, H: b.H, L: b.L, C: b.C, V: b.V,
 			Convention: market.StampConvention(tf),
-			Contract:   contract,
+			Contract:   c,
 			Source:     bs,
 		})
 	}
 	return rows
+}
+
+// barsMissingContract reports whether any bar names no frame contract (an
+// AddOn older than 2026-09-11, or a bar that never passed the drain).
+func barsMissingContract(bars []ntwire.Bar) bool {
+	for _, b := range bars {
+		if strings.TrimSpace(b.Contract) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // persistReport carries the outcome of the persister's last call to a caller
@@ -134,14 +156,20 @@ func newBarPersister(bh *store.BarHistoryStore, server func() *ntwire.TCPServer,
 			out.set(true, "")
 			return
 		}
-		// ROLL WAVE — stamp the contract the AddOn most recently named.
-		// The bar frame itself carries none (C4), so the stamp is the
-		// subscription's, read at RECEIPT and with its source recorded.
-		contract, src := contractFor(bh, srv, symbol)
-		if contract == "" {
-			logger.Warnf("bars: persist %s %s SKIPPED %d bar(s) — no contract has been named this process and the store holds none; a bar on an unknown price scale is not written (roll wave)", symbol, tf, len(closed))
-			out.set(false, "no contract known")
-			return
+		// AUDIT-FIX R3 F1 — every bar is stamped with the contract ITS FRAME
+		// named (bar frames carry `contract`, VLBarsSubscriptionManager.cs; the
+		// drain stamps it on each bar, ntwire.Bar.Contract). The contract
+		// current NOW — at this flush, up to 300 ms and possibly a roll ACK
+		// after the frame — is consulted only for a bar that names none (an
+		// AddOn older than 2026-09-11), exactly as before.
+		contract, src := "", "frame"
+		if barsMissingContract(closed) {
+			contract, src = contractFor(bh, srv, symbol)
+			if contract == "" {
+				logger.Warnf("bars: persist %s %s SKIPPED %d bar(s) — no contract has been named this process and the store holds none; a bar on an unknown price scale is not written (roll wave)", symbol, tf, len(closed))
+				out.set(false, "no contract known")
+				return
+			}
 		}
 		if src == "store-fallback" {
 			logger.Warnf("bars: persist %s %s stamping %d bar(s) as %s from the STORE FALLBACK — no subscription ACK yet this process", symbol, tf, len(closed), contract)
@@ -166,7 +194,7 @@ func newBarPersister(bh *store.BarHistoryStore, server func() *ntwire.TCPServer,
 		// GAP-BACKFILL (2026-10-14) — a live 1m bar that lands after a run of
 		// missing open minutes opens a HOLE, and the tracker re-requests NT8's
 		// history for it on its own schedule (bar_holes.go).
-		barHoles.Load().observeLive(symbol, tf, contract, rows)
+		barHoles.Load().observeLive(symbol, tf, rows[len(rows)-1].Contract, rows)
 		// m467: a live bar of a closed period the AddOn never finalised is
 		// re-asked of NT8, so its final bar can replace the snapshot.
 		noteLivePartials(barRepairs.Load(), rows)
@@ -385,9 +413,13 @@ func backfillBars(bh *store.BarHistoryStore, server *ntwire.TCPServer) int {
 			// BAR-SOURCE WAVE — the ring stamped each bar at Seed/Upsert; the
 			// backfill carries that through. A ring bar with no source is a
 			// programming error and is refused by InsertBars rather than guessed.
+			c := contract
+			if bc := strings.TrimSpace(b.Contract); bc != "" {
+				c = bc // AUDIT-FIX R3 F1: the bar's own frame contract
+			}
 			rows = append(rows, store.BarHistoryDB{Symbol: pair[0], TF: pair[1], OpenTimeMs: kernel.ReanchorCMEStub(pair[1], b.T),
 				O: b.O, H: b.H, L: b.L, C: b.C, V: b.V, Convention: market.StampConvention(pair[1]),
-				Contract: contract, Source: b.Source})
+				Contract: c, Source: b.Source})
 		}
 		// BAR-SOURCE WAVE — the boot ring is the AddOn's replay. It is HELD,
 		// not written: the store learns it only after the first live bar has
@@ -877,7 +909,7 @@ func rehydrateRowsFor(rows []store.BarHistoryDB, reseeded bool) (kept []store.Ba
 func rehydrateBarsFromRows(rows []store.BarHistoryDB) []ntwire.Bar {
 	bars := make([]ntwire.Bar, 0, len(rows))
 	for _, r := range rows {
-		bars = append(bars, ntwire.Bar{T: r.OpenTimeMs, O: r.O, H: r.H, L: r.L, C: r.C, V: r.V, Source: ntwire.BarSourceHistorical})
+		bars = append(bars, ntwire.Bar{T: r.OpenTimeMs, O: r.O, H: r.H, L: r.L, C: r.C, V: r.V, Source: ntwire.BarSourceHistorical, Contract: r.Contract}) // R3 F1: the row's own contract
 	}
 	return bars
 }

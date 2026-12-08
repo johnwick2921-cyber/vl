@@ -18,9 +18,12 @@ import (
 // reader as a move.
 //
 // The rule now: the contract is whatever the AddOn's MOST RECENT RECEIVED frame
-// named. That frame is the `subscribed` ACK — the hello carries only build_id,
-// and bar frames carry no instrument at all (C4). A date rule is exactly the
-// defect this replaces and is never consulted (A24).
+// named. That frame is the `subscribed` ACK — the hello carries only build_id.
+// (C4 is stale since the 2026-09-11 AddOn: every bar frame names its contract
+// too, and since audit-fix R3 F1 that frame contract is what each bar is
+// stamped with in the ring and the store; a frame whose contract is no longer
+// the ACK's is dropped at drain.) A date rule is exactly the defect this
+// replaces and is never consulted (A24).
 
 // ContractFact is the current contract with its provenance: the frame that
 // named it and when that frame was received (the four-clock rule — a fact
@@ -111,6 +114,10 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 	// or fixture — can update one and forget the other. The first draft had the
 	// handler call setSubState and then this; the pin called only this, and
 	// CurrentContract answered "nothing named" after a roll it had just seen.
+	// AUDIT-FIX R3 F1: naming the new contract and purging the ring happen under
+	// ringRollMu, which the drain holds across its contract check + ring write —
+	// so no frame judged "current" before the purge is written after it.
+	s.ringRollMu.Lock()
 	s.setSubState(key, "subscribed", contract, "")
 	s.rollMu.Lock()
 	if s.lastNamed == nil {
@@ -123,6 +130,7 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 	s.lastNamed[key] = contract
 	if prev == "" || prev == contract {
 		s.rollMu.Unlock()
+		s.ringRollMu.Unlock()
 		return
 	}
 	s.rolls[key] = rollEvent{from: prev, to: contract, at: at}
@@ -132,6 +140,7 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 	if s.barCache != nil {
 		purged = s.barCache.PurgeSymbol(key)
 	}
+	s.ringRollMu.Unlock()
 	liveContracts.reset(key) // m446: the retired contract left the ring with the purge
 	histContracts.reset(key) // ... and so did the seed it was built from
 	// A9 — loud, with both symbols and the timestamp, every time.
@@ -233,4 +242,34 @@ func (s *TCPServer) NoteOrderContractForTest(r ContractReport, source string, at
 // observeContract (fixtures in other packages).
 func (s *TCPServer) ObserveContractForTest(symbol, contract string, at time.Time) {
 	s.observeContract(symbol, contract, at)
+}
+
+// EnqueueBarUpdateForTest posts one bar_update through the PRODUCTION enqueue
+// (the reader goroutine's call) without draining it — fixtures in other
+// packages reproduce a frame queued before a roll ACK and drained after it.
+func (s *TCPServer) EnqueueBarUpdateForTest(symbol, timeframe, contract string, bars []Bar) {
+	s.enqueueBarUpdate(symbol, timeframe, contract, bars)
+}
+
+// EnqueueBarHistoricalForTest posts one bars_historical batch through the
+// PRODUCTION enqueue without draining it.
+func (s *TCPServer) EnqueueBarHistoricalForTest(symbol, timeframe, contract string, bars []Bar) {
+	s.enqueueBarHistoricalContract(symbol, timeframe, contract, bars)
+}
+
+// DrainBarIngestForTest applies every queued ingest message through the
+// PRODUCTION applyBarIngest (the drain goroutine's body), in order, and
+// returns how many it applied. Only for a server whose drain goroutine is not
+// running (NewTCPServer without Start).
+func (s *TCPServer) DrainBarIngestForTest() int {
+	n := 0
+	for {
+		select {
+		case msg := <-s.barIngestCh:
+			s.applyBarIngest(msg)
+			n++
+		default:
+			return n
+		}
+	}
 }

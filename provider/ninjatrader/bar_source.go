@@ -174,6 +174,11 @@ func mergeSeedKeepingFinal(existing, incoming []Bar) (out []Bar, replaced int) {
 		default:
 			ex := existing[i]
 			switch {
+			case ex.Contract != "" && incoming[j].Contract != "" && !strings.EqualFold(ex.Contract, incoming[j].Contract):
+				// AUDIT-FIX R3 F1: a bar from ANOTHER contract (a retired month that
+				// reached the ring around a roll) never wins a same-time collision —
+				// "the minute as it traded" is a fact about ITS contract only.
+				out = append(out, incoming[j])
 			case ex.Source == BarSourceLive && !ex.Final && ex.T < newestT && sameScaleClose(ex.C, incoming[j].C):
 				out = append(out, incoming[j]) // NT8's closed bar over the never-finalised snapshot
 				replaced++

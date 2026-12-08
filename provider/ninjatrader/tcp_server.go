@@ -232,14 +232,20 @@ type TCPServer struct {
 	// arrives (a pre-P5.3 AddOn never acks → stays pending; bars still flow).
 	subStateMu sync.RWMutex
 	// ROLL WAVE — the last contract each symbol's ACK named, and observed rolls.
-	rollMu    sync.RWMutex
-	lastNamed map[string]string
-	rolls     map[string]rollEvent
+	rollMu sync.RWMutex
+	// ringRollMu (audit-fix R3 F1) orders a roll against the drain: observeContract
+	// holds it across "name the new contract + purge the ring", applyBarIngest
+	// across "compare the frame's contract with the current one + write the ring".
+	// Without it a frame judged current a moment before the purge could still be
+	// written into the purged ring.
+	ringRollMu sync.Mutex
+	lastNamed  map[string]string
+	rolls      map[string]rollEvent
 	// CONTRACT ROLL (AddOn 2026-12-07-a) — the AddOn's latest order-contract report
 	// per symbol (front month, its bars contract, NT8's next rollover), from the
 	// subscribed ACK and every heartbeat. Guarded by rollMu.
 	orderFacts map[string]OrderContractFact
-	subStates map[string]SymbolSubState
+	subStates  map[string]SymbolSubState
 
 	// HISTORY IMPORT (wave 101) — request-id-keyed streams for the
 	// bars_history_data / bars_history_error frames. Nothing here feeds the
@@ -2017,47 +2023,116 @@ func (s *TCPServer) drainBarIngest(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case msg := <-s.barIngestCh:
-			if msg.historical {
-				s.barCache.SeedHistorical(msg.symbol, msg.timeframe, msg.bars)
-				histContracts.note(msg.symbol, msg.contract, msg.bars) // m446: the seed's contract
-			} else {
-				s.barCache.Upsert(msg.symbol, msg.timeframe, msg.bars)
-				liveContracts.note(msg.symbol, msg.contract, msg.bars) // m446: contract-roll guard
-				// LIVE-only fan-out to deterministic evaluators (two-picture
-				// mode). Historical replays must NOT mint opportunities.
-				//
-				// W4/D24: neither may a frame that reached us long after it was
-				// emitted. It is real data and the cache write above keeps it,
-				// but a backlogged queue draining all at once must not present
-				// old prices as news.
-				if liveFrameTooOld(msg.bars, time.Now().UnixMilli()) {
-					staleLiveFrames.Add(1)
-					if n := staleLiveFrames.Load(); n%100 == 1 {
-						s.logger.Warn("picture-htf: bar_update frame refused as a live entry event — too old; cached, not traded",
-							"max_age_ms", LiveFrameMaxAgeMs, "refused_total", n, "symbol", msg.symbol, "timeframe", msg.timeframe)
-					}
-				} else {
-					fanOutLiveBars(msg.symbol, msg.timeframe, msg.contract, msg.bars)
-				}
-			}
-			// Bar persistence (2026-08-26) — fan-out AFTER the cache write, in
-			// its own goroutine: a slow/failing DB must never stall the drain
-			// (backpressure invariant) or the socket read loop.
-			//
-			// The AddOn DOES re-emit the just-closed bar at the boundary
-			// (VLBarsSubscriptionManager.cs:539-551) and the cache finalises it,
-			// so live candidates come from the cache tail — the cache always
-			// holds the final closed bars. Historical replays persist from the
-			// frame batch.
-			var persistBars []Bar
-			if msg.historical {
-				persistBars = ClosedBarsOnly(msg.bars, msg.timeframe, time.Now().UnixMilli())
-			} else {
-				persistBars = ClosedCacheTail(s.barCache.Get, msg.symbol, msg.timeframe, time.Now().UnixMilli(), 8)
-			}
-			fanOutBarPersist(s.logger.Warn, msg.historical, msg.symbol, msg.timeframe, persistBars)
+			s.applyBarIngest(msg)
 		}
 	}
+}
+
+// applyBarIngest is ONE drained ingest message: the ring write, the live
+// fan-out and the persist hand-off. drainBarIngest calls it for every message;
+// it is a function so the roll pins drive the PRODUCTION body (A29).
+func (s *TCPServer) applyBarIngest(msg barIngestMsg) {
+	// AUDIT-FIX R3 F1 — A FRAME IS APPLIED ONLY ON ITS OWN CONTRACT. The roll ACK
+	// is handled on the READER goroutine (observeContract purges the ring there)
+	// while frames read before it wait in this channel; a December frame drained
+	// after the March ACK used to land in the purged ring as a live bar, be kept
+	// over March's replay, and be persisted as March (2026-09-14 10:26-10:33 CT:
+	// 8 September bars under December). Now: a frame whose contract is not the
+	// one current at drain time is DROPPED (counted, said), and every bar that is
+	// applied carries its frame's contract into the ring and the store.
+	s.ringRollMu.Lock()
+	if cur, ok := s.CurrentContract(msg.symbol); ok && strings.TrimSpace(msg.contract) != "" &&
+		!strings.EqualFold(strings.TrimSpace(msg.contract), strings.TrimSpace(cur.Contract)) {
+		s.ringRollMu.Unlock()
+		// The data-truth contract guard (m446) still SEES the frame: it is
+		// evidence that two contracts were on the wire, recorded exactly as
+		// before this fix; only the ring and the store are kept clean.
+		if msg.historical {
+			histContracts.note(msg.symbol, msg.contract, msg.bars)
+		} else {
+			liveContracts.note(msg.symbol, msg.contract, msg.bars)
+		}
+		n := staleContractFrames.Add(1)
+		if n <= 3 || n%100 == 0 {
+			s.logger.Warn("📜 bars: frame on a contract that is no longer current DROPPED — queued before the roll ACK, never written to the ring or the store (audit-fix R3 F1)",
+				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "current", cur.Contract,
+				"historical", msg.historical, "bars", len(msg.bars), "dropped_total", n)
+		}
+		return
+	}
+	if c := strings.TrimSpace(msg.contract); c != "" {
+		for i := range msg.bars {
+			msg.bars[i].Contract = c
+		}
+	}
+	liveOut := false
+	if msg.historical {
+		s.barCache.SeedHistorical(msg.symbol, msg.timeframe, msg.bars)
+		histContracts.note(msg.symbol, msg.contract, msg.bars) // m446: the seed's contract
+	} else {
+		s.barCache.Upsert(msg.symbol, msg.timeframe, msg.bars)
+		liveContracts.note(msg.symbol, msg.contract, msg.bars) // m446: contract-roll guard
+		// LIVE-only fan-out to deterministic evaluators (two-picture
+		// mode). Historical replays must NOT mint opportunities.
+		//
+		// W4/D24: neither may a frame that reached us long after it was
+		// emitted. It is real data and the cache write above keeps it,
+		// but a backlogged queue draining all at once must not present
+		// old prices as news.
+		if liveFrameTooOld(msg.bars, time.Now().UnixMilli()) {
+			staleLiveFrames.Add(1)
+			if n := staleLiveFrames.Load(); n%100 == 1 {
+				s.logger.Warn("picture-htf: bar_update frame refused as a live entry event — too old; cached, not traded",
+					"max_age_ms", LiveFrameMaxAgeMs, "refused_total", n, "symbol", msg.symbol, "timeframe", msg.timeframe)
+			}
+		} else {
+			liveOut = true
+		}
+	}
+	// Bar persistence (2026-08-26) — fan-out AFTER the cache write, in
+	// its own goroutine: a slow/failing DB must never stall the drain
+	// (backpressure invariant) or the socket read loop.
+	//
+	// The AddOn DOES re-emit the just-closed bar at the boundary
+	// (VLBarsSubscriptionManager.cs:539-551) and the cache finalises it,
+	// so live candidates come from the cache tail — the cache always
+	// holds the final closed bars. Historical replays persist from the
+	// frame batch.
+	var persistBars []Bar
+	if msg.historical {
+		persistBars = ClosedBarsOnly(msg.bars, msg.timeframe, time.Now().UnixMilli())
+	} else {
+		persistBars = ClosedCacheTail(s.barCache.Get, msg.symbol, msg.timeframe, time.Now().UnixMilli(), 8)
+	}
+	s.ringRollMu.Unlock()
+	// The evaluators and the persist queue never run under ringRollMu (a slow
+	// consumer must not hold up the reader goroutine's roll handling).
+	if liveOut {
+		fanOutLiveBars(msg.symbol, msg.timeframe, msg.contract, msg.bars)
+	}
+	fanOutBarPersist(s.logger.Warn, msg.historical, msg.symbol, msg.timeframe, persistBars)
+}
+
+// staleContractFrames counts ingest frames dropped at drain because their
+// contract was no longer the current one (audit-fix R3 F1). Never reset.
+var staleContractFrames atomic.Int64
+
+// StaleContractFramesDropped is that count since boot.
+func StaleContractFramesDropped() int64 { return staleContractFrames.Load() }
+
+// frameContractAtEnqueue is the contract an ingest message carries: the frame's
+// own `contract` (every bar frame names it since the 2026-09-11 AddOn), else —
+// an older AddOn — the contract CURRENT at enqueue. Enqueue runs on the reader
+// goroutine, in wire order with the roll ACK, so "current at enqueue" is the
+// contract the frame was sent on; "current at drain" is not (audit-fix R3 F1).
+func (s *TCPServer) frameContractAtEnqueue(symbol, contract string) string {
+	if c := strings.TrimSpace(contract); c != "" {
+		return c
+	}
+	if f, ok := s.CurrentContract(symbol); ok {
+		return f.Contract
+	}
+	return ""
 }
 
 // enqueueBarUpdate posts a bar_update to the ingest channel using a
@@ -2113,6 +2188,7 @@ func (s *TCPServer) enqueueBarUpdate(symbol, timeframe, contract string, bars []
 	// Stamp the live-feed freshness signal (IsFeedConnected uses it to override a
 	// stale edge-triggered feed_status). Cheap atomic store on the hot path.
 	s.lastBarNano.Store(time.Now().UnixNano())
+	contract = s.frameContractAtEnqueue(symbol, contract)
 	msg := barIngestMsg{historical: false, symbol: symbol, timeframe: timeframe, contract: contract, bars: bars}
 	// m416: every live producer serialises here so the full-queue eviction below
 	// can pop and re-push without another producer interleaving.
@@ -2238,6 +2314,7 @@ func (s *TCPServer) enqueueBarHistorical(symbol, timeframe string, bars []Bar) {
 // seen. "" = unknown, never a match.
 func (s *TCPServer) enqueueBarHistoricalContract(symbol, timeframe, contract string, bars []Bar) {
 	s.histAtSub.note(symbol, timeframe, len(bars)) // 101 E1: what arrived, per tf
+	contract = s.frameContractAtEnqueue(symbol, contract)
 	msg := barIngestMsg{historical: true, symbol: symbol, timeframe: timeframe, contract: contract, bars: bars}
 	select {
 	case s.barIngestCh <- msg:

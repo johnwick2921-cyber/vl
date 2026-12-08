@@ -839,6 +839,13 @@ type Bar struct {
 	// points from the live feed under one label, and nothing could tell which
 	// it was holding.
 	Source string `json:"-"`
+	// Contract is GO-SIDE ONLY (never on the wire per bar): the contract the
+	// FRAME that carried this bar named (bar_update / bars_historical
+	// `contract`, VLBarsSubscriptionManager.cs). Stamped at drain time
+	// (applyBarIngest) so the ring and the store label a bar with its own
+	// contract, never with whichever contract is current when a later reader
+	// or the persist worker's flush happens (audit-fix R3 F1). "" = unknown.
+	Contract string `json:"-"`
 }
 
 // BarsSubscribePayload is the Go-server → C#-AddOn subscribe frame per
