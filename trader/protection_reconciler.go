@@ -127,11 +127,27 @@ func (at *AutoTrader) mentorDriverCurrentStop(symbol, side string) (float64, boo
 	best := 0.0
 	found := false
 	long := strings.EqualFold(side, "LONG")
+	// P1-B review P3 (2026-12-08): a FINISHED plan (its own receipts closed it)
+	// or an orphaned one (a fresh book holds none of its orders) lingers 1-2
+	// candles; for a short the LOWEST leg stop wins, so its dead break-even
+	// could protect (or flatten) a new same-side lot. Skip such plans whenever
+	// a live plan stands on the side; alone on the side they are still read.
+	var plans []*mentorLivePos
+	liveOnSide := false
 	for _, lp := range at.mentorLivePosList() {
 		if lp == nil || lp.Pos.Contracts <= 0 {
 			continue
 		}
 		if !strings.EqualFold(lp.Pos.Symbol, symbol) || !strings.EqualFold(lp.Pos.Side, side) {
+			continue
+		}
+		plans = append(plans, lp)
+		if !at.mentorPlanDeadForStopRead(lp) {
+			liveOnSide = true
+		}
+	}
+	for _, lp := range plans {
+		if liveOnSide && at.mentorPlanDeadForStopRead(lp) {
 			continue
 		}
 		for _, leg := range lp.Legs {
@@ -1344,4 +1360,15 @@ func BracketsBootLine(book []nt.NT8Order, haveBook bool, addonBuild string, unpr
 	return fmt.Sprintf(
 		"brackets: entry-oco=%s · bracket-oco=%s · state-source=%s · protective-tif=%s · reconcile-on-reconnect=on · can-place-stop=%s · unprotected-found=%d",
 		entryOCO, bracketOCO, source, tif, canPlace, unprotected)
+}
+
+// mentorPlanDeadForStopRead: the plan is finished on its own receipts, or the
+// last fresh book held none of its orders (P1-B review P3).
+func (at *AutoTrader) mentorPlanDeadForStopRead(p *mentorLivePos) bool {
+	if at == nil || p == nil {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	return p.Finished || p.OrphanReads > 0
 }

@@ -133,6 +133,14 @@ const (
 	// 58 eligible rows carry today, and it stays the value for the eleven
 	// CEX/DEX sync paths, which have no OCO event to report.
 	CloseReasonSync = "sync"
+	// CloseReasonBotExit — the bot's OWN rule-driven exit at market (P1-B,
+	// audit 2026-12-07): the mentor exit drive re-priced a leg's own TP through
+	// the market, or closed the side at market itself. The broker reports such
+	// a fill as "tp" (the leg's TP order filled) or "manual" (a Flatten's
+	// "Close" order); without this cause rows 1900/1901 (12-06 19:52 CT) read as
+	// an owner flatten. Stamped by the close-sync from the bot's own send
+	// record (trader/ninjatrader/bot_exit_label.go), never inferred from price.
+	CloseReasonBotExit = "bot_exit"
 )
 
 // ExitCauseFromBroker maps NT8's own exit_reason to a stored close_reason.
@@ -146,6 +154,8 @@ func ExitCauseFromBroker(brokerReason string) string {
 		return CloseReasonTarget
 	case "manual":
 		return CloseReasonManual
+	case CloseReasonBotExit:
+		return CloseReasonBotExit
 	default:
 		return CloseReasonSync
 	}

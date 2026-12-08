@@ -734,11 +734,11 @@ func (at *AutoTrader) mentorBEBeforePartialStep(nt *ntTrader.TCPTrader, p *mento
 			continue
 		}
 		if errors.Is(err, errMentorStopThroughMarket) {
-			// m198 #43-B: the wrong-side BE closed the WHOLE symbol at market
-			// (a full flatten) — the position is flat; a sibling leg's move
-			// would be a redundant close on an already-flat position. Stop.
+			// m198 #43-B, narrowed by P1-B: the wrong-side BE exited THIS leg
+			// only (its own size); a sibling leg keeps its own stop and is
+			// moved (or exited) on its own.
 			at.mentorCount("stop_move_skipped_leg_closed")
-			return false
+			continue
 		}
 		if !mentorMoveApplied(err) {
 			if err != nil && !mentorMoveErrAlreadyLogged(err) {

@@ -246,7 +246,8 @@ func mentorMoveErrAlreadyLogged(err error) bool {
 		errors.Is(err, errMentorLegClosed) ||
 		errors.Is(err, errMentorStopBrokerTighter) ||
 		errors.Is(err, errMentorStopAtBroker) ||
-		errors.Is(err, errMentorStopThroughMarket)
+		errors.Is(err, errMentorStopThroughMarket) ||
+		errors.Is(err, errMentorStopNotLegScoped)
 }
 
 // mentorBrokerLegStopRead reads the broker's OWN stop for one wire leg from the
@@ -453,11 +454,11 @@ func (at *AutoTrader) mentorExitDriveCandle(nt *ntTrader.TCPTrader, p *mentorLiv
 				continue
 			}
 			if errors.Is(err, errMentorStopThroughMarket) {
-				// m198 #43-B: the wrong-side BE closed the WHOLE symbol at
-				// market (a full flatten) — the position is flat; a sibling
-				// leg's move would be a redundant close. Stop the pass.
+				// m198 #43-B, narrowed by P1-B: the wrong-side BE exited THIS
+				// leg only (its own size); a sibling runner leg keeps its own
+				// stop and is moved (or exited) on its own.
 				at.mentorCount("stop_move_skipped_leg_closed")
-				return
+				continue
 			}
 			if !mentorMoveApplied(err) {
 				if err != nil && !mentorMoveErrAlreadyLogged(err) {
@@ -492,11 +493,11 @@ func (at *AutoTrader) mentorExitDriveCandle(nt *ntTrader.TCPTrader, p *mentorLiv
 		}
 		err := at.mentorMoveLegStop(nt, side, leg, cand)
 		if errors.Is(err, errMentorStopThroughMarket) {
-			// m198 #43-B: the wrong-side trail closed the WHOLE symbol at
-			// market (a full flatten) — the position is flat; a sibling leg's
-			// move would be a redundant close. Stop the pass.
+			// m198 #43-B, narrowed by P1-B: the wrong-side trail exited THIS
+			// leg only (its own size); a sibling runner leg is trailed (or
+			// exited) on its own.
 			at.mentorCount("stop_move_skipped_leg_closed")
-			return
+			continue
 		}
 		if !mentorMoveApplied(err) {
 			if errors.Is(err, errMentorLegClosed) {

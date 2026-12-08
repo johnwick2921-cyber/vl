@@ -85,7 +85,11 @@ func Compose(st *store.Store, ev store.PositionEvent, row *store.TraderPosition,
 		return fmt.Sprintf("➕ ADDED · %s %s %s %s%s%s", who, side, sym, what, tail, manual)
 
 	case store.PositionReduced:
-		reason := reasonText(store.ExitCauseFromBroker(ev.BrokerReason), ev.BrokerReason)
+		cause := store.ExitCauseFromBroker(ev.BrokerReason)
+		if c := strings.TrimSpace(ev.Cause); c != "" {
+			cause = c // P1-B: the bot's own exit, not the broker's "tp"/"manual"
+		}
+		reason := reasonText(cause, ev.BrokerReason)
 		total := row.EntryQuantity
 		if total <= 0 {
 			total = row.Quantity
@@ -262,6 +266,8 @@ func reasonText(stored, broker string) string {
 		w = "target"
 	case store.CloseReasonManual:
 		w = "manual / flatten"
+	case store.CloseReasonBotExit:
+		w = "bot exit at market (the exit rules closed it)"
 	case store.CloseReasonSync:
 		w = "closed (the broker named no cause)"
 	case store.CloseReasonReconcileFlat:

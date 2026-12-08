@@ -358,6 +358,11 @@ func (t *TCPTrader) recordCloseOrdered(
 		TraderID: traderID, ExchangeID: exchangeID, ExchangeType: exchangeType,
 		Reason: reason, Quantity: qty, Price: p.ExitPrice,
 		PointValue: market.FuturesPointValue(symbol), ExitMs: exitMs, ReceivedMs: time.Now().UnixMilli(),
+		// P1-B (audit 2026-12-07): an exit the bot ITSELF sent (a leg's TP
+		// re-priced through the market, or a side close at market) is stored
+		// as bot_exit — never 'manual'. The broker's word (Reason) and the
+		// receipt identity above are untouched.
+		Cause: botExitCause(p, symbol, time.Now()),
 	}
 	if receipt.PointValue <= 0 {
 		receipt.PointValue = 1
