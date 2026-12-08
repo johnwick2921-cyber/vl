@@ -330,3 +330,17 @@ describe('mentor guide — phl audit', () => {
     }
   })
 })
+
+describe('mentor guide — P1-B stale exit plan (live audit 2026-12-07)', () => {
+  const text = JSON.stringify(mentor)
+  it('names the finished-plan, own-orders and leg-scoped exit rules', () => {
+    expect(text).toContain('A finished trade never drives the next one')
+    expect(text).toContain('FINISHES on its own exit receipts')
+    expect(text).toContain(
+      'OWN orders (-sl/-sl2/-sl3, -tp/-tp2/-tp3 of its signal)'
+    )
+    expect(text).toContain('exits ONLY this leg')
+    expect(text).toContain('bot_exit')
+    expect(text).not.toContain('closes the WHOLE side at market whenever')
+  })
+})
