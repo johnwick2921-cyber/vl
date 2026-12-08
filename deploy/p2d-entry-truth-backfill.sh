@@ -11,7 +11,7 @@
 #   deploy/p2d-entry-truth-backfill.sh --apply --owner-ok [--db PATH]    # back up, then write
 #
 # Before the write: an online backup (sqlite3 .backup) into
-# ~/nofx-backups/p2d-entry-truth-1207/ (VL_P2D_BACKUP_DIR overrides), checked
+# ~/vl-backups/p2d-entry-truth-1207/ (VL_P2D_BACKUP_DIR overrides), checked
 # with integrity_check and a row count, never overwriting an earlier one.
 # The write is one transaction, WHERE-scoped, idempotent (see the .sql header).
 #
@@ -84,7 +84,7 @@ if [[ "$N" == "0" ]]; then
 fi
 
 # Backup first (guarded write). Online, consistent; never over an earlier one.
-BKDIR="${VL_P2D_BACKUP_DIR:-$HOME/nofx-backups/p2d-entry-truth-1207}"
+BKDIR="${VL_P2D_BACKUP_DIR:-$HOME/vl-backups/p2d-entry-truth-1207}"
 mkdir -p "$BKDIR"
 BK="$BKDIR/data-before-p2d-backfill-$(date +%Y%m%d-%H%M%S).db"
 [[ ! -e "$BK" ]] || { echo "p2d-backfill: $BK already exists — refusing to overwrite a backup" >&2; exit 1; }
