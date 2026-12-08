@@ -649,7 +649,9 @@ func TestP1BBotSideCloseIsBookedBotExit(t *testing.T) {
 // on the same account stays 'manual' (control).
 func TestP1BBotLegTPExitIsBookedBotExit(t *testing.T) {
 	b, id := p1bLabelFixture(t, p1bPLHSig, 1, p1bPLHEntry)
-	b.positions("short", 1, p1bPLHEntry)
+	// The side holds MORE than this leg (another lot on it): the TP re-price is
+	// the leg-scoped exit (side == leg takes the side close first, review P2-1).
+	b.positions("short", 2, p1bPLHEntry)
 	b.register(p1bPLHSig, "short", "PLH", 1, p1bPLHEntry, p1bPLHStop, p1bPLHTgt)
 	b.book(p1bStop(p1bPLHSig+"-sl", p1bPLHStop, 1), p1bTP(p1bPLHSig+"-tp", p1bPLHTgt, 1))
 	b.setPrice(p1bPLHEntry)

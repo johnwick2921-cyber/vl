@@ -43,6 +43,16 @@ type mentorLeg struct {
 	// (mentorFinishPlanOnReceipt), instead of lingering until two flat reads
 	// of its SIDE — the window in which a new same-side position was adopted.
 	ReceiptClosed bool
+	// TPExitSentAt / TPExitLimit (P1-B review P2-2, 2026-12-08): the bot SENT a
+	// through-the-market re-price of this leg's own TP (modify_bracket is
+	// fire-and-forget; the AddOn refuses it with no placedBrackets after a
+	// restart). The leg is PENDING, not Exited: the drive skips it until its
+	// receipt lands, or a fresh book shows the TP NOT re-priced — then
+	// TPExitRefused is set, the pending clears and the leg is driven again
+	// (no second re-price; its broker stop stays the protection).
+	TPExitSentAt  time.Time
+	TPExitLimit   float64
+	TPExitRefused bool
 }
 
 type mentorLivePos struct {
@@ -222,7 +232,9 @@ func (at *AutoTrader) mentorExitedLegs(p *mentorLivePos) [3]bool {
 	defer at.mentorExitMu.Unlock()
 	for i := range p.Legs {
 		// P1-B: a leg whose own exit receipt landed is gone at NT8 too.
-		ex[i] = p.Legs[i].Exited || p.Legs[i].ReceiptClosed
+		// P1-B review P2-2: a SENT TP re-price is pending — not re-driven until
+		// its receipt, or until a fresh book proves it was refused.
+		ex[i] = p.Legs[i].Exited || p.Legs[i].ReceiptClosed || !p.Legs[i].TPExitSentAt.IsZero()
 	}
 	return ex
 }
@@ -699,6 +711,13 @@ func (at *AutoTrader) mentorMarkLeg1Scaled(p ntwire.PositionClosePayload) {
 		at.mentorEnqueueExit(p.SignalID, false)
 	case p.ExitReason == "tp" && p.Leg == 2:
 		at.mentorEnqueueExit(p.SignalID, false) // the runner scaled — the position is flat
+	case p.ExitReason == "tp" && (p.Leg == 0 || p.Leg == 3) && at.mentorLegTPExitPending(p.SignalID, p.Leg):
+		// P1-B review P2-1: the bot's own through-the-market exit re-priced this
+		// leg's TP; its fill is the plan's BE exit, not the target — drop the
+		// Limits trade (a later candle through the ORIGINAL stop must not book a
+		// phantom stop-out). A real target fill (no pending) is untouched.
+		at.mentorEnqueueExit(p.SignalID, false)
+		at.mentorCount("bot_tp_exit_realexit_enqueued")
 	}
 	// P1-B (audit 2026-12-07): the receipt is the plan's OWN exit evidence —
 	// finish the plan on its final leg's receipt. Deferred so the booking
@@ -1440,4 +1459,24 @@ func mentorSetIfZero(dst *float64, v float64) {
 	if *dst <= 0 && v > 0 {
 		*dst = v
 	}
+}
+
+// mentorLegTPExitPending reports whether the plan's leg on wire `wire` has a
+// bot-sent TP re-price pending (P1-B review P2-1), under mentorExitMu.
+func (at *AutoTrader) mentorLegTPExitPending(signalID string, wire int) bool {
+	if at == nil || signalID == "" {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	lp, ok := at.mentorLivePos[signalID]
+	if !ok || lp == nil {
+		return false
+	}
+	for i := range lp.Legs {
+		if lp.Legs[i].SignalID != "" && lp.Legs[i].Wire == wire && !lp.Legs[i].TPExitSentAt.IsZero() {
+			return true
+		}
+	}
+	return false
 }

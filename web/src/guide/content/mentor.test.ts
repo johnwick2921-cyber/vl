@@ -342,5 +342,10 @@ describe('mentor guide — P1-B stale exit plan (live audit 2026-12-07)', () => 
     expect(text).toContain('exits ONLY this leg')
     expect(text).toContain('bot_exit')
     expect(text).not.toContain('closes the WHOLE side at market whenever')
+    // review round 2026-12-08: side close first when the side IS the leg; a TP
+    // re-price is pending until its fill and is undone by a fresh book.
+    expect(text).toContain('closes the side at market FIRST')
+    expect(text).toContain('stays PENDING until its fill comes back')
+    expect(text).toContain('through_market_leg_tp_exit_not_applied')
   })
 })

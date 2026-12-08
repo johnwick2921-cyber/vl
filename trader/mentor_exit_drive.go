@@ -183,6 +183,7 @@ func (at *AutoTrader) mentorExitDrive(bars []market.Kline) {
 		if at.mentorPlanOrphaned(p, own) {
 			continue
 		}
+		at.mentorVerifyLegTPExits(nt, p) // P1-B review P2-2: a refused TP re-price un-pends its leg
 		// I7 fail-safe: the broker's own snapshot shows the side reduced to the
 		// runner's qty (leg 1 gone) while leg 1's TP receipt never arrived — a
 		// parked/failed/no-owner close. Latch Scaled with the SAME next-candle
@@ -1813,12 +1814,18 @@ func (at *AutoTrader) mentorLegOwnTPStanding(nt *ntTrader.TCPTrader, leg *mentor
 // stop is through the market — never the whole side. The caller already proved
 // the leg's own stop stands at the broker (mentorJudgeAgainstBroker).
 //
-//  1. The leg's own TP stands → re-price THAT TP through the market (the
-//     collared marketable limit X8 uses) on the leg-scoped modify_bracket
-//     frame: it fills the leg's own quantity, and the AddOn's OCO cancels the
-//     leg's own stop. Nothing else on the account is touched.
-//  2. No own TP, but the broker's side holds EXACTLY this leg's quantity →
-//     the side close at market IS the leg's own size (the old path).
+//  1. The broker's side holds EXACTLY this leg's quantity → the side close at
+//     market IS the leg's own size. It goes FIRST (P1-B review P2-1/P2-2,
+//     2026-12-08): it needs none of the AddOn's in-memory placedBrackets (a
+//     restart empties them and modify_bracket is then refused), and when the
+//     leg is the plan's last (Final) its RealExit(false) is enqueued at once so
+//     Limits never books a phantom stop-out on the ORIGINAL stop later.
+//  2. The side holds MORE than this leg and the leg's own TP stands → re-price
+//     THAT TP through the market (the collared marketable limit X8 uses) on the
+//     leg-scoped modify_bracket frame: it fills the leg's own quantity, and the
+//     AddOn's OCO cancels the leg's own stop. The leg is PENDING (not Exited)
+//     until its receipt; a fresh book showing the TP NOT re-priced un-pends it
+//     (mentorVerifyLegTPExits) and the re-price is not tried again.
 //  3. Otherwise nothing is sent (errMentorStopNotLegScoped): the leg keeps its
 //     broker stop. Before P1-B the close was an Account.Flatten of the whole
 //     side, whatever else was on it (rows 1900/1901, −$34 each).
@@ -1826,7 +1833,24 @@ func (at *AutoTrader) mentorLegOwnTPStanding(nt *ntTrader.TCPTrader, leg *mentor
 // Either exit is recorded as the bot's own (NoteBotLegExit / the close wire's
 // NoteBotSideClose) so the row is booked bot_exit, not 'manual'.
 func (at *AutoTrader) mentorExitLegThroughMarket(nt *ntTrader.TCPTrader, side string, leg *mentorLeg) error {
-	if at.mentorLegOwnTPStanding(nt, leg) {
+	if qty, ok := mentorDriveOpenQty(at); ok && leg.Qty > 0 && qty[strings.ToLower(strings.TrimSpace(side))] == float64(leg.Qty) {
+		if err := mentorCloseLegAtMarketWire(at, nt, side, leg.Qty); err != nil {
+			at.mentorCount("close_failed")
+			return err
+		}
+		at.mentorCount("close_sent")
+		at.mentorCount("through_market_side_close_is_leg")
+		at.mentorMarkLegExitedAtMarket(leg)
+		if leg.Final {
+			at.mentorEnqueueExit(leg.SignalID, false)
+			at.mentorCount("bot_side_close_realexit_enqueued")
+		}
+		return errMentorStopThroughMarket
+	}
+	at.mentorExitMu.Lock()
+	refused := leg.TPExitRefused
+	at.mentorExitMu.Unlock()
+	if !refused && at.mentorLegOwnTPStanding(nt, leg) {
 		limit := at.mentorMarketableExitLimit(side)
 		if limit > 0 && modifyBracketWire != nil {
 			if nt != nil {
@@ -1838,26 +1862,75 @@ func (at *AutoTrader) mentorExitLegThroughMarket(nt *ntTrader.TCPTrader, side st
 			}
 			at.mentorCount("close_sent")
 			at.mentorCount("through_market_leg_tp_exit")
-			at.logInfof("🧑‍🏫 mentor leg exit %s leg %d: its own TP re-priced through the market @ %.2f — exits ONLY this leg's %d contracts (its own stop is cancelled by the OCO) [P1-B]",
+			at.logInfof("🧑‍🏫 mentor leg exit %s leg %d: its own TP re-priced through the market @ %.2f — exits ONLY this leg's %d contracts (its own stop is cancelled by the OCO); pending until its receipt [P1-B]",
 				leg.SignalID, leg.Wire, limit, leg.Qty)
-			at.mentorMarkLegExitedAtMarket(leg)
+			at.mentorExitMu.Lock()
+			leg.TPExitSentAt, leg.TPExitLimit = mentorClockNow(), limit
+			at.mentorExitMu.Unlock()
 			return errMentorStopThroughMarket
 		}
 	}
-	if qty, ok := mentorDriveOpenQty(at); ok && leg.Qty > 0 && qty[strings.ToLower(strings.TrimSpace(side))] == float64(leg.Qty) {
-		if err := mentorCloseLegAtMarketWire(at, nt, side, leg.Qty); err != nil {
-			at.mentorCount("close_failed")
-			return err
-		}
-		at.mentorCount("close_sent")
-		at.mentorCount("through_market_side_close_is_leg")
-		at.mentorMarkLegExitedAtMarket(leg)
-		return errMentorStopThroughMarket
-	}
 	at.mentorCount("through_market_close_refused_not_leg_scoped")
-	at.logWarnf("🧑‍🏫 mentor leg exit %s leg %d NOT sent — no own TP to re-price and the %s side is not exactly this leg's %d contracts; a side close would flatten other positions. The leg keeps its broker stop [P1-B]",
+	at.logWarnf("🧑‍🏫 mentor leg exit %s leg %d NOT sent — the %s side is not exactly this leg's %d contracts and no own TP can be re-priced (none standing, or a re-price was refused); a side close would flatten other positions. The leg keeps its broker stop [P1-B]",
 		leg.SignalID, leg.Wire, side, leg.Qty)
 	return errMentorStopNotLegScoped
+}
+
+// mentorTPExitVerifyAfter: a book must be received this long after the TP
+// re-price was sent before it can show the re-price (the F1 verify rule).
+const mentorTPExitVerifyAfter = 2 * time.Second
+
+// mentorVerifyLegTPExits (P1-B review P2-2) judges every PENDING TP re-price
+// of a plan against the first fresh book received after the send: the leg's
+// own TP still standing at a price other than the sent limit = the AddOn
+// refused it (modify_bracket_error, e.g. no placedBrackets after a restart) —
+// the pending clears, TPExitRefused is set, the leg is driven again on this
+// candle and keeps its broker stop. A TP at the sent limit, or gone (filling),
+// stays pending until the receipt.
+func (at *AutoTrader) mentorVerifyLegTPExits(nt *ntTrader.TCPTrader, p *mentorLivePos) {
+	if at == nil || p == nil {
+		return
+	}
+	book, recvAt, ok := mentorStopBook(nt)
+	if !ok || recvAt.IsZero() || mentorClockNow().Sub(recvAt) > snapshotMaxAge() {
+		return
+	}
+	tick := at.mentorInstrumentTick()
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	for i := range p.Legs {
+		leg := &p.Legs[i]
+		if leg.TPExitSentAt.IsZero() || leg.Exited || leg.ReceiptClosed || !recvAt.After(leg.TPExitSentAt.Add(mentorTPExitVerifyAfter)) {
+			continue
+		}
+		var names []string
+		switch leg.Wire {
+		case 1:
+			names = []string{leg.SignalID + "-tp"}
+		case 2:
+			names = []string{leg.SignalID + "-tp2"}
+		case 3:
+			names = []string{leg.SignalID + "-tp3"}
+		default:
+			names = []string{leg.SignalID + "-tp", leg.SignalID + "-tp2", leg.SignalID + "-tp3"}
+		}
+		stale := false
+		for _, o := range book.Orders {
+			for _, n := range names {
+				if o.Name == n && o.Liveness() != ntwire.LivenessTerminal && o.Liveness() != ntwire.LivenessDying &&
+					o.LimitPrice > 0 && math.Abs(o.LimitPrice-leg.TPExitLimit) > tick/2 {
+					stale = true
+				}
+			}
+		}
+		if !stale {
+			continue
+		}
+		leg.TPExitSentAt, leg.TPExitRefused = time.Time{}, true
+		at.mentorCount("through_market_leg_tp_exit_not_applied")
+		at.logWarnf("🧑‍🏫 mentor leg exit %s leg %d: the TP re-price @ %.2f was NOT applied at NT8 (the fresh book still shows the TP at its old price — modify_bracket refused, e.g. no live bracket after an AddOn restart); the leg is driven again and keeps its broker stop [P1-B review]",
+			leg.SignalID, leg.Wire, leg.TPExitLimit)
+	}
 }
 
 // pokeMentorExitDrive wakes the per-trader event loop after a mentor fill so
