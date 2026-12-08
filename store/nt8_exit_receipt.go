@@ -148,6 +148,18 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 		}
 		residual := row.Quantity - in.Quantity // integer futures contracts; no fractional rounding
 		totalPnL := row.RealizedPnL + pnl
+		// P2-D (live audit 2026-12-07): the row's P&L is formed from the
+		// RECEIPTS — the entry fill and every exit receipt of this row — not
+		// from the per-leg sum, which trusts whatever entry the row held when
+		// each leg landed (a reconcile rewrote it between legs on 17 rows).
+		// When the receipts do not cover every exited contract the leg sum
+		// stands and the note says so.
+		receiptNote := "leg sum: not every exited contract has a receipt"
+		if rt, note, ok := receiptTruthPnL(tx, row, in, closedBefore+in.Quantity, row.Quantity-in.Quantity == 0); ok {
+			totalPnL, receiptNote = rt, note
+		} else if note != "" {
+			receiptNote = "leg sum: " + note
+		}
 		updates := map[string]any{"quantity": residual, "entry_quantity": entryQty, "exit_price": avgExit, "realized_pnl": totalPnL, "fee": row.Fee + in.Fee, "updated_at": in.ExitMs}
 		closed := residual == 0
 		if closed {
@@ -158,7 +170,7 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 			updates["exit_time"] = in.ExitMs
 			updates["close_reason"] = in.storedCause()
 			updates["pnl_corrected"] = totalPnL
-			updates["pnl_correction_note"] = "NT8 execution receipts: sum(price delta × actual contracts × futures point value)"
+			updates["pnl_correction_note"] = "NT8 execution receipts: " + receiptNote
 		} else {
 			// m232: a PARTIAL leg exit keeps the row OPEN (residual qty) but the
 			// realized leg P&L must be visible, not NULL. Stamp pnl_corrected with
@@ -167,7 +179,7 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 			// corrected again on the final close). pnl_corrected on an OPEN row
 			// means "the realized partial so far", never the open P&L.
 			updates["pnl_corrected"] = totalPnL
-			updates["pnl_correction_note"] = "partial: NT8 execution receipts — realized leg P&L so far (row OPEN, runner residual)"
+			updates["pnl_correction_note"] = "partial: NT8 execution receipts — realized P&L so far (row OPEN, runner residual); " + receiptNote
 		}
 		res := tx.Model(&TraderPosition{}).Where("id = ? AND account = ? AND status = ? AND quantity = ? AND entry_quantity = ?", row.ID, in.Account, "OPEN", row.Quantity, row.EntryQuantity).Updates(updates)
 		if res.Error != nil {
@@ -211,6 +223,86 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 	return out, err
 }
 
+// receiptTruthPnL is the row's realized P&L formed from its RECEIPTS (P2-D,
+// live audit 2026-12-07) — the same arithmetic as NinjaTrader's executions:
+//
+//	(Σ exit price × contracts − entry average × Σ contracts) × point value,
+//	negated for a SHORT,
+//
+// over every APPLIED exit receipt of this row plus the one being applied now.
+// The entry average is the entry FILL receipt: the armed ledger's cumulative
+// fill (fill_price at fill_quantity — the broker's AverageFillPrice over the
+// whole entry) when exactly one ledger row carries this row's entry signal and
+// its fill covers the whole entry; otherwise the row's own entry average (an
+// AI entry has no ledger row; the entry path stamps the broker's average and
+// reconcile anchors it only before any exit).
+//
+// ok is false — the caller keeps the per-leg sum — when the receipts do not
+// account for exactly `exited` contracts (a leg booked by a non-receipt path)
+// or any receipt is not usable; note then says WHICH count disagreed (review
+// 2026-12-08: the old note said "no receipt" when every contract had one).
+//
+// closing (review P2, 2026-12-08): on the receipt that closes the row, an entry
+// that GREW after a partial exit (growMaterializedEntry resets entry_quantity
+// to the residual, so `exited` undercounts) is still covered when Σ receipts
+// equals the armed ledger's whole cumulative entry fill — then that fill's
+// average is the cost basis of every exited contract. Rounded to the cent.
+func receiptTruthPnL(tx *gorm.DB, row TraderPosition, in NT8ExitReceipt, exited float64, closing bool) (pnl float64, note string, ok bool) {
+	var prior []NT8ExitReceipt
+	if err := tx.Where("position_id = ? AND applied = ? AND id <> ?", row.ID, true, in.ID).Find(&prior).Error; err != nil {
+		return 0, "", false
+	}
+	qty, notional := in.Quantity, in.Price*in.Quantity
+	for _, r := range prior {
+		if r.Quantity <= 0 || r.Price <= 0 || r.PointValue != in.PointValue {
+			return 0, fmt.Sprintf("receipt %s is not usable (qty %.0f, price %.2f, point value %.2f vs %.2f)", r.ID, r.Quantity, r.Price, r.PointValue, in.PointValue), false
+		}
+		qty += r.Quantity
+		notional += r.Price * r.Quantity
+	}
+	// The armed ledger's entry fill (one row carrying this entry's signal).
+	var arm *ArmedOrderDB
+	if row.EntryOrderID != "" && tx.Migrator().HasTable(&ArmedOrderDB{}) {
+		var arms []ArmedOrderDB
+		q := tx.Select("id", "fill_price", "fill_quantity").Where("signal_id = ?", row.EntryOrderID)
+		if row.TraderID != "" {
+			q = q.Where("trader_id = ?", row.TraderID)
+		}
+		if err := q.Limit(2).Find(&arms).Error; err == nil && len(arms) == 1 && arms[0].FillPrice > 0 {
+			arm = &arms[0]
+		}
+	}
+	entry, src := row.EntryPrice, "the row's entry average"
+	switch {
+	case qty == exited:
+		entryQty := row.EntryQuantity
+		if entryQty <= 0 {
+			entryQty = row.Quantity
+		}
+		if arm != nil && float64(arm.FillQuantity) == entryQty {
+			entry, src = arm.FillPrice, "the entry fill"
+		}
+	case closing && arm != nil && float64(arm.FillQuantity) == qty:
+		entry, src = arm.FillPrice, "the whole entry fill (it grew after a partial exit)"
+	default:
+		why := fmt.Sprintf("receipts cover %.0f contracts, %.0f exited on this row", qty, exited)
+		if arm != nil {
+			why += fmt.Sprintf(", armed ledger fill_quantity %d", arm.FillQuantity)
+		}
+		return 0, why, false
+	}
+	if entry <= 0 || math.IsNaN(entry) || math.IsInf(entry, 0) {
+		return 0, "", false
+	}
+	pnl = (notional - entry*qty) * in.PointValue
+	if in.Side == "SHORT" {
+		pnl = -pnl
+	}
+	pnl = math.Round(pnl*100) / 100
+	note = fmt.Sprintf("(Σ exit receipts − %s %.4f) × %.0f contracts × futures point value", src, entry, qty)
+	return pnl, note, true
+}
+
 // SavePendingExit persists the receipt row in its OWN small write — outside the
 // multi-statement ApplyNT8Exit transaction — for the case where ApplyNT8Exit
 // exhausted its bounded busy retries. RetryPendingNT8Exits later re-applies it.
@@ -244,4 +336,22 @@ func (s *PositionStore) LatestNT8ExitReceiptMs(account string) (int64, error) {
 	var latest int64
 	err := s.db.Model(&NT8ExitReceipt{}).Where("account = ?", account).Select("COALESCE(MAX(received_ms), 0)").Scan(&latest).Error
 	return latest, err
+}
+
+// AppliedExitReceiptCount is the number of APPLIED NT8 exit receipts attributed
+// to a position row (P2-D review: exit evidence growMaterializedEntry cannot
+// reset). A read error counts as 1 — the caller then does NOT overwrite the
+// entry (fail closed).
+func (s *PositionStore) AppliedExitReceiptCount(positionID int64) int64 {
+	var n int64
+	if positionID <= 0 {
+		return 0
+	}
+	if !s.db.Migrator().HasTable(&NT8ExitReceipt{}) {
+		return 0
+	}
+	if err := s.db.Model(&NT8ExitReceipt{}).Where("position_id = ? AND applied = ?", positionID, true).Count(&n).Error; err != nil {
+		return 1
+	}
+	return n
 }
