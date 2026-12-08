@@ -51,6 +51,17 @@ static class Program
         Eq("S5 two long months, no qty match: the older (Dec)", "MNQ 12-26", VLContractRoll.ProtectiveStopContract(two, true, 5, "MNQ 03-27", out why));
         Eq("S6 short held, short stop wanted", "MNQ 12-26",
            VLContractRoll.ProtectiveStopContract(new List<VLHeldContract> { new VLHeldContract("MNQ 12-26", false, 3, dec) }, false, 3, "MNQ 03-27", out why));
+        // audit-fix R3 F6: a FAILED positions read (null) is not "nothing held" —
+        // the stop for a December position must never go on March.
+        Eq("S7 positions read FAILED: no stop on the front month", "",
+           VLContractRoll.ProtectiveStopContract(null, true, 5, "MNQ 03-27", out why));
+        Has("S7 says the read failed and Go retries", "could not be read", why);
+        Eq("C7 positions read FAILED: close refused (not the front month)", "", J(VLContractRoll.CloseContractsOrRefuse(null, L(), "MNQ 03-27", out why)));
+        Has("C7 says why", "could not be read", why);
+        Eq("C8 nothing held, working-order read FAILED: refused", "", J(VLContractRoll.CloseContractsOrRefuse(L(), null, "MNQ 03-27", out why)));
+        Has("C8 says why", "working orders could not be read", why);
+        Eq("C9 Dec held, working-order read FAILED: close the held Dec", "MNQ 12-26", J(VLContractRoll.CloseContractsOrRefuse(L("MNQ 12-26"), null, "MNQ 03-27", out why)));
+        Eq("C10 reads OK, nothing held/working: front month (legacy)", "MNQ 03-27", J(VLContractRoll.CloseContractsOrRefuse(L(), L(), "MNQ 03-27", out why)));
 
         // ---- F: front-month move (the watchdog rebuild trigger) ----
         Eq("F1 moved", true, VLContractRoll.FrontMonthMoved("MNQ 12-26", "MNQ 03-27"));

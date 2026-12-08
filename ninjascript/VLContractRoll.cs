@@ -105,6 +105,32 @@ namespace NinjaTrader.NinjaScript.AddOns
         /// </summary>
         public static List<string> CloseContracts(IList<string> held, IList<string> working, string frontMonth)
         {
+            string why;
+            return CloseContractsOrRefuse(held ?? new List<string>(), working ?? new List<string>(), frontMonth, out why);
+        }
+
+        /// <summary>
+        /// CloseContractsOrRefuse (audit-fix R3 F6, AddOn 2026-12-08-a): CloseContracts
+        /// where a FAILED read is null, never empty. held == null (the account's
+        /// positions could not be read) refuses: a failed read is not "nothing held",
+        /// and the front-month fallback would close (cancel) March while December is
+        /// open. working == null refuses only when nothing is held (with a held
+        /// contract the close acts on it; its Flatten also cancels its orders).
+        /// Empty list + why = refused (Go's close retries).
+        /// </summary>
+        public static List<string> CloseContractsOrRefuse(IList<string> held, IList<string> working, string frontMonth, out string why)
+        {
+            why = null;
+            if (held == null)
+            {
+                why = "the account's positions could not be read — a failed read is not 'nothing held'; the close is refused rather than aimed at the front month (Go retries)";
+                return new List<string>();
+            }
+            if (working == null && held.Count == 0)
+            {
+                why = "nothing is held but the account's working orders could not be read — the close is refused rather than aimed at the front month (Go retries)";
+                return new List<string>();
+            }
             var outList = new List<string>();
             AddUnique(outList, held);
             AddUnique(outList, working);
@@ -148,7 +174,15 @@ namespace NinjaTrader.NinjaScript.AddOns
         public static string ProtectiveStopContract(IList<VLHeldContract> held, bool wantLong, int qty, string frontMonth, out string why)
         {
             why = null;
-            if (held == null || held.Count == 0)
+            // audit-fix R3 F6: null = the positions read FAILED. That is not "nothing
+            // held": a stop for a December position must never go on March. Refused;
+            // the protection reconciler retries.
+            if (held == null)
+            {
+                why = "the account's positions could not be read — refused (the reconciler retries); a failed read is never treated as 'nothing held', so no stop goes on the front month";
+                return "";
+            }
+            if (held.Count == 0)
             {
                 if (string.IsNullOrEmpty(frontMonth)) { why = "nothing held and NT8's front month is unresolved"; return ""; }
                 return frontMonth.Trim();

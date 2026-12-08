@@ -1995,7 +1995,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // CONTRACT ROLL (2026-12-07-a) — the non-flat positions an account holds on a
         // root, every contract month (a December position after NT8 rolled to March
-        // is one of them). Read failures return what was read (logged).
+        // is one of them). audit-fix R3 F6 (2026-12-08-a): a read FAILURE returns
+        // null (logged), never the partial/empty list — the callers refuse the close
+        // or the stop (Go retries) instead of falling back to the front month.
         private List<Position> HeldPositions(Account acct, string root)
         {
             var outList = new List<Position>();
@@ -2015,7 +2017,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             catch (Exception ex)
             {
-                LogWarn("VLTraderTCPClient: held-position read on account " + acct.Name + " failed: " + ex.Message);
+                LogWarn("VLTraderTCPClient: held-position read on account " + acct.Name + " failed: " + ex.Message
+                        + " — the close/stop that asked is REFUSED (never aimed at the front month on a failed read)");
+                return null;
             }
             return outList;
         }
@@ -2023,15 +2027,21 @@ namespace NinjaTrader.NinjaScript.AddOns
         // CONTRACT ROLL (2026-12-07-a) — the instruments a close acts on, decided by
         // VLContractRoll.CloseContracts: held contracts, then contracts with working
         // orders, else the front month (may be null).
-        private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth)
+        private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth, out string refusal)
         {
+            refusal = null;
             var byName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
-            var held = new List<string>();
-            foreach (var pos in HeldPositions(acct, root))
+            List<string> held = null;
+            var heldPos = HeldPositions(acct, root);
+            if (heldPos != null)
             {
-                string n = VLInstrumentLookup.ContractName(pos.Instrument);
-                held.Add(n);
-                if (!byName.ContainsKey(n)) byName[n] = pos.Instrument;
+                held = new List<string>();
+                foreach (var pos in heldPos)
+                {
+                    string n = VLInstrumentLookup.ContractName(pos.Instrument);
+                    held.Add(n);
+                    if (!byName.ContainsKey(n)) byName[n] = pos.Instrument;
+                }
             }
             var working = new List<string>();
             try
@@ -2052,11 +2062,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex)
             {
                 LogWarn("VLTraderTCPClient: working-order read on account " + acct.Name + " failed: " + ex.Message);
+                working = null; // audit-fix R3 F6: a failed read is not "no working orders"
             }
             string front = frontMonth != null ? VLInstrumentLookup.ContractName(frontMonth) : "";
             if (frontMonth != null && !byName.ContainsKey(front)) byName[front] = frontMonth;
             var outList = new List<Instrument>();
-            foreach (var n in VLContractRoll.CloseContracts(held, working, front))
+            foreach (var n in VLContractRoll.CloseContractsOrRefuse(held, working, front, out refusal))
             {
                 Instrument ins;
                 if (byName.TryGetValue(n, out ins) && ins != null) outList.Add(ins);
@@ -2160,12 +2171,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // then every one it has working orders on; the front month only when
                 // it holds and works nothing. A December position is closed on
                 // December after NT8 has rolled to March (it used to flatten March).
-                List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument);
+                string closeRefusal;
+                List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument, out closeRefusal);
                 if (closeInstruments.Count == 0)
                 {
                     RefuseClose(closeSignalId, root, sideStr, closeTarget.Name,
-                                "nothing of " + root + " is held or working on account '" + closeTarget.Name
-                                + "' and the front month did not resolve (" + contract + ", " + how + ")");
+                                closeRefusal != null
+                                    ? closeRefusal + " (account '" + closeTarget.Name + "')"
+                                    : "nothing of " + root + " is held or working on account '" + closeTarget.Name
+                                      + "' and the front month did not resolve (" + contract + ", " + how + ")");
                     return;
                 }
                 string closeNames = string.Join(",", closeInstruments.ConvertAll(i => VLInstrumentLookup.ContractName(i)).ToArray());
@@ -3308,9 +3322,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // nothing held at all -> the front month (as before).
                 {
                     string root = instrument != null && instrument.MasterInstrument != null ? instrument.MasterInstrument.Name : RootOf(symbol);
-                    var heldRows = new List<VLHeldContract>();
+                    // audit-fix R3 F6: a FAILED positions read hands null to the rule,
+                    // which refuses — never the front month for a position it could not see.
+                    var heldPos = HeldPositions(ba, root);
+                    var heldRows = heldPos != null ? new List<VLHeldContract>() : null;
                     var heldByName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var pos in HeldPositions(ba, root))
+                    foreach (var pos in heldPos ?? new List<Position>())
                     {
                         string n = VLInstrumentLookup.ContractName(pos.Instrument);
                         DateTime exp = DateTime.MinValue;
