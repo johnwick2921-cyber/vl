@@ -232,6 +232,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             return FromNT8Table(how) && FrontMonthMoved(subscribed, front);
         }
 
+        /// <summary>KeepNamedContract (audit-fix R4 G1, AddOn 2026-12-08-b): a
+        /// (re)subscribe re-opens the contract the bars ALREADY name when Resolve did not
+        /// get the front month from NT8's own table — the date-rule fallback never moves
+        /// the bars (a reconnect between Thu 12-10 and NT8's Mon 12-14 switch kept moving
+        /// them to MNQ 03-27 early). Nothing named yet: take what Resolve gave.</summary>
+        public static bool KeepNamedContract(string named, string how)
+        {
+            return !string.IsNullOrEmpty(named) && named.Trim().Length > 0 && !FromNT8Table(how);
+        }
+
         /// <summary>
         /// NextRollover: the row of NT8's rollover table for the FIRST contract month
         /// after the one NT8 trades now (<paramref name="frontContractMonth"/>) — the

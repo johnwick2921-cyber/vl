@@ -134,6 +134,13 @@ static class Program
         bsl.Clear(); btp.Clear();
         Has("B8 another signal's orders never match", "no live order", VLBracketRecovery.SelectRestoredLegOrders(book, "16a2f7d8x", 1, true, true, bsl, btp));
 
+        // ---- R: audit-fix R4 G1 — a (re)subscribe keeps the ALREADY-named contract unless
+        // NT8's own table named the new one (the date-rule fallback never moves the bars) ----
+        Eq("R1 fallback, bars on Dec: keep Dec", true, VLContractRoll.KeepNamedContract("MNQ 12-26", "date-rule-fallback"));
+        Eq("R2 NT8's table (rolling->…): take it", false, VLContractRoll.KeepNamedContract("MNQ 12-26", "rolling->MNQ 03-27"));
+        Eq("R3 nothing named yet: take what Resolve gave", false, VLContractRoll.KeepNamedContract("", "date-rule-fallback"));
+        Eq("R4 an unknown source is not NT8's table: keep", true, VLContractRoll.KeepNamedContract("MNQ 12-26", null));
+
         // ---- W: the wire — an OLDER parser reads a new frame; the new field is just a key ----
         var sig = (Dictionary<string, object>)new JsonParser("{\"type\":\"signal\",\"payload\":{\"symbol\":\"MNQ\",\"side\":\"long\",\"quantity\":1,\"contract\":\"MNQ 12-26\"}}").Parse();
         var pl = (Dictionary<string, object>)sig["payload"];

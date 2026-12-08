@@ -64,7 +64,15 @@ namespace NinjaTrader.Data
         public MergePolicy MergePolicy { get; set; }
         public TradingHours TradingHours { get; set; }
         public BarsRequest(NinjaTrader.Cbi.Instrument instrument, int barsBack) { Created.Add(this); }
-        public void Request(Action<BarsRequest, ErrorCode, string> callback) { requestCallback = callback; }
+        // audit-fix R4 G3 harness: NT8 runs the historical callback on ITS threads —
+        // possibly before the caller's next statement. When set, Request loads these
+        // bars and fires the callback synchronously (the earliest it can come).
+        public static Func<Bars> FireOnRequestBarsForTest = null;
+        public void Request(Action<BarsRequest, ErrorCode, string> callback)
+        {
+            requestCallback = callback;
+            if (FireOnRequestBarsForTest != null) { Bars = FireOnRequestBarsForTest(); callback(this, ErrorCode.NoError, ""); }
+        }
         public void Dispose() { }
         // Test hooks
         public void FireRequest() { requestCallback?.Invoke(this, ErrorCode.NoError, ""); }

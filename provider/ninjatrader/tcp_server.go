@@ -240,6 +240,16 @@ type TCPServer struct {
 	// written into the purged ring.
 	ringRollMu sync.Mutex
 	lastNamed  map[string]string
+	// everNamed (audit-fix R4 G3): every contract an ACK has named per symbol
+	// this process (guarded by rollMu). A frame on a contract named before and
+	// no longer current is on a RETIRED contract (dropped at drain); a frame on
+	// a contract NO ACK has named yet is held (heldFrames) until its ACK lands.
+	everNamed map[string]map[string]bool
+	// heldFrames (audit-fix R4 G3): ingest messages naming a contract no ACK
+	// has named yet, per symbol, in arrival order (guarded by ringRollMu,
+	// bounded by heldFramesCap). Applied right after the purge when an ACK
+	// names their contract; dropped (counted) when an ACK names another.
+	heldFrames map[string][]barIngestMsg
 	rolls      map[string]rollEvent
 	// CONTRACT ROLL (AddOn 2026-12-07-a) — the AddOn's latest order-contract report
 	// per symbol (front month, its bars contract, NT8's next rollover), from the
@@ -2037,12 +2047,46 @@ func (s *TCPServer) applyBarIngest(msg barIngestMsg) {
 	// while frames read before it wait in this channel; a December frame drained
 	// after the March ACK used to land in the purged ring as a live bar, be kept
 	// over March's replay, and be persisted as March (2026-09-14 10:26-10:33 CT:
-	// 8 September bars under December). Now: a frame whose contract is not the
-	// one current at drain time is DROPPED (counted, said), and every bar that is
-	// applied carries its frame's contract into the ring and the store.
+	// 8 September bars under December). Now: a frame whose contract is a RETIRED
+	// one (an ACK named it before; another ACK named a newer one since) is
+	// DROPPED (counted, said), and every bar that is applied carries its frame's
+	// contract into the ring and the store.
+	// AUDIT-FIX R4 G3 — a frame naming a contract NO ACK has named yet is not
+	// stale, it is EARLY: NT8 runs the historical callbacks on its own threads,
+	// and the new contract's replay could reach the wire before its ACK. It is
+	// HELD and applied right after the purge when its ACK lands
+	// (observeContractFrom), never dropped and never written into the ring the
+	// ACK is about to purge. The reference is the contract the last ACK NAMED
+	// (lastNamed), not the subscription state: after a Go reconnect the state
+	// reads "pending" until the ACK, and a new-contract frame in that window
+	// used to be applied and then purged by its own ACK.
 	s.ringRollMu.Lock()
-	if cur, ok := s.CurrentContract(msg.symbol); ok && strings.TrimSpace(msg.contract) != "" &&
-		!strings.EqualFold(strings.TrimSpace(msg.contract), strings.TrimSpace(cur.Contract)) {
+	switch verdict, cur := s.frameContractVerdictLocked(msg); verdict {
+	case frameHold:
+		// The data-truth contract guard (m446) SEES a held frame as it saw a
+		// dropped one: two contracts were on the wire (the ACK that releases it
+		// resets the trackers with the purge and notes it again when written).
+		// Noted BEFORE the unlock: once held, the frame's bars belong to the
+		// releasing ACK (it stamps them on the reader goroutine) — the R4 G4
+		// race test caught the note reading them after the unlock.
+		if msg.historical {
+			histContracts.note(msg.symbol, msg.contract, msg.bars)
+		} else {
+			liveContracts.note(msg.symbol, msg.contract, msg.bars)
+		}
+		held, overflow := s.holdFrameLocked(msg)
+		s.ringRollMu.Unlock()
+		n := heldContractFrames.Add(1)
+		if overflow {
+			heldContractFramesDropped.Add(1)
+		}
+		if n <= 3 || n%100 == 0 || overflow {
+			s.logger.Warn("📜 bars: frame on a contract NO subscribed ACK has named yet HELD — applied when its ACK lands, never written into the ring that ACK purges (audit-fix R4 G3)",
+				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "last_named", cur,
+				"historical", msg.historical, "bars", len(msg.bars), "held_now", held, "held_total", n, "oldest_dropped_cap", overflow)
+		}
+		return
+	case frameDrop:
 		s.ringRollMu.Unlock()
 		// The data-truth contract guard (m446) still SEES the frame: it is
 		// evidence that two contracts were on the wire, recorded exactly as
@@ -2055,17 +2099,107 @@ func (s *TCPServer) applyBarIngest(msg barIngestMsg) {
 		n := staleContractFrames.Add(1)
 		if n <= 3 || n%100 == 0 {
 			s.logger.Warn("📜 bars: frame on a contract that is no longer current DROPPED — queued before the roll ACK, never written to the ring or the store (audit-fix R3 F1)",
-				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "current", cur.Contract,
+				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "current", cur,
 				"historical", msg.historical, "bars", len(msg.bars), "dropped_total", n)
 		}
 		return
 	}
+	liveOut, persistBars := s.writeRingLocked(&msg)
+	s.ringRollMu.Unlock()
+	// The evaluators and the persist queue never run under ringRollMu (a slow
+	// consumer must not hold up the reader goroutine's roll handling).
+	s.fanOutIngest(msg, liveOut, persistBars)
+}
+
+type frameContractVerdict int
+
+const (
+	frameApply frameContractVerdict = iota
+	frameDrop                       // on a RETIRED contract (R3 F1)
+	frameHold                       // on a contract no ACK has named yet (R4 G3)
+)
+
+// frameContractVerdictLocked judges one ingest message against the contract the
+// last ACK named for its symbol. Caller holds ringRollMu. cur is that contract.
+func (s *TCPServer) frameContractVerdictLocked(msg barIngestMsg) (frameContractVerdict, string) {
+	fc := strings.TrimSpace(msg.contract)
+	if fc == "" {
+		return frameApply, "" // an older AddOn that names no contract: nothing to judge
+	}
+	key := strings.ToUpper(strings.TrimSpace(msg.symbol))
+	s.rollMu.RLock()
+	defer s.rollMu.RUnlock()
+	cur := strings.TrimSpace(s.lastNamed[key])
+	if cur == "" || strings.EqualFold(fc, cur) {
+		return frameApply, cur // no ACK named anything yet, or the current contract
+	}
+	for c := range s.everNamed[key] {
+		if strings.EqualFold(c, fc) {
+			return frameDrop, cur
+		}
+	}
+	return frameHold, cur
+}
+
+// heldFramesCap bounds the frames held per symbol for a contract no ACK has
+// named (audit-fix R4 G3). A roll's replay is one historical batch per
+// timeframe plus a few live frames; past the cap the OLDEST held is dropped.
+const heldFramesCap = 256
+
+// heldContractFrames counts frames held for a not-yet-ACKed contract;
+// heldContractFramesDropped those dropped (cap overflow, or an ACK that named
+// another contract). Never reset.
+var heldContractFrames, heldContractFramesDropped, heldContractFramesApplied atomic.Int64
+
+// HeldContractFrames: held / applied on their ACK / dropped, since boot.
+func HeldContractFrames() (held, applied, dropped int64) {
+	return heldContractFrames.Load(), heldContractFramesApplied.Load(), heldContractFramesDropped.Load()
+}
+
+// holdFrameLocked appends msg to its symbol's held list. Caller holds ringRollMu.
+func (s *TCPServer) holdFrameLocked(msg barIngestMsg) (held int, overflow bool) {
+	key := strings.ToUpper(strings.TrimSpace(msg.symbol))
+	if s.heldFrames == nil {
+		s.heldFrames = make(map[string][]barIngestMsg)
+	}
+	msg.bars = append([]Bar(nil), msg.bars...) // the held frame owns its bars
+	q := append(s.heldFrames[key], msg)
+	if len(q) > heldFramesCap {
+		q = append([]barIngestMsg(nil), q[len(q)-heldFramesCap:]...)
+		overflow = true
+	}
+	s.heldFrames[key] = q
+	return len(q), overflow
+}
+
+// takeHeldLocked removes the symbol's held frames and returns those naming
+// contract (in arrival order) and how many named another one. Caller holds
+// ringRollMu.
+func (s *TCPServer) takeHeldLocked(key, contract string) (apply []barIngestMsg, dropped int) {
+	q := s.heldFrames[key]
+	if len(q) == 0 {
+		return nil, 0
+	}
+	delete(s.heldFrames, key)
+	for _, m := range q {
+		if strings.EqualFold(strings.TrimSpace(m.contract), strings.TrimSpace(contract)) {
+			apply = append(apply, m)
+		} else {
+			dropped++
+		}
+	}
+	return apply, dropped
+}
+
+// writeRingLocked is the ring half of one applied ingest message: stamp every
+// bar with the frame's contract, write the ring, note the contract (m446) and
+// pick the persist batch. Caller holds ringRollMu.
+func (s *TCPServer) writeRingLocked(msg *barIngestMsg) (liveOut bool, persistBars []Bar) {
 	if c := strings.TrimSpace(msg.contract); c != "" {
 		for i := range msg.bars {
 			msg.bars[i].Contract = c
 		}
 	}
-	liveOut := false
 	if msg.historical {
 		s.barCache.SeedHistorical(msg.symbol, msg.timeframe, msg.bars)
 		histContracts.note(msg.symbol, msg.contract, msg.bars) // m446: the seed's contract
@@ -2098,15 +2232,17 @@ func (s *TCPServer) applyBarIngest(msg barIngestMsg) {
 	// so live candidates come from the cache tail — the cache always
 	// holds the final closed bars. Historical replays persist from the
 	// frame batch.
-	var persistBars []Bar
 	if msg.historical {
 		persistBars = ClosedBarsOnly(msg.bars, msg.timeframe, time.Now().UnixMilli())
 	} else {
 		persistBars = ClosedCacheTail(s.barCache.Get, msg.symbol, msg.timeframe, time.Now().UnixMilli(), 8)
 	}
-	s.ringRollMu.Unlock()
-	// The evaluators and the persist queue never run under ringRollMu (a slow
-	// consumer must not hold up the reader goroutine's roll handling).
+	return liveOut, persistBars
+}
+
+// fanOutIngest is the consumer half of one applied ingest message (never under
+// ringRollMu): the live evaluators and the persist queue.
+func (s *TCPServer) fanOutIngest(msg barIngestMsg, liveOut bool, persistBars []Bar) {
 	if liveOut {
 		fanOutLiveBars(msg.symbol, msg.timeframe, msg.contract, msg.bars)
 	}

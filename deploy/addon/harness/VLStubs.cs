@@ -27,6 +27,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                 MasterInstrument = new MasterInstrument { Name = symbol, PointValue = 2.0, TickSize = 0.25 }
             };
         }
+        // audit-fix R4 G1: an EXPLICIT contract name ("MNQ 12-26") — the
+        // already-named contract a reconnect / re-subscribe keeps on the fallback.
+        public static int ResolveNamedCalls = 0;
+        public static Instrument ResolveNamed(string contractName, Action<string> logWarn)
+        {
+            ResolveNamedCalls++;
+            if (string.IsNullOrEmpty(contractName)) return null;
+            string n = contractName.Trim();
+            int sp = n.IndexOf(' ');
+            string root = sp > 0 ? n.Substring(0, sp) : n;
+            return new Instrument
+            {
+                FullName = n,
+                MasterInstrument = new MasterInstrument { Name = root, PointValue = 2.0, TickSize = 0.25 }
+            };
+        }
         public static string ContractName(Instrument instrument) { return instrument.FullName; }
         public static bool NextRoll(Instrument instrument, out string nextContract, out long rollAtMs, out string rollDate)
         {

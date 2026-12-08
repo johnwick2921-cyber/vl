@@ -244,7 +244,11 @@ namespace NinjaTrader.NinjaScript.AddOns
             // exists only inside this GetInstrument call.
             string contract = VLContractResolver.ResolveFrontMonthContract(symbol);
             string how;
-            var instrument = VLInstrumentLookup.Resolve(symbol, logWarn, out how);
+            // audit-fix R4 G1 (AddOn 2026-12-08-b): a Go re-subscribe (bot restart or
+            // TCP reconnect) for a symbol whose bars are ALREADY on a contract keeps that
+            // contract unless NT8's own table names the new one — the date-rule fallback
+            // never moves the bars (ResolveForSubscribe).
+            var instrument = ResolveForSubscribe(symbol, SubscribedContract(symbol), out how);
             logInfo("VLBarsSubscriptionManager: resolved " + symbol + " -> " + contract
                     + " => " + (instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<null>") + " (" + how + ")");
             if (instrument == null)
@@ -289,19 +293,54 @@ namespace NinjaTrader.NinjaScript.AddOns
                 logWarn("VLBarsSubscriptionManager: instrument_info emit failed: " + ex.Message);
             }
 
+            // P5.3 — positive ack with the resolved front-month so the Go side
+            // (and the owner API) sees the subscription state without the NT8
+            // Output window. Per-timeframe failures (unsupported tf) are logged in
+            // Subscribe and don't veto the symbol-level ack.
+            // The ACK names the contract NT8 RESOLVED (from its expiry), never the
+            // rolling literal — Go keys the roll detection on this name.
+            // audit-fix R4 G3 (AddOn 2026-12-08-b): sent BEFORE the Subscribe calls.
+            // NT8 runs each historical callback on its own threads, so a replay could
+            // reach Go ahead of an ACK sent after the loop — Go then judged the new
+            // contract's bars against the old one. ACK first, then the requests.
+            SendSubscribedAck(symbol, instrument, how);
+
             foreach (var tf in timeframes)
             {
                 Subscribe(symbol, tf, barsBack, instrument);
             }
+        }
 
-            // P5.3 — positive ack with the resolved front-month so the Go side
-            // (and the owner API) sees the subscription state without the NT8
-            // Output window. Sent after the Subscribe loop; per-timeframe
-            // failures (unsupported tf) are logged above and don't veto the
-            // symbol-level ack.
-            // The ACK names the contract NT8 RESOLVED (from its expiry), never the
-            // rolling literal — Go keys the roll detection on this name.
-            SendSubscribedAck(symbol, instrument, how);
+        /// <summary>
+        /// audit-fix R4 G1 (AddOn 2026-12-08-b) — the instrument a (re)subscribe opens.
+        /// NT8's own front month (Resolve's "rolling…") is taken as it is. When Resolve
+        /// fell back to the DATE RULE (expiry minus 8 days: MNQ 03-27 from Thu 12-10,
+        /// while NT8 switches Mon 12-14) and the symbol's bars ALREADY name a contract,
+        /// that named contract is re-opened (ResolveNamed) — a reconnect, the stall
+        /// watchdog, the fast guard or a Go re-subscribe must not move the bars to the
+        /// next month early (Go purges its ring on the ACK and holds every entry until
+        /// a restart). Only NT8's own table moves the bars (RollTrigger).
+        /// </summary>
+        private Instrument ResolveForSubscribe(string symbol, string named, out string how)
+        {
+            var instrument = VLInstrumentLookup.Resolve(symbol, logWarn, out how);
+            if (!VLContractRoll.KeepNamedContract(named, how)) return instrument;
+            string resolved = instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<null>";
+            var kept = VLInstrumentLookup.ResolveNamed(named, logWarn);
+            if (kept == null)
+            {
+                logWarn("VLBarsSubscriptionManager: " + symbol + " resolved " + resolved + " from the DATE-RULE FALLBACK (" + (how ?? "n/a")
+                        + ") and the already-named " + named + " could not be re-opened — taking " + resolved);
+                return instrument;
+            }
+            if (VLContractRoll.FrontMonthMoved(named, resolved))
+            {
+                logWarn("VLBarsSubscriptionManager: " + symbol + " front month reads " + resolved + " from the DATE-RULE FALLBACK ("
+                        + (how ?? "n/a") + "), not NT8's own rollover table — NOT a roll; re-opening the already-named " + named
+                        + " (audit-fix R4 G1)");
+            }
+            how = "kept-named(" + (how ?? "") + ")";
+            return kept;
         }
 
         /// <summary>
@@ -448,7 +487,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Per-subscription lifecycle
         // ==============================================================
 
-        private void Subscribe(string symbol, string timeframe, int barsBack, Instrument instrument)
+        private void Subscribe(string symbol, string timeframe, int barsBack, Instrument instrument, long carryCursorMs = 0L)
         {
             string key = (symbol + "|" + timeframe).ToUpperInvariant();
 
@@ -549,7 +588,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Timeframe = timeframe,
                     Contract  = VLInstrumentLookup.ContractName(instrument),
                     Request   = request,
-                    LastEmittedTimeUtcMs = 0,
+                    LastEmittedTimeUtcMs = carryCursorMs, // the reconnect's same-contract dedup cursor (0 = none)
                     LastFinalizedTimeUtcMs = 0,
                     HistoricalSent = false,
                     SubscribedAtUtcMs = NowUtcMs(), // fast-guard: start the no-live-.Update clock now
@@ -773,9 +812,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             lock (subsLock) { pendingRecreate = false; }
             // CONTRACT ROLL (2026-12-07-a): one `subscribed` ACK per re-subscribed
-            // symbol, sent after the lock — the rebuild re-resolves the front month,
-            // and before this wave it told Go nothing, so a rebuild that moved the
-            // feed to the next contract was invisible to the bot.
+            // symbol — the rebuild re-resolves the front month, and before that wave it
+            // told Go nothing, so a rebuild that moved the feed to the next contract was
+            // invisible to the bot.
+            // audit-fix R4 G3 (AddOn 2026-12-08-b): each symbol's ACK goes out BEFORE its
+            // Subscribe/Request calls (NT8 runs the historical callbacks on its own
+            // threads; an ACK after them let the new contract's replay reach Go first).
+            // Phase 1 (under the lock): dispose every live request and resolve each
+            // symbol ONCE. Phase 2 (frames are never sent under the lock): per symbol,
+            // the ACK, then its timeframes' requests.
+            // audit-fix R4 G1: the resolve keeps the already-named contract on the
+            // date-rule fallback (ResolveForSubscribe).
+            var plan = new List<KeyValuePair<BarsRequestEntry, Instrument>>();
             var acks = new List<KeyValuePair<string, KeyValuePair<Instrument, string>>>();
             lock (subsLock)
             {
@@ -786,42 +834,51 @@ namespace NinjaTrader.NinjaScript.AddOns
                     active.Remove(entry.Key);
                     logInfo("VLBarsSubscriptionManager: reconnect — re-subscribing " + entry.Key);
 
-                    // Same root → front-month resolution as the initial
-                    // subscribe path. Re-resolved on each reconnect so a
-                    // reconnect that straddles a quarterly roll picks up
-                    // the new contract automatically.
-                    string contract = VLContractResolver.ResolveFrontMonthContract(entry.Symbol);
-                    string how;
-                    var instrument = VLInstrumentLookup.Resolve(entry.Symbol, logWarn, out how);
-                    logInfo("VLBarsSubscriptionManager: reconnect resolved "
-                            + entry.Symbol + " -> " + contract + " => "
-                            + (instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<null>") + " (" + how + ")");
+                    Instrument instrument = null;
+                    foreach (var a in acks)
+                        if (string.Equals(a.Key, entry.Symbol, StringComparison.OrdinalIgnoreCase)) { instrument = a.Value.Key; break; }
                     if (instrument == null)
                     {
-                        logWarn("VLBarsSubscriptionManager: reconnect — instrument "
-                                + entry.Symbol + " (resolved to " + contract + ") not found");
-                        continue;
+                        // Same root → front-month resolution as the initial subscribe
+                        // path, ONCE per symbol so every timeframe and the ACK name the
+                        // same contract. Re-resolved on each reconnect so a reconnect
+                        // after NT8's own rollover picks up the new contract.
+                        string contract = VLContractResolver.ResolveFrontMonthContract(entry.Symbol);
+                        string how;
+                        instrument = ResolveForSubscribe(entry.Symbol, entry.Contract ?? "", out how);
+                        logInfo("VLBarsSubscriptionManager: reconnect resolved "
+                                + entry.Symbol + " -> " + contract + " => "
+                                + (instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<null>") + " (" + how + ")");
+                        if (instrument == null)
+                        {
+                            logWarn("VLBarsSubscriptionManager: reconnect — instrument "
+                                    + entry.Symbol + " (resolved to " + contract + ") not found");
+                            continue;
+                        }
+                        acks.Add(new KeyValuePair<string, KeyValuePair<Instrument, string>>(entry.Symbol, new KeyValuePair<Instrument, string>(instrument, how)));
                     }
+                    plan.Add(new KeyValuePair<BarsRequestEntry, Instrument>(entry, instrument));
+                }
+            }
+            foreach (var a in acks)
+            {
+                SendSubscribedAck(a.Key, a.Value.Key, a.Value.Value);
+                foreach (var item in plan)
+                {
+                    var entry = item.Key;
+                    if (!string.Equals(entry.Symbol, a.Key, StringComparison.OrdinalIgnoreCase)) continue;
                     string was = entry.Contract ?? "";
-                    string now = VLInstrumentLookup.ContractName(instrument);
+                    string now = VLInstrumentLookup.ContractName(item.Value);
                     bool rolled = VLContractRoll.FrontMonthMoved(was, now);
-                    // Same contract: preserve LastEmittedTimeUtcMs on the new entry so
-                    // the freshly-fired historical load can dedup against what the Go
-                    // side already received.
+                    // Same contract: the new entry starts at the old LastEmittedTimeUtcMs so
+                    // the freshly-fired historical load dedups against what Go already
+                    // received (set BEFORE the request fires — R4: was set after it).
                     // ROLL (audit-fix 2026-12-08, review P1): the cursor is NOT carried.
                     // It names the OLD contract's newest bar; Go purges its ring on the
                     // ACK and refills from this replay, so every bar of the new contract
                     // must land (a carried cursor emitted only the bars newer than the
                     // last December bar — 3 of 121 in the reviewer's run). Harness K6.
-                    Subscribe(entry.Symbol, entry.Timeframe, DEFAULT_BARS_BACK, instrument);
-                    BarsRequestEntry fresh;
-                    if (!rolled && active.TryGetValue(entry.Key, out fresh))
-                    {
-                        fresh.LastEmittedTimeUtcMs = entry.LastEmittedTimeUtcMs;
-                    }
-                    bool seen = false;
-                    foreach (var a in acks) if (string.Equals(a.Key, entry.Symbol, StringComparison.OrdinalIgnoreCase)) { seen = true; break; }
-                    if (!seen) acks.Add(new KeyValuePair<string, KeyValuePair<Instrument, string>>(entry.Symbol, new KeyValuePair<Instrument, string>(instrument, how)));
+                    Subscribe(entry.Symbol, entry.Timeframe, DEFAULT_BARS_BACK, item.Value, rolled ? 0L : entry.LastEmittedTimeUtcMs);
                     if (rolled)
                     {
                         logWarn("VLBarsSubscriptionManager: reconnect — " + entry.Key + " moved " + was + " -> " + now
@@ -830,7 +887,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
             }
-            foreach (var a in acks) SendSubscribedAck(a.Key, a.Value.Key, a.Value.Value);
         }
 
         // ==============================================================

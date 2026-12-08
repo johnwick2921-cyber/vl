@@ -114,8 +114,8 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 
 // observeContractFrom is observeContract with the ACK's front_source (how the
 // AddOn resolved the contract — audit-fix R3 F3), recorded on the roll event so
-// the pre-roll gate can tell NT8's own rollover from the AddOn's date-rule
-// fallback. "" = an older AddOn that does not say.
+// the post_roll reason can say whether NT8's own rollover or the AddOn's
+// date-rule fallback named it (since R4 G1 both latch). "" = an older AddOn.
 func (s *TCPServer) observeContractFrom(symbol, contract, source string, at time.Time) {
 	key := strings.ToUpper(strings.TrimSpace(symbol))
 	contract = strings.TrimSpace(contract)
@@ -139,6 +139,13 @@ func (s *TCPServer) observeContractFrom(symbol, contract, source string, at time
 	if s.rolls == nil {
 		s.rolls = make(map[string]rollEvent)
 	}
+	if s.everNamed == nil {
+		s.everNamed = make(map[string]map[string]bool)
+	}
+	if s.everNamed[key] == nil {
+		s.everNamed[key] = make(map[string]bool)
+	}
+	s.everNamed[key][contract] = true
 	prev := s.lastNamed[key]
 	s.lastNamed[key] = contract
 	if prev == "" || prev == contract {
@@ -153,19 +160,44 @@ func (s *TCPServer) observeContractFrom(symbol, contract, source string, at time
 	if s.barCache != nil {
 		purged = s.barCache.PurgeSymbol(key)
 	}
-	s.ringRollMu.Unlock()
 	liveContracts.reset(key) // m446: the retired contract left the ring with the purge
 	histContracts.reset(key) // ... and so did the seed it was built from
+	// AUDIT-FIX R4 G3: frames that named THIS contract before its ACK (the
+	// AddOn's historical callbacks run on NT8's threads) were held at drain;
+	// they are written now, into the purged ring, before the drain can apply
+	// anything newer. Frames held for any other contract are dropped.
+	type applied struct {
+		msg     barIngestMsg
+		liveOut bool
+		persist []Bar
+	}
+	var released []applied
+	heldNow, heldOther := s.takeHeldLocked(key, contract)
+	if s.barCache != nil {
+		for _, m := range heldNow {
+			m := m
+			lo, pb := s.writeRingLocked(&m)
+			released = append(released, applied{m, lo, pb})
+		}
+	}
+	s.ringRollMu.Unlock()
+	if heldOther > 0 {
+		heldContractFramesDropped.Add(int64(heldOther))
+	}
+	heldContractFramesApplied.Add(int64(len(released)))
 	// A9 — loud, with both symbols and the timestamp, every time.
 	s.logger.Warn("📜 CONTRACT ROLLED — ring purged; the retired contract's bars stay in the store as history and are filtered, never deleted",
 		"symbol", key, "from", prev, "to", contract, "at", at.Format(time.RFC3339), "ring_bars_purged", purged,
-		"front_source", nonEmpty(source, "n/a (older AddOn)"))
+		"front_source", nonEmpty(source, "n/a (older AddOn)"), "held_frames_applied", len(released), "held_frames_dropped", heldOther)
 
 	rollListenersMu.RLock()
 	ls := append([]RollListener(nil), rollListeners...)
 	rollListenersMu.RUnlock()
 	for _, fn := range ls {
 		fn(key, prev, contract, at)
+	}
+	for _, r := range released {
+		s.fanOutIngest(r.msg, r.liveOut, r.persist)
 	}
 }
 
@@ -261,8 +293,11 @@ func (s *TCPServer) ObserveContractForTest(symbol, contract string, at time.Time
 // RollFromNT8Table reports whether a roll ACK's front_source names NT8's OWN
 // front month (the rolling name + MasterInstrument rollover expiry, "rolling…")
 // rather than the AddOn's date-rule fallback. "" (an older AddOn that does not
-// say) reads TRUE — fail closed: the post-roll hold stays as it was before the
-// field existed (audit-fix R3 F3).
+// say) reads TRUE. Since audit-fix R4 G1 it only words the post_roll reason:
+// EVERY in-process contract change latches post_roll, whatever its source (the
+// roll record sticks — a later ACK naming the same contract returns early — so
+// a fallback-named change must not be the one that lets entries resume on a
+// mentor state seeded on the old contract).
 func RollFromNT8Table(source string) bool {
 	src := strings.ToLower(strings.TrimSpace(source))
 	return src == "" || strings.HasPrefix(src, "rolling")
