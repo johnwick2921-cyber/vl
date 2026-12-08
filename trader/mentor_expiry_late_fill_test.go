@@ -367,7 +367,14 @@ func TestP2CEventLoopSweepCancelsTheRemainderOfAPartFill(t *testing.T) {
 	if !waitFrame(t, r.frames, ntwire.FrameCancelOrder, 4*time.Second) {
 		t.Fatal("a part-filled entry past expiry got no remainder cancel from the event loop (P2-C: 2741/2742 were 3/5 then 5/5)")
 	}
+	// The sweep SENDS the cancel and then records it (mentor_expiry_sweep.go);
+	// the frame can be read here before the ledger write lands (seen once under
+	// the full -race run, audit-fix round 3 gate). Wait for the record, bounded.
 	got := r.fresh(t)
+	for deadline := time.Now().Add(3 * time.Second); got.State != store.StateCancelPending && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+		got = r.fresh(t)
+	}
 	if got.State != store.StateCancelPending || !strings.Contains(got.StateReason, "remainder cancelled 2 of 5") {
 		t.Fatalf("want the remainder cancel recorded, got state=%q reason=%q", got.State, got.StateReason)
 	}
