@@ -186,7 +186,9 @@ func TestIsBracketChildKnowsLeg2(t *testing.T) {
 func TestSplitAddonPositionCloseLegField(t *testing.T) {
 	src := readSplitAddonSource(t)
 	for _, want := range []string{
-		`string acctName = "", int leg = 0)`,
+		// audit-fix R4 G5: the signature grew order_qty / leg_filled_qty after leg.
+		`string acctName = "", int leg = 0,`,
+		"exitAcct, closeLeg,",
 		`["leg"]           = leg,`,
 		`if (orderName.EndsWith("-sl2") || orderName.EndsWith("-tp2"))`,
 		"closeLeg = 2;",
