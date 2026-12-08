@@ -43,6 +43,13 @@ type mentorLeg struct {
 	// (mentorFinishPlanOnReceipt), instead of lingering until two flat reads
 	// of its SIDE — the window in which a new same-side position was adopted.
 	ReceiptClosed bool
+	// ReceiptQtySL / ReceiptQtyTP (AUDIT-FIX R3 F7): the largest CUMULATIVE
+	// filled quantity a receipt reported for this leg's own stop / TP order
+	// (the AddOn sends NT8's OrderEventArgs.Filled, cumulative per order). The
+	// leg is ReceiptClosed only when SL + TP cover its Qty — a 1-of-3 partial
+	// TP fill used to finish the plan with 2 contracts still open at NT8.
+	ReceiptQtySL int
+	ReceiptQtyTP int
 	// TPExitSentAt / TPExitLimit (P1-B review P2-2, 2026-12-08): the bot SENT a
 	// through-the-market re-price of this leg's own TP (modify_bracket is
 	// fire-and-forget; the AddOn refuses it with no placedBrackets after a
@@ -861,14 +868,32 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 		at.mentorExitMu.Unlock()
 		return
 	}
-	matched := false
+	matched, partial := false, false
 	for i := range lp.Legs {
 		leg := &lp.Legs[i]
 		if leg.SignalID != p.SignalID || leg.Qty <= 0 || leg.Wire != p.Leg {
 			continue
 		}
-		leg.ReceiptClosed = true
 		matched = true
+		// AUDIT-FIX R3 F7: only a receipt whose cumulative quantity covers the
+		// leg closes it. NT8 reports the order's CUMULATIVE filled count, so the
+		// largest seen per order is the leg's exit so far; a stop and a TP of the
+		// same leg (OCO reduces the sibling on a part fill) add up. A receipt
+		// with no quantity proves nothing and closes nothing.
+		if p.Quantity > 0 {
+			if strings.EqualFold(strings.TrimSpace(p.ExitReason), "tp") {
+				if p.Quantity > leg.ReceiptQtyTP {
+					leg.ReceiptQtyTP = p.Quantity
+				}
+			} else if p.Quantity > leg.ReceiptQtySL {
+				leg.ReceiptQtySL = p.Quantity
+			}
+		}
+		if leg.ReceiptQtyTP+leg.ReceiptQtySL >= leg.Qty {
+			leg.ReceiptClosed = true
+		} else {
+			partial = true
+		}
 	}
 	finished := matched
 	if matched {
@@ -887,6 +912,12 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 	at.mentorExitMu.Unlock()
 	if !matched {
 		at.mentorCount("exit_receipt_leg_not_in_plan")
+		return
+	}
+	if partial {
+		at.mentorCount("exit_receipt_leg_partial")
+		at.logInfof("🧑‍🏫 mentor exit receipt %s leg %d %s: %d contract(s) filled — the leg is NOT closed until its receipts cover it (audit-fix R3 F7)",
+			p.SignalID, p.Leg, p.ExitReason, p.Quantity)
 		return
 	}
 	if !finished {
