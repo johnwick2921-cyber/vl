@@ -17,8 +17,8 @@ import (
 // NT8's own rollover table (MasterInstrument.RolloverCollection, read from
 // NinjaTrader.sqlite 2026-12-07) makes MNQ 03-27 the front month on 2026-12-14;
 // on 2026-09-14 the same switch landed for MNQ between 10:26:46 CT (an ACK still
-// naming 09-26) and 10:42:36 CT (the in-process roll: nofx_2026-09-13.log.gz line
-// 8164234 "CONTRACT ROLLED MNQ 09-26 → MNQ 12-26 at 2026-09-14 10:42:36 CDT";
+// naming 09-26) and 10:42:36 CT (the in-process roll: the 2026-09-13 bot log,
+// line 8164234 "CONTRACT ROLLED MNQ 09-26 → MNQ 12-26 at 2026-09-14 10:42:36 CDT";
 // 13:14:29 was only a fresh boot's ACK), not at midnight, and ES had switched
 // before MNQ — the exact instant is NT8's, not a date rule's. So the gate keys
 // on what NT8 REPORTS:
@@ -307,6 +307,6 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 	}
 	at.emitAlert("P0", alertKindContractMismatch, key,
 		"Contract mismatch — bars and orders are on different contracts",
-		fmt.Sprintf("%s: %s. New entries are refused; exits, stops and closes act on the contract the account holds. Since %s CT.",
-			f.Symbol, v.Reason, at.contractMismatchSince.In(kernel.CTLocation()).Format("01-02 15:04:05")))
+		fmt.Sprintf("%s: %s. New entries are refused; exits, stops and closes act on the contract the account holds. Since %s.",
+			f.Symbol, v.Reason, at.contractMismatchSince.In(kernel.CTLocation()).Format("01-02")+" "+kernel.ClockCTSeconds(at.contractMismatchSince)))
 }

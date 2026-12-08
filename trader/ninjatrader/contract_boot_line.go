@@ -118,7 +118,7 @@ func OrderContractBootLine(symbol string, bars ntwire.ContractFact, haveBars boo
 	if haveOrder {
 		ordersTxt = fmt.Sprintf("%s (NT8 front month; %s %s ago)", order.FrontMonth, order.Source, now.Sub(order.ReceivedAt).Round(time.Second))
 		if order.NextContract != "" && !order.NextRollAt.IsZero() {
-			next = fmt.Sprintf("%s from %s (%s CT, NT8 rollover table)", order.NextContract, order.NextRollDate, order.NextRollAt.In(kernel.CTLocation()).Format("2006-01-02 15:04"))
+			next = fmt.Sprintf("%s from %s (%s, NT8 rollover table)", order.NextContract, order.NextRollDate, kernel.FormatCT(order.NextRollAt))
 		}
 		if haveBars {
 			match = "no — NEW ENTRIES REFUSED until they agree"
