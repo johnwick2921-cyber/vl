@@ -1083,3 +1083,58 @@ orders, match, NT8's next rollover and the gate.
 - NEW Go + OLD AddOn: the old `HandleSignal` reads only named keys (`TryGetValue`),
   so `contract` is ignored; the old AddOn sends no report, so Go's gate falls back
   to the date window.
+
+## Audit-fix round 3 (2026-12-08) — build `2026-12-08-a` (release/audit-fix-1207)
+
+No frame is removed and `PROTOCOL_VERSION` is unchanged. One additive field;
+the rest is AddOn behaviour behind existing frames.
+
+### `subscribed.front_source` (AddOn → Go, additive)
+
+| field | type | meaning |
+|---|---|---|
+| `front_source` | string | how `VLInstrumentLookup.Resolve` found `resolved_contract`: `rolling->MNQ 03-27` (NT8's OWN front month — its rolling name + MasterInstrument rollover expiry; bare `rolling` likewise) or `date-rule-fallback` (NT8 refused that and the AddOn's expiry-minus-8 date rule named it). |
+
+Go records it on the roll event (`ContractFact.RollSource`). The pre-roll gate
+latches `post_roll` (entries held until a restart) only on a roll whose ACK
+names NT8's table (`ntwire.RollFromNT8Table`); an older AddOn that sends no
+`front_source` keeps the fail-closed latch. The AddOn's front-month watchdog
+(`CheckFrontMonthRoll`) rebuilds the bars only on `VLContractRoll.RollTrigger`
+(NT8's own front month moved), never on the date-rule fallback, which names the
+next month from Thu 12-10 while NT8 switches Mon 12-14 — that is WARNed once per
+(symbol, name) and not acted on (harness K7).
+
+### `modify_bracket` with no in-memory bracket (AddOn side, no wire change)
+
+After an AddOn or NT8 restart `placedBrackets` is empty while NT8 restores the
+GTC `-slN`/`-tpN` orders; every `modify_bracket` used to be refused
+(`modify_bracket_error`). Now `ModifyRestoredBracket` reads the account the frame
+NAMES (`account`, else the active account; a non-SIM account only when named and
+owner-confirmed), selects the leg's OWN orders by exact name
+(`VLBracketRecovery.SelectRestoredLegOrders`) and `Change`s only those. A TP is
+re-priced only when the leg's own stop is live in the SAME OCO group (NT8 cancels
+it when the TP fills); a missing partner, two live orders of one name, or no live
+order of the leg refuse with `modify_bracket_error` as before. Nothing is ever
+submitted, cancelled or flattened on this path, and never more than the leg.
+`placedBrackets` is not rebuilt. Harness B1-B8; Go source-shape pin
+`TestR3F2ModifyBracketRecoversRestoredOrders`.
+
+### `close_position` / `place_protective_stop` on a failed positions read
+
+`HeldPositions` returns null on a read failure (it used to return the partial or
+empty list, which read as "nothing held" and sent the close / stop to the front
+month). `VLContractRoll.ProtectiveStopContract(null, …)` and
+`CloseContractsOrRefuse(null, …)` refuse; a failed working-order read refuses a
+close only when nothing is held. The refusal is the existing
+`position_close_rejected` / `place_protective_stop_error`; Go retries. Harness
+S7, C7-C10.
+
+### Go: bars carry their frame's contract (no wire change)
+
+Every bar frame names its `contract` (AddOn 2026-09-11+). The Go drain
+(`applyBarIngest`) now applies a frame only when that contract is the one the
+latest `subscribed` ACK named (a frame queued before a roll ACK and drained
+after it is dropped, counted `StaleContractFramesDropped`), stamps it on every
+bar (`Bar.Contract`, Go-side, `json:"-"`) and the ring and the store keep that
+stamp; the persist worker no longer stamps the contract current at FLUSH time.
+`ringRollMu` orders the roll's purge against the drain's check + ring write.

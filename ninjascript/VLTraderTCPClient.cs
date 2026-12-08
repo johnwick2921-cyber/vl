@@ -119,7 +119,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   ACK, and the watchdog rebuilds when NT8's front month moves; the ACK and
         //   the heartbeat report front month, bars contract and NT8's next rollover
         //   (MasterInstrument.RolloverCollection) for Go's pre-roll gate.
-        private const string  VL_BUILD_ID             = "2026-12-07-a";
+        // 2026-12-08-a (release/audit-fix-1207, final review round 3):
+        //   F2 modify_bracket with no in-memory bracket (an AddOn/NT8 restart)
+        //      changes the leg's OWN restored GTC orders found by name in the
+        //      named account (VLBracketRecovery: a TP only with its own stop live
+        //      in the same OCO group; never submit/cancel/flatten) instead of
+        //      refusing — a through-the-market BE leg exit works after a restart;
+        //   F3 the front-month watchdog rebuilds only when NT8's OWN table names
+        //      the new month (VLContractRoll.RollTrigger), never on the date-rule
+        //      fallback; the subscribed ACK carries front_source;
+        //   F6 a FAILED positions read refuses the close / protective stop (Go
+        //      retries) instead of reading as "nothing held" and acting on the
+        //      front month.
+        private const string  VL_BUILD_ID             = "2026-12-08-a";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or

@@ -65,7 +65,11 @@ const (
 // HELD contract (a real account's December position is closed on December after
 // NT8 rolls). The minimum follows: a real account never runs an AddOn that would
 // flatten the wrong month.
-const MinAddonBuildRealAccount = "2026-12-07-a"
+// 2026-12-08-a (release/audit-fix-1207 round 3): a failed positions read
+// refuses a close/stop instead of acting on the front month; modify_bracket acts
+// on a restored leg's own orders after a restart; the roll watchdog ignores the
+// date-rule fallback. The minimum follows (one AddOn on the box).
+const MinAddonBuildRealAccount = "2026-12-08-a"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

@@ -10980,3 +10980,42 @@ Reference: trader/veto_snapshot.go (armVetoSnapshot / lazyArmVetoSnapshot), trad
 - **Fix rule:** decide a historical fact ("something exited") from evidence that no later write can undo (an applied receipt for the row, an exit price, a realized P&L), not from two mutable counters. A fallback note names the counts that disagreed. A dry-run count is the SAME predicate as the write it previews (one CTE).
 - **Audit probe:** for every guard that compares two columns, list every writer of either column and ask whether one of them can make the comparison true again after the event it detects.
 - **Pin:** `TestP2DReviewGrowAfterPartialExitBooksNT8sPnL` (with and without a reconcile pass; RED 265.40 and an anchored 26808.1667), `TestP2DReviewNeverAnchorsWhileNT8HoldsMore`, `TestApplyNT8ExitOverCountedReceiptsFallBackAndSaySo`, `TestP2DReviewReceiptsAreScopedToTheirOwnRow`, `TestP2DReviewTwoLotOneOutKeepsTheEntry`, `TestP2DBackfillCountsExactlyTheSQLsCandidates`. REDs: `audit-fix-1207/reconcile-r2/red/`.
+
+## CLASS NN (assigned at merge) — a value stamped when a QUEUE drains (or flushes), not when its source spoke: the label is the one current at the consumer's moment, the data is the producer's (audit-fix final review round 3, F1, release/audit-fix-1207, 2026-12-08)
+
+- **Symptom:** bar frames carry their own `contract` (AddOn 2026-09-11+), but the roll ACK is handled on the READER goroutine (the ring purge) while frames read before it wait in the ingest channel; the drain applied them with no contract check (into the freshly purged ring as live bars, then kept over the new contract's replay by mergeSeedKeepingFinal), and the persist worker (300 ms batches) stamped each row with `contractFor()` at FLUSH time — a December bar became a March live row, and that live row then blocked the true March historical row (the upsert never lets historical replace live). 2026-09-14 10:26-10:33 CT: 8 September bars stored under December.
+- **Fix rule:** a datum's identity travels WITH the datum from the frame that carried it (Go-side `Bar.Contract`, stamped at drain); a consumer compares it with the current identity and DROPS (counted, said) a datum that is no longer current, under the same lock as the purge that retired it (`ringRollMu`); "the value current now" is only a fallback for a datum that names none.
+- **Audit probe:** for every queue / batch / ticker between a producer and a store, list each label the consumer writes and ask "whose moment is this label from?" — if it is read at drain or flush time, find the event that can change it between enqueue and drain (a roll, a reconnect, an account switch) and replay it in that window.
+- **Pin:** `TestR3F1QueuedOldContractFramesNeverReachTheRingAfterTheRollACK` (production enqueue + applyBarIngest), `TestR3F1RingMergeNeverKeepsARetiredContractsBar`, `TestR3F1PersistStampsTheFramesOwnContractAcrossTheRoll` (the newBarPersister closure + InsertBars + the March replay row). REDs: `audit-fix-1207/round3/red/F1-roll-boundary.red.log`.
+
+## CLASS NN (assigned at merge) — a fallback answer treated as the primary source's answer: the AddOn's date rule read as NT8's front month (audit-fix round 3, F3)
+
+- **Symptom:** `VLInstrumentLookup.Resolve` falls back to the expiry-minus-8 date rule when NT8 refuses its rolling name; from Thu 12-10 that names MNQ 03-27 while NT8's table switches Mon 12-14. `CheckFrontMonthRoll` treated any different name as a front-month move and rebuilt the bars; Go then latched post_roll and held every entry until a restart on a normal day.
+- **Fix rule:** an answer carries its source (`how` → the ACK's `front_source`); an action that exists for the primary source's event (a roll) acts only on that source's answer (`VLContractRoll.RollTrigger`, `ntwire.RollFromNT8Table`); a fallback answer is said once and never acted on. An older producer that cannot name its source keeps the fail-closed behaviour.
+- **Audit probe:** for every function with a fallback branch, list its callers and ask whether each would act differently if it knew the answer came from the fallback.
+- **Pin:** harness K7 (VLBarsSubscriptionManager), contractroll F5-F8, `TestR3F3DateRuleFallbackACKNeverLatchesPostRoll`, `TestR3F3FallbackACKOnTheWireIsNotARollLatch`, `TestR3F3WatchdogRollsOnlyOnNT8Table`.
+
+## CLASS NN (assigned at merge) — a failed read returned as an empty answer (audit-fix round 3, F6)
+
+- **Symptom:** `HeldPositions` caught a read exception and returned what it had (usually empty); the close / protective-stop rule then read "nothing held" and acted on the FRONT MONTH — after the roll, a stop for a December position could go on March.
+- **Fix rule:** a read that failed returns a value no successful read can return (null), and every caller hands it to a rule that refuses; the far side retries. Empty means "read, nothing there", never "could not read".
+- **Audit probe:** grep every `catch` that logs and continues; for each, ask what its caller does with the default it leaves behind, and whether that default is also a legitimate successful answer.
+- **Pin:** contractroll S7, C7-C10; `TestR3F6HeldPositionsReadFailureRefusesCloseAndStop`.
+
+## CLASS NN (assigned at merge) — far-side in-memory state the near side relies on, lost on the far side's restart while the broker's state survives (audit-fix round 3, F2)
+
+- **Symptom:** the mentor's through-the-market break-even exit re-prices the leg's own TP on `modify_bracket`; the AddOn served it only from `placedBrackets` (memory), so after an AddOn/NT8 restart — NT8 restores the GTC -slN/-tpN orders — every modify was refused, `TPExitRefused` latched and a 3-pair plan after leg 1's TP kept its original stop for good.
+- **Fix rule:** when the in-memory index is gone, act on the broker's own restored state by an identity that survives the restart (the order NAME, on the NAMED account), and only under the invariant the in-memory path guaranteed (the TP's own stop live in the same OCO group); refuse otherwise. Never rebuild a guessed index that other paths (cancel, amend) would then trust.
+- **Audit probe:** for every far-side handler that looks a request up in memory, ask what happens to the same request one second after the far side restarts with the broker's orders intact.
+- **Pin:** contractroll B1-B8, `TestR3F2ModifyBracketRecoversRestoredOrders`, `TestR3F2RestartLegExitThroughMarket` (the p1b reproduction; RED with R3F2_OLD_ADDON=1).
+
+## CLASS NN (assigned at merge) — a partial receipt read as a complete one (audit-fix round 3, F7)
+
+- **Symptom:** `mentorFinishPlanOnReceipt` marked a leg ReceiptClosed on any sl/tp receipt naming it; a 1-of-3 part fill of the TP finished the plan with 2 contracts still open at NT8 (no BE/trail/exit drive).
+- **Fix rule:** a receipt closes what its CUMULATIVE quantity covers (largest per order, stop + target summed per leg), never more.
+- **Pin:** `TestR3F7PartialTPReceiptDoesNotFinishThePlan`, `TestR3F7PartialLegReceiptKeepsTheLegOpen`.
+
+## CLASS NN (assigned at merge) — a state that holds the trader with no owner message at its start (audit-fix round 3, F4) / an unlocked counter read under a lock elsewhere (F5)
+
+- **F4 symptom:** pre_roll started silently on Sun 12-13 00:00 CT and held every entry until NT8 switches (Mon ~10:30 CT); unknown and fallback_window held entries with no push; the post_roll push claimed exits were "not affected". **Fix rule:** every state that holds entries pushes once at its START (a state a boot passes through, after a grace), with what the owner must do and what is open; a message never claims an effect it cannot know. **Pin:** `TestR3F4PreRollStartPushesOnceWithTheBook`, `TestR3F4PostRollWordingAndUnknownFallbackPush`.
+- **F5 symptom:** `mentorPlanOrphaned` wrote OrphanReads/OrphanLogged with no lock while `mentorPlanDeadForStopRead` read OrphanReads under mentorExitMu on the reconciler goroutine. **Fix rule:** a field one goroutine reads under a lock is written under the same lock. **Audit probe:** for every field read under a mutex, grep every write. **Pin:** `TestR3F5OrphanCountersAreWrittenUnderTheExitLock` (-race).

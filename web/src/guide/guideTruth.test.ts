@@ -295,7 +295,7 @@ describe('ADDON-CLOSE-ROUTING — Emergency Flat says what the AddOn does', () =
     // HOLDS (or has orders on), never only the front month.
     expect(addon).toContain('closeTarget.Flatten(closeInstruments.ToArray());')
     expect(addon).toContain(
-      'List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument);'
+      'List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument, out closeRefusal);'
     )
     expect(sectionText('buttons')).toContain(
       'a December position is closed on December, not March'
