@@ -383,3 +383,121 @@ func TestR3F3FallbackACKOnTheWireIsNotARollLatch(t *testing.T) {
 		t.Fatalf("F3: a date-rule-fallback ACK latched post_roll: %+v", h)
 	}
 }
+
+// ── AUDIT-FIX ROUND 3 — F4 (P3, alerts) ──────────────────────────────────────
+//
+// pre_roll started SILENTLY on Sun 12-13 00:00 CT: the gate refused every entry
+// from then until NT8 switches (Mon ~10:30 CT in September) and nothing told the
+// owner, who must be flat across the switch and restart after it. Now ONE P0 at
+// pre_roll start names the switch, says restart after it, and lists the open
+// positions and working orders per account as NT8 last reported them. The
+// post_roll push no longer claims "exits not affected"; unknown (sustained) and
+// fallback_window push too. Production callers: checkContractMismatch (the 60 s
+// monitorTick beat — TestMonitorTickRunsTheContractMismatchCheck).
+func TestR3F4PreRollStartPushesOnceWithTheBook(t *testing.T) {
+	rec, flush := installPush(t)
+	at, w := rollTrader(t, "roll-r3f4")
+	writeAck(t, w, "MNQ 12-26")
+	writeReport(t, w, ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 12-26", BarsContract: "MNQ 12-26",
+		NextContract: "MNQ 03-27", NextRollAtMs: nt8RollMar27.UnixMilli(), NextRollDate: "2026-12-14"})
+	w.srv.SetAccountsList([]ntwire.AccountInfo{{Name: "Sim101", IsSim: true}}, "Sim101")
+	w.srv.SeedPositionsForTest("Sim101", []ntwire.OpenPosition{{Symbol: "MNQ", Side: "short", Quantity: 3, AvgPrice: 26830.75}})
+	w.srv.OrderSnapshots().PutAt(ntwire.OrderSnapshotPayload{Account: "Sim101", Orders: []ntwire.NT8Order{
+		{Name: "ab0a0471-sl2", State: "Accepted", Type: "stop", StopPrice: 26851.00, Quantity: 1, Symbol: "MNQ"},
+		{Name: "ab0a0471-tp2", State: "Working", Type: "limit", LimitPrice: 26800.00, Quantity: 1, Symbol: "MNQ"},
+		{Name: "old-tp", State: "Filled", Type: "limit", LimitPrice: 26700.00, Quantity: 1, Symbol: "MNQ"},
+	}}, time.Now())
+	// The report must stay fresh across the simulated clock (the 30 s heartbeat).
+	beat := func(now time.Time) {
+		w.srv.NoteOrderContractForTest(ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 12-26", BarsContract: "MNQ 12-26",
+			NextContract: "MNQ 03-27", NextRollAtMs: nt8RollMar27.UnixMilli(), NextRollDate: "2026-12-14"}, "heartbeat", now)
+	}
+	sat := rollCT(t, "2026-12-12 23:59")
+	beat(sat)
+	at.checkContractMismatch(sat)
+	flush()
+	if n := countContaining(rec.all(), "New entries held"); n != 0 {
+		t.Fatalf("before the pre-roll window: no push, got %d", n)
+	}
+	sun := rollCT(t, "2026-12-13 00:00")
+	for _, d := range []time.Duration{0, time.Minute, 2 * time.Hour} {
+		beat(sun.Add(d))
+		at.checkContractMismatch(sun.Add(d))
+	}
+	at2, _ := pauseTrader(t)
+	at2.id, at2.store, at2.trader = "roll-r3f4-b", at.store, at.trader
+	at2.checkContractMismatch(sun.Add(3 * time.Hour))
+	flush()
+	msgs := rec.all()
+	if n := countContaining(msgs, "New entries held from now until NT8 switches to MNQ 03-27"); n != 1 {
+		t.Fatalf("F4: pre_roll must start with ONE owner push (box-level), got %d: %q", n, msgs)
+	}
+	var m string
+	for _, x := range msgs {
+		if strings.Contains(x, "New entries held from now") {
+			m = x
+		}
+	}
+	for _, want := range []string{"Mon", "10:30 CT", "restart the bot", "Sim101", "short 3", "ab0a0471-sl2", "ab0a0471-tp2"} {
+		if !strings.Contains(m, want) {
+			t.Fatalf("F4: the pre-roll push must name %q: %q", want, m)
+		}
+	}
+	if strings.Contains(m, "old-tp") {
+		t.Fatalf("a FILLED order is not working: %q", m)
+	}
+}
+
+func TestR3F4PostRollWordingAndUnknownFallbackPush(t *testing.T) {
+	rec, flush := installPush(t)
+	at, w := rollTrader(t, "roll-r3f4-c")
+	t0 := time.Now()
+	writeAck(t, w, "MNQ 12-26")
+	writeAck(t, w, "MNQ 03-27") // an in-process roll (an older-AddOn ACK source: fail-closed latch)
+	w.srv.NoteOrderContractForTest(ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27",
+		NextContract: "MNQ 06-27", NextRollAtMs: t0.Add(90 * 24 * time.Hour).UnixMilli()}, "heartbeat", t0)
+	at.checkContractMismatch(t0)
+	flush()
+	var pr string
+	for _, x := range rec.all() {
+		if strings.Contains(x, "Contract rolled") {
+			pr = x
+		}
+	}
+	if pr == "" || strings.Contains(pr, "not affected") {
+		t.Fatalf("F4: the post-roll push must not claim exits are 'not affected': %q", pr)
+	}
+	if !strings.Contains(pr, "held contract") || !strings.Contains(pr, "flat") {
+		t.Fatalf("F4: the post-roll push says exits/stops are handled on the HELD contract and to restart FLAT: %q", pr)
+	}
+
+	// unknown, sustained past the grace: ONE push.
+	at3, w3 := rollTrader(t, "roll-r3f4-d")
+	if err := ntwire.WriteFrame(w3.conn, ntwire.FrameHeartbeat, ntwire.HeartbeatPayload{BuildID: ntwire.MinAddonBuildContractRoll}); err != nil {
+		t.Fatal(err)
+	}
+	parityWaitFor(t, "far side proven", func() bool { return w3.srv.FarSideBuildID() == ntwire.MinAddonBuildContractRoll })
+	at3.checkContractMismatch(t0)
+	at3.checkContractMismatch(t0.Add(time.Minute))
+	flush()
+	if n := countContaining(rec.all(), "Contract unknown"); n != 0 {
+		t.Fatalf("unknown inside the grace (a boot before the first ACK): no push, got %d", n)
+	}
+	at3.checkContractMismatch(t0.Add(contractMismatchGrace + time.Second))
+	at3.checkContractMismatch(t0.Add(contractMismatchGrace + time.Minute))
+	flush()
+	if n := countContaining(rec.all(), "Contract unknown"); n != 1 {
+		t.Fatalf("F4: a sustained unknown must push ONCE, got %d: %q", n, rec.all())
+	}
+
+	// fallback_window (an older AddOn, inside the date window): ONE push.
+	at4, w4 := rollTrader(t, "roll-r3f4-e")
+	writeAckFrom(t, w4, "MNQ 12-26", false)
+	in := rollCT(t, "2026-12-11 09:00") // 12-18 expiry minus 8 = 12-10
+	at4.checkContractMismatch(in)
+	at4.checkContractMismatch(in.Add(time.Hour))
+	flush()
+	if n := countContaining(rec.all(), "date fallback"); n != 1 {
+		t.Fatalf("F4: fallback_window must push ONCE, got %d: %q", n, rec.all())
+	}
+}

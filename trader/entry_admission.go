@@ -352,8 +352,11 @@ func (at *AutoTrader) admitChain(in admitIntent, sym, act string, now time.Time)
 	// bars and the orders both name the new contract, and at ANY time while they
 	// name different contracts or the AddOn's report is missing/stale (fail
 	// closed). Exits, stops and closes never ask it — the AddOn resolves them from
-	// the contract the account holds. Automatic resumption: once NT8 has switched
-	// and the bars followed, NT8's next rollover is the following quarter.
+	// the contract the account holds. NO automatic resumption after a roll this
+	// process saw (post_roll, review P1 2026-12-08): entries stay held until a
+	// restart re-seeds the ring and the mentor state on the new contract; a process
+	// whose first ACK already names the new contract opens normally (audit-fix R3
+	// F4 — this comment used to say the gate reopened by itself).
 	if reason, blocked := at.entryBlockedByPreRoll(now); blocked {
 		return at.admitRefuse(in, "contract_preroll", "contract_preroll: "+reason, func() {
 			at.logWarnf("📜 contract roll: %s %s REFUSED — %s. Exits, stops and closes act on the contract the account holds.", sym, act, reason)

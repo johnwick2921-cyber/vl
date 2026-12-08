@@ -48,7 +48,7 @@ func TestR3F7PartialLegReceiptKeepsTheLegOpen(t *testing.T) {
 	b.positions("short", 3, p1bBoxEntry)
 	b.registerSplit(p1bBoxSig, "short", "BOX", 3, 2, p1bBoxEntry, p1bBoxStop, p1bBoxTgt, p1bBoxTgt)
 	p := b.at.mentorLivePos[p1bBoxSig]
-	b.receipt(p1bBoxSig, "short", "tp", 1, 1, p1bBoxTgt, time.Now()) // leg 1: 1 of 2
+	b.receipt(p1bBoxSig, "short", "tp", 1, 1, p1bBoxTgt, time.Now())  // leg 1: 1 of 2
 	b.receipt(p1bBoxSig, "short", "sl", 2, 1, p1bBoxStop, time.Now()) // the runner: 1 of 1
 	if b.at.mentorPlanFinished(p) {
 		t.Fatal("F7: leg 1 is half filled (1 of 2) — the plan must not finish on the runner's receipt")

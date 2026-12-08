@@ -80,7 +80,8 @@ func TestAddonEntryAsksTheContractRefusalBeforeSubmit(t *testing.T) {
 func TestAddonProtectiveStopGoesOnTheHeldContract(t *testing.T) {
 	body := csHandlerBody(t, "private void HandlePlaceProtectiveStop(Dictionary<string, object> p)", "\n        private void ")
 	inOrder(t, "HandlePlaceProtectiveStop", body,
-		`foreach (var pos in HeldPositions(ba, root))`,
+		`var heldPos = HeldPositions(ba, root);`, // audit-fix R3 F6: a failed read is null, handed to the rule
+		`foreach (var pos in heldPos ?? new List<Position>())`,
 		`string target = VLContractRoll.ProtectiveStopContract(heldRows, side == "LONG", qty, front, out why);`,
 		`if (string.IsNullOrEmpty(target))`,
 		`SendAck("place_protective_stop_error");`,
@@ -98,7 +99,7 @@ func TestAddonProtectiveStopGoesOnTheHeldContract(t *testing.T) {
 func TestAddonCloseActsOnTheHeldContracts(t *testing.T) {
 	body := closeHandlerBody(t)
 	inOrder(t, "HandleClosePosition", body,
-		`List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument);`,
+		`List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument, out closeRefusal);`, // audit-fix R3 F6
 		`if (closeInstruments.Count == 0)`,
 		`Instrument limitInstrument = closeInstruments.Count == 1 ? closeInstruments[0] : null;`,
 		`instrument = closeInstruments[0];`,
@@ -109,8 +110,8 @@ func TestAddonCloseActsOnTheHeldContracts(t *testing.T) {
 	if !regexp.MustCompile(`(?s)var limitOrder = closeTarget\.CreateOrder\(\s*instrument,`).MatchString(body) {
 		t.Fatal("the limit exit must be built on `instrument` (= the single held contract)")
 	}
-	fn := csHandlerBody(t, "private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth)", "\n        private ")
-	if !strings.Contains(fn, "VLContractRoll.CloseContracts(held, working, front)") {
-		t.Fatal("CloseInstruments must ask VLContractRoll.CloseContracts(held, working, front)")
+	fn := csHandlerBody(t, "private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth, out string refusal)", "\n        private ")
+	if !strings.Contains(fn, "VLContractRoll.CloseContractsOrRefuse(held, working, front, out refusal)") {
+		t.Fatal("CloseInstruments must ask VLContractRoll.CloseContractsOrRefuse(held, working, front, out refusal) (audit-fix R3 F6)")
 	}
 }

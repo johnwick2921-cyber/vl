@@ -38,7 +38,10 @@ import (
 //
 // Exits, stops, closes and protection never consult it: the AddOn resolves them
 // from the contract the account HOLDS (VLContractRoll.cs), so a December position
-// is closed and protected on December after the switch.
+// is closed and protected on December after the switch (a failed positions read
+// refuses the close/stop and Go retries — audit-fix R3 F6). The owner is told at
+// pre_roll START, on a sustained unknown, on fallback_window, on post_roll and on
+// an overdue switch (audit-fix R3 F4).
 //
 // WHY 24 h (preRollLead). (1) NT8's switch instant is not knowable from the date:
 // the table date is a calendar day compared with the NT8 PC's clock, and the
@@ -130,10 +133,10 @@ func preRollVerdictAt(f preRollFacts) preRollVerdict {
 		return preRollVerdict{true, "unknown", fmt.Sprintf("the AddOn's order-contract report is %s old (> %s) — entries wait for a fresh one", age.Round(time.Second), orderFactMaxAge)}
 	}
 	if !sameContract(f.Order.FrontMonth, f.BarsContract) {
-		return preRollVerdict{true, "mismatch", fmt.Sprintf("orders resolve to %s (NT8's front month) but the bars are on %s — entries resume when both name the same contract", f.Order.FrontMonth, f.BarsContract)}
+		return preRollVerdict{true, "mismatch", fmt.Sprintf("orders resolve to %s (NT8's front month) but the bars are on %s — entries resume when both name the same contract (after a roll this process saw: only after a restart — post_roll)", f.Order.FrontMonth, f.BarsContract)}
 	}
 	if f.Order.BarsContract != "" && !sameContract(f.Order.BarsContract, f.BarsContract) {
-		return preRollVerdict{true, "mismatch", fmt.Sprintf("the AddOn's bars are on %s but the bot's bars are on %s — entries resume when both name the same contract", f.Order.BarsContract, f.BarsContract)}
+		return preRollVerdict{true, "mismatch", fmt.Sprintf("the AddOn's bars are on %s but the bot's bars are on %s — entries resume when both name the same contract (after a roll this process saw: only after a restart — post_roll)", f.Order.BarsContract, f.BarsContract)}
 	}
 	if f.Order.NextContract == "" || f.Order.NextRollAt.IsZero() {
 		return rollFallbackVerdict(f, "NT8 named no next rollover")
@@ -189,6 +192,19 @@ var contractFactsFn = func(at *AutoTrader) (preRollFacts, bool) {
 		f.RolledFrom, f.RolledAt, f.RollSource = bars.Previous, bars.RolledAt, bars.RollSource
 	}
 	return f, true
+}
+
+// contractRollBookFn (audit-fix R3 F4) is the open positions + working orders
+// per account the roll pushes list (TCPTrader.RollBookSummary). A var so the
+// monitor pins can drive the push without a socket.
+var contractRollBookFn = func(at *AutoTrader) string {
+	if at == nil {
+		return "n/a"
+	}
+	if nt, ok := at.trader.(*ntTrader.TCPTrader); ok {
+		return nt.RollBookSummary()
+	}
+	return "n/a (not on the NT8 wire)"
 }
 
 // entryBlockedByPreRoll is the admission predicate (entry_admission.go).
@@ -285,13 +301,26 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 	switch v.State {
 	case "post_roll":
 		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
+		// AUDIT-FIX R3 F4: the old text said "exits, stops and closes are not
+		// affected" — they ARE on a different contract now. What is true: the
+		// AddOn closes and protects the contract the account HOLDS.
 		at.emitAlert("P0", alertKindContractMismatch, "post_roll|"+f.Symbol+"|"+f.RolledFrom+"|"+f.BarsContract,
 			"Contract rolled — new entries held until the bot is restarted",
-			fmt.Sprintf("%s: %s. Exits, stops and closes are not affected. Restart the bot (flat, no working orders) to resume entries on %s.",
-				f.Symbol, v.Reason, nonEmptyStr(f.BarsContract, "the new contract")))
+			fmt.Sprintf("%s: %s. A position still open on %s keeps being exited and protected on the held contract (the AddOn closes and protects the contract the account holds, never the new front month) — check it in NT8. Restart the bot flat (no position, no working orders) to resume entries on %s. Open positions/working orders now: %s.",
+				f.Symbol, v.Reason, nonEmptyStr(f.RolledFrom, "the old contract"), nonEmptyStr(f.BarsContract, "the new contract"), contractRollBookFn(at)))
 		return
 	case "pre_roll":
 		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
+		// AUDIT-FIX R3 F4: pre_roll START is news — it used to begin silently
+		// (Sun 12-13 00:00 CT) and hold every entry until NT8 switches. ONE P0,
+		// box-level, per (symbol, front, next, NT8's date).
+		if f.HaveOrder && f.Order.NextContract != "" && !f.Order.NextRollAt.IsZero() {
+			rollCT := f.Order.NextRollAt.In(kernel.CTLocation())
+			at.emitAlert("P0", alertKindContractMismatch, "pre_roll_start|"+f.Symbol+"|"+f.Order.FrontMonth+"|"+f.Order.NextContract+"|"+f.Order.NextRollAt.UTC().Format(time.RFC3339),
+				"Contract roll window — new entries held until NT8 switches to "+f.Order.NextContract,
+				fmt.Sprintf("%s: New entries held from now until NT8 switches to %s (NT8's rollover date %s %s; in September the switch came ~10:30 CT on that day, so expect %s ~10:30 CT); then restart the bot. Be flat with no working orders across the switch. Open positions/working orders now: %s.",
+					f.Symbol, f.Order.NextContract, rollCT.Format("Mon"), nonEmptyStr(f.Order.NextRollDate, rollCT.Format("2006-01-02")), rollCT.Format("Mon"), contractRollBookFn(at)))
+		}
 		if f.HaveOrder && !f.Order.NextRollAt.IsZero() && now.Sub(f.Order.NextRollAt) >= preRollOverdue {
 			at.emitAlert("P0", alertKindContractMismatch, "pre_roll_overdue|"+f.Symbol+"|"+f.Order.FrontMonth+"|"+f.Order.NextContract+"|"+f.Order.NextRollAt.UTC().Format(time.RFC3339),
 				"Contract roll overdue — NT8 has not switched, new entries held",
@@ -299,6 +328,30 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 					f.Symbol, f.Order.NextContract, nonEmptyStr(f.Order.NextRollDate, f.Order.NextRollAt.In(kernel.CTLocation()).Format("2006-01-02")),
 					now.Sub(f.Order.NextRollAt).Round(time.Minute), f.Order.FrontMonth))
 		}
+		return
+	case "fallback_window":
+		// AUDIT-FIX R3 F4: the date fallback holds entries too — say so ONCE.
+		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
+		at.emitAlert("P0", alertKindContractMismatch, "fallback_window|"+f.Symbol+"|"+f.BarsContract,
+			"Contract roll (date fallback) — new entries held",
+			fmt.Sprintf("%s: %s. Open positions/working orders now: %s.", f.Symbol, v.Reason, contractRollBookFn(at)))
+		return
+	case "unknown":
+		// AUDIT-FIX R3 F4: unknown holds entries (fail closed). A boot passes
+		// through it until the first ACK/report, so only an unknown that
+		// outlives the grace is news — ONCE per episode.
+		key := "unknown|" + f.Symbol
+		if key != at.contractMismatchKey {
+			at.contractMismatchKey, at.contractMismatchSince = key, now
+			return
+		}
+		if now.Sub(at.contractMismatchSince) < contractMismatchGrace {
+			return
+		}
+		at.emitAlert("P0", alertKindContractMismatch, key+"|"+at.contractMismatchSince.UTC().Format(time.RFC3339),
+			"Contract unknown — new entries held",
+			fmt.Sprintf("%s: %s. New entries are refused until the AddOn names both contracts. Since %s. Open positions/working orders now: %s.",
+				f.Symbol, v.Reason, at.contractMismatchSince.In(kernel.CTLocation()).Format("01-02")+" "+kernel.ClockCTSeconds(at.contractMismatchSince), contractRollBookFn(at)))
 		return
 	case "mismatch":
 	default:
