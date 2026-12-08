@@ -20,7 +20,7 @@ import (
 func TestP2CReviewOneBarAheadClockNeverExpiresTheNextCandlesArm(t *testing.T) {
 	r := newExpiryRig(t, "p2c-onebar")
 	closeN := r.now.Add(2 * time.Minute).UnixMilli() // a 1m close instant
-	expiry := closeN + 59_999                         // the arm rests ONE candle: until the next close
+	expiry := closeN + 59_999                        // the arm rests ONE candle: until the next close
 	r.setExpiry(t, expiry)
 	wall := time.UnixMilli(closeN).Add(20 * time.Millisecond) // production timing
 	r.setClock(wall)
