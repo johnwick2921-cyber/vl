@@ -558,18 +558,26 @@ func (at *AutoTrader) mentorPlanOrphaned(p *mentorLivePos, own mentorOwnOrders) 
 	if p == nil {
 		return false
 	}
+	// AUDIT-FIX R3 F5: OrphanReads/OrphanLogged are read by the protection
+	// reconciler's stop read (mentorPlanDeadForStopRead) under mentorExitMu on
+	// its own goroutine — they are written under the same lock here.
+	at.mentorExitMu.Lock()
 	if !own.known || own.any() {
 		p.OrphanReads = 0
+		at.mentorExitMu.Unlock()
 		return false
 	}
 	p.OrphanReads++
+	reads := p.OrphanReads
+	firstLog := !p.OrphanLogged
+	p.OrphanLogged = true
+	at.mentorExitMu.Unlock()
 	at.mentorCount("exit_drive_plan_no_own_orders")
-	if !p.OrphanLogged {
-		p.OrphanLogged = true
+	if firstLog {
 		at.logWarnf("🧑‍🏫 mentor exit plan %s (%s %s, %d contracts) has NO own orders at NT8 (fresh book) — it acts on nothing; the open %s side belongs to another position [P1-B]",
 			p.Legs[0].SignalID, p.Pos.Origin, p.Pos.Side, p.Pos.Contracts, p.Pos.Side)
 	}
-	if p.OrphanReads >= 2 {
+	if reads >= 2 {
 		at.mentorUnregisterLivePos(p.Legs[0].SignalID)
 		at.mentorCount("exit_drive_plan_orphan_dropped")
 		at.logInfof("🧑‍🏫 mentor exit plan %s (%s %s) dropped — no own orders at NT8 on two fresh books [P1-B]",
