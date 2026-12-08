@@ -83,6 +83,11 @@ type preRollFacts struct {
 	// TO (ntwire.ContractFact.RollSource). Since R4 G1 it only words the
 	// post_roll reason — every in-process roll latches, whatever its source.
 	RollSource string
+	// EpisodeStart / EndEpisodes (audit-fix R4 G6): the box-level episode
+	// registry on the trader's TCP server (nil for fixture facts: the trader's
+	// own first-seen beat is used, as before).
+	EpisodeStart func(key string, now time.Time) (time.Time, bool)
+	EndEpisodes  func(prefix string)
 }
 
 // preRollVerdict is the gate's answer. State is one word for /api/health and
@@ -196,7 +201,8 @@ var contractFactsFn = func(at *AutoTrader) (preRollFacts, bool) {
 	}
 	sym := strings.ToUpper(at.futuresSymbol())
 	bars, haveBars, order, haveOrder, build := nt.ContractFacts(sym)
-	f := preRollFacts{Symbol: sym, HaveOrder: haveOrder, Order: order, FarSideBuild: build}
+	f := preRollFacts{Symbol: sym, HaveOrder: haveOrder, Order: order, FarSideBuild: build,
+		EpisodeStart: nt.ContractEpisodeStart, EndEpisodes: nt.EndContractEpisodes}
 	if haveBars {
 		f.BarsContract = bars.Contract
 		f.RolledFrom, f.RolledAt, f.RollSource = bars.Previous, bars.RolledAt, bars.RollSource
@@ -308,6 +314,9 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 	}
 	f.Now = now
 	v := preRollVerdictAt(f)
+	if v.State != "unknown" && f.EndEpisodes != nil {
+		f.EndEpisodes("unknown|" + f.Symbol + "|") // the box left unknown: a later one is a new episode
+	}
 	switch v.State {
 	case "post_roll":
 		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
@@ -350,7 +359,19 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 		// AUDIT-FIX R3 F4: unknown holds entries (fail closed). A boot passes
 		// through it until the first ACK/report, so only an unknown that
 		// outlives the grace is news — ONCE per episode.
-		key := "unknown|" + f.Symbol
+		// AUDIT-FIX R4 G6: box-level facts + ONE episode start shared at the
+		// server — N traders on one box push ONCE per episode (the push key was
+		// built from each trader's own first-seen beat: N pushes).
+		front := ""
+		if f.HaveOrder {
+			front = f.Order.FrontMonth
+		}
+		key := "unknown|" + f.Symbol + "|" + f.BarsContract + "|" + front
+		if f.EpisodeStart != nil {
+			if start, ok := f.EpisodeStart(key, now); ok {
+				at.contractMismatchKey, at.contractMismatchSince = key, start
+			}
+		}
 		if key != at.contractMismatchKey {
 			at.contractMismatchKey, at.contractMismatchSince = key, now
 			return

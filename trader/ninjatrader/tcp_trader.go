@@ -2603,3 +2603,20 @@ func (t *TCPTrader) ContractFacts(symbol string) (bars ntwire.ContractFact, have
 	farSideBuild = t.server.FarSideBuildID()
 	return
 }
+
+// ContractEpisodeStart / EndContractEpisodes (audit-fix R4 G6): the box-level
+// episode start of a held-entries contract state, shared by every trader on
+// this server (ok=false off the wire).
+func (t *TCPTrader) ContractEpisodeStart(key string, now time.Time) (time.Time, bool) {
+	if t == nil || t.server == nil {
+		return time.Time{}, false
+	}
+	return t.server.ContractEpisodeStart(key, now), true
+}
+
+func (t *TCPTrader) EndContractEpisodes(prefix string) {
+	if t == nil || t.server == nil {
+		return
+	}
+	t.server.EndContractEpisodes(prefix)
+}

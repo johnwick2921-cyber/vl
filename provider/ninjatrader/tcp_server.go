@@ -256,6 +256,10 @@ type TCPServer struct {
 	// subscribed ACK and every heartbeat. Guarded by rollMu.
 	orderFacts map[string]OrderContractFact
 	subStates  map[string]SymbolSubState
+	// contractEps (audit-fix R4 G6): box-level episode starts of held-entries
+	// contract states, shared by every trader on this server.
+	contractEpMu sync.Mutex
+	contractEps  map[string]time.Time
 
 	// HISTORY IMPORT (wave 101) — request-id-keyed streams for the
 	// bars_history_data / bars_history_error frames. Nothing here feeds the

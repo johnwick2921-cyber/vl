@@ -332,3 +332,45 @@ func (s *TCPServer) DrainBarIngestForTest() int {
 		}
 	}
 }
+
+// ── audit-fix R4 G6 — box-level episode starts ───────────────────────────────
+//
+// A held-entries contract state (today: "unknown") is a fact about the box's
+// NT8 contract, not about a trader. Its owner push must be keyed by box-level
+// facts and ONE episode start: the first trader to see the state starts the
+// episode here, every trader on this server reads the same start, and the push
+// key (kind|event) then dedups N traders to one push. R3 F4 keyed it by each
+// trader's own first-seen beat — N traders, N pushes.
+
+// ContractEpisodeStart returns the episode start recorded for key, recording
+// now if none is.
+func (s *TCPServer) ContractEpisodeStart(key string, now time.Time) time.Time {
+	if s == nil {
+		return now
+	}
+	s.contractEpMu.Lock()
+	defer s.contractEpMu.Unlock()
+	if s.contractEps == nil {
+		s.contractEps = make(map[string]time.Time)
+	}
+	if t, ok := s.contractEps[key]; ok {
+		return t
+	}
+	s.contractEps[key] = now
+	return now
+}
+
+// EndContractEpisodes ends every episode whose key starts with prefix (the
+// state left: the next one is a new episode with its own start).
+func (s *TCPServer) EndContractEpisodes(prefix string) {
+	if s == nil {
+		return
+	}
+	s.contractEpMu.Lock()
+	defer s.contractEpMu.Unlock()
+	for k := range s.contractEps {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.contractEps, k)
+		}
+	}
+}

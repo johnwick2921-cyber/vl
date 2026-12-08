@@ -5,6 +5,7 @@ import (
 	"time"
 
 	ntwire "vl/provider/ninjatrader"
+	ntTrader "vl/trader/ninjatrader"
 )
 
 // ── AUDIT-FIX ROUND 4 — G1 (P2): EVERY IN-PROCESS CONTRACT CHANGE LATCHES ─────
@@ -79,4 +80,62 @@ func TestR4G1FallbackACKThenNT8SwitchOnTheWireHoldsUntilRestart(t *testing.T) {
 	if why, blocked := at.entryBlockedByPreRoll(time.Now()); !blocked {
 		t.Fatalf("G1: the admission predicate must refuse (post_roll), got open %q", why)
 	}
+}
+
+// ── AUDIT-FIX ROUND 4 — G6 (P3): ONE PUSH PER BOX-LEVEL UNKNOWN EPISODE ───────
+//
+// R3 F4's "Contract unknown" push key carried each trader's OWN
+// contractMismatchSince, so N traders on one box — first seeing the same
+// unknown at different beats — pushed N times for one episode. The key is now
+// box-level facts (unknown|symbol|bars|front) plus ONE episode start shared at
+// the server (the first trader to see it starts it; every trader reads it).
+// RED before G6: 2 pushes.
+func TestR4G6TwoTradersOneSustainedUnknownPushOnce(t *testing.T) {
+	rec, flush := installPush(t)
+	a, w := rollTrader(t, "roll-r4g6-a")
+	if err := ntwire.WriteFrame(w.conn, ntwire.FrameHeartbeat, ntwire.HeartbeatPayload{BuildID: ntwire.MinAddonBuildContractRoll}); err != nil {
+		t.Fatal(err)
+	}
+	parityWaitFor(t, "far side proven", func() bool { return w.srv.FarSideBuildID() == ntwire.MinAddonBuildContractRoll })
+	b, _ := pauseTrader(t)
+	b.id, b.store, b.trader = "roll-r4g6-b", a.store, ntTraderOnSameServer(t, w)
+	t0 := time.Now()
+	a.checkContractMismatch(t0)
+	b.checkContractMismatch(t0.Add(45 * time.Second)) // the second trader first sees it a beat later
+	a.checkContractMismatch(t0.Add(time.Minute))
+	b.checkContractMismatch(t0.Add(time.Minute + 45*time.Second))
+	flush()
+	if n := countContaining(rec.all(), "Contract unknown"); n != 0 {
+		t.Fatalf("inside the grace: no push, got %d", n)
+	}
+	for _, d := range []time.Duration{contractMismatchGrace + time.Second, contractMismatchGrace + 50*time.Second, contractMismatchGrace + 2*time.Minute} {
+		a.checkContractMismatch(t0.Add(d))
+		b.checkContractMismatch(t0.Add(d + 45*time.Second))
+	}
+	flush()
+	if n := countContaining(rec.all(), "Contract unknown"); n != 1 {
+		t.Fatalf("G6: two traders, ONE sustained unknown on the box — exactly one owner push, got %d: %q", n, rec.all())
+	}
+	// The episode ends when the gate leaves unknown; a NEW unknown later is a new episode (one more push).
+	writeAck(t, w, "MNQ 12-26")
+	writeReport(t, w, ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 12-26", BarsContract: "MNQ 12-26"})
+	now := time.Now()
+	a.checkContractMismatch(now)
+	b.checkContractMismatch(now)
+	late := now.Add(10 * time.Minute) // the report is now stale: unknown again
+	for _, d := range []time.Duration{0, time.Minute, contractMismatchGrace + time.Second, contractMismatchGrace + time.Minute} {
+		a.checkContractMismatch(late.Add(d))
+		b.checkContractMismatch(late.Add(d + 20*time.Second))
+	}
+	flush()
+	if n := countContaining(rec.all(), "Contract unknown"); n != 2 {
+		t.Fatalf("G6: a second, separate unknown episode pushes once more (2 total), got %d: %q", n, rec.all())
+	}
+}
+
+// ntTraderOnSameServer: a second trader's own TCPTrader on the box's one server
+// (production: one NewTCPTrader per trader, one shared TCPServer).
+func ntTraderOnSameServer(t *testing.T, w *parityWire) *ntTrader.TCPTrader {
+	t.Helper()
+	return ntTrader.NewTCPTrader(w.srv, "MNQ")
 }
