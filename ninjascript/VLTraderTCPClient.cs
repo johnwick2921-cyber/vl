@@ -110,7 +110,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   not ordered after Connected (15:09 run: 1.3 s before). The gate retry
         //   probes first and takes the queue in one lock. Count-form BarsRequest
         //   kept (from/to evaluated: not the same bars to Go).
-        private const string  VL_BUILD_ID             = "2026-12-05-b";
+        // 2026-12-07-a (fix/contract-roll-1207, live audit P1-A): CONTRACT ROLL —
+        //   an ENTRY is placed only when the frame's `contract` (the bot's bars
+        //   contract), NT8's front month and this AddOn's bars subscription agree
+        //   (VLContractRoll.EntryRefusal); closes and protective stops act on the
+        //   contract the account HOLDS (a December position is closed/protected on
+        //   December after NT8 rolls to March); every rebuild sends the subscribed
+        //   ACK, and the watchdog rebuilds when NT8's front month moves; the ACK and
+        //   the heartbeat report front month, bars contract and NT8's next rollover
+        //   (MasterInstrument.RolloverCollection) for Go's pre-roll gate.
+        private const string  VL_BUILD_ID             = "2026-12-07-a";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or
@@ -1553,6 +1562,42 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return;
             }
 
+            // CONTRACT ROLL (AddOn 2026-12-07-a) — an ENTRY is placed only when the
+            // contract the frame names (the bars contract the Go bot trades; absent
+            // from an older Go), NT8's front month and this AddOn's own bars
+            // subscription all agree. Across NT8's rollover the front month moves
+            // first and the bars follow on the rebuild: an entry in that window would
+            // land on March while every price the bot read was December. REFUSED,
+            // never re-pointed. Exits never come through here.
+            {
+                string frameContract = GetString(p, "contract") ?? "";
+                string frontMonth = VLInstrumentLookup.ContractName(instrument);
+                string barsContract = barsManager != null ? barsManager.SubscribedContract(symbol) : "";
+                string rollRefusal = VLContractRoll.EntryRefusal(frameContract, frontMonth, barsContract);
+                if (rollRefusal != null)
+                {
+                    LogWarn("VLTraderTCPClient: REFUSING entry " + signalId + " — " + rollRefusal
+                            + " (frame=" + (frameContract.Length > 0 ? frameContract : "<none>")
+                            + " front=" + frontMonth + " bars=" + (barsContract.Length > 0 ? barsContract : "<none>") + ")");
+                    SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                    return;
+                }
+                if (frameContract.Length > 0)
+                {
+                    // The order is built on the contract the frame NAMES (proven equal
+                    // to the front month above), resolved by that exact name.
+                    var named = VLInstrumentLookup.ResolveNamed(frameContract, LogWarn);
+                    if (named == null || !VLContractRoll.Same(VLInstrumentLookup.ContractName(named), frameContract))
+                    {
+                        LogWarn("VLTraderTCPClient: REFUSING entry " + signalId + " — the named contract '" + frameContract
+                                + "' did not resolve to itself in NT8 (" + (named != null ? VLInstrumentLookup.ContractName(named) : "<null>") + ")");
+                        SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                        return;
+                    }
+                    instrument = named;
+                }
+            }
+
             // PHASE 3 (per-order ROUTING) — submit to the RESOLVED account when the frame
             // named one (already guarded above), else the active account (back-compat —
             // every order today, since Go sends no account field until Phase 5). FINAL
@@ -1935,6 +1980,90 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // CONTRACT ROLL (2026-12-07-a) — the root of a Go-side symbol when NT8 could not
+        // resolve an instrument ("MNQ", "MNQ.c.0" -> "MNQ").
+        private static string RootOf(string symbol)
+        {
+            if (string.IsNullOrEmpty(symbol)) return "";
+            string r = symbol.Trim();
+            int sp = r.IndexOf(' ');
+            if (sp > 0) r = r.Substring(0, sp);
+            int c = r.IndexOf(".c.", StringComparison.OrdinalIgnoreCase);
+            if (c > 0) r = r.Substring(0, c);
+            return r.ToUpperInvariant();
+        }
+
+        // CONTRACT ROLL (2026-12-07-a) — the non-flat positions an account holds on a
+        // root, every contract month (a December position after NT8 rolled to March
+        // is one of them). Read failures return what was read (logged).
+        private List<Position> HeldPositions(Account acct, string root)
+        {
+            var outList = new List<Position>();
+            if (acct == null || string.IsNullOrEmpty(root)) return outList;
+            try
+            {
+                lock (acct.Positions)
+                {
+                    foreach (Position pos in acct.Positions)
+                    {
+                        if (pos == null || pos.Instrument == null || pos.Instrument.MasterInstrument == null) continue;
+                        if (!string.Equals(pos.Instrument.MasterInstrument.Name, root, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (pos.MarketPosition == MarketPosition.Flat || pos.Quantity == 0) continue;
+                        outList.Add(pos);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: held-position read on account " + acct.Name + " failed: " + ex.Message);
+            }
+            return outList;
+        }
+
+        // CONTRACT ROLL (2026-12-07-a) — the instruments a close acts on, decided by
+        // VLContractRoll.CloseContracts: held contracts, then contracts with working
+        // orders, else the front month (may be null).
+        private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth)
+        {
+            var byName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
+            var held = new List<string>();
+            foreach (var pos in HeldPositions(acct, root))
+            {
+                string n = VLInstrumentLookup.ContractName(pos.Instrument);
+                held.Add(n);
+                if (!byName.ContainsKey(n)) byName[n] = pos.Instrument;
+            }
+            var working = new List<string>();
+            try
+            {
+                lock (acct.Orders)
+                {
+                    foreach (Order o in acct.Orders)
+                    {
+                        if (o == null || o.Instrument == null || o.Instrument.MasterInstrument == null) continue;
+                        if (IsTerminalOrderState(o.OrderState)) continue;
+                        if (!string.Equals(o.Instrument.MasterInstrument.Name, root, StringComparison.OrdinalIgnoreCase)) continue;
+                        string n = VLInstrumentLookup.ContractName(o.Instrument);
+                        working.Add(n);
+                        if (!byName.ContainsKey(n)) byName[n] = o.Instrument;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: working-order read on account " + acct.Name + " failed: " + ex.Message);
+            }
+            string front = frontMonth != null ? VLInstrumentLookup.ContractName(frontMonth) : "";
+            if (frontMonth != null && !byName.ContainsKey(front)) byName[front] = frontMonth;
+            var outList = new List<Instrument>();
+            foreach (var n in VLContractRoll.CloseContracts(held, working, front))
+            {
+                Instrument ins;
+                if (byName.TryGetValue(n, out ins) && ins != null) outList.Add(ins);
+            }
+            return outList;
+        }
+
         // RefuseClose — every close this AddOn will not act on is LOUD on both sides: a
         // WARN here and a position_close_rejected frame to Go (close_sync.go logs
         // "🚨 NT close REJECTED … STILL OPEN"). The frame carries the account the close
@@ -1962,15 +2091,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 string contract = VLContractResolver.ResolveFrontMonthContract(symbol);
                 string how;
+                // CONTRACT ROLL (2026-12-07-a): the front month is only the FALLBACK
+                // for a close — what the account actually holds decides (below). A
+                // front month NT8 cannot resolve no longer refuses a close by itself.
                 var instrument = VLInstrumentLookup.Resolve(symbol, LogWarn, out how);
-                if (instrument == null)
-                {
-                    RefuseClose(closeSignalId, root, sideStr, namedAccount,
-                                "instrument not found " + symbol + " (" + contract + ", " + how + ")");
-                    return;
-                }
                 // The SAME normalized root the entry-fill populate uses (MasterInstrument.Name).
-                try { root = instrument.MasterInstrument.Name; } catch { }
+                if (instrument != null) { try { root = instrument.MasterInstrument.Name; } catch { } }
+                else root = RootOf(symbol);
 
                 Account closeTarget = null;
                 string source;
@@ -2028,6 +2155,30 @@ namespace NinjaTrader.NinjaScript.AddOns
                     return;
                 }
 
+                // CONTRACT ROLL (2026-12-07-a) — EXITS RESOLVE FROM WHAT THE ACCOUNT
+                // HOLDS. Every contract of this root the account holds a position on,
+                // then every one it has working orders on; the front month only when
+                // it holds and works nothing. A December position is closed on
+                // December after NT8 has rolled to March (it used to flatten March).
+                List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument);
+                if (closeInstruments.Count == 0)
+                {
+                    RefuseClose(closeSignalId, root, sideStr, closeTarget.Name,
+                                "nothing of " + root + " is held or working on account '" + closeTarget.Name
+                                + "' and the front month did not resolve (" + contract + ", " + how + ")");
+                    return;
+                }
+                string closeNames = string.Join(",", closeInstruments.ConvertAll(i => VLInstrumentLookup.ContractName(i)).ToArray());
+                if (instrument == null || closeInstruments.Count != 1
+                    || !VLContractRoll.Same(VLInstrumentLookup.ContractName(closeInstruments[0]), VLInstrumentLookup.ContractName(instrument)))
+                {
+                    LogInfo("VLTraderTCPClient: close_position " + root + " acts on the HELD contract(s) " + closeNames
+                            + " (front month " + (instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<unresolved>") + ")");
+                }
+                // A limit exit needs ONE contract; two held months take the market flatten.
+                Instrument limitInstrument = closeInstruments.Count == 1 ? closeInstruments[0] : null;
+                instrument = closeInstruments[0];
+
                 int askedQty = GetInt(p, "quantity");
                 MarketPosition heldMp;
                 int heldQty;
@@ -2052,7 +2203,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // market flatten below instead — a limit is never sized from a guess and
                 // never opens or adds to a position.
                 double limitPrice = GetDouble(p, "limit_price");
-                if (limitPrice > 0)
+                if (limitPrice > 0 && limitInstrument == null)
+                {
+                    LogWarn("VLTraderTCPClient: limit exit NOT placed on account=" + closeTarget.Name + " " + root
+                            + " — the account holds more than one contract (" + closeNames + "); market flatten of every held contract instead");
+                }
+                if (limitPrice > 0 && limitInstrument != null)
                 {
                     bool wantLong = string.Equals(sideStr, "long", StringComparison.OrdinalIgnoreCase);
                     bool sideMatches = heldKnown && heldQty > 0
@@ -2094,12 +2250,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // the account (bracket legs and resting entries). KNOWN LIMIT: `quantity`
                 // is not honoured here — no Go path sends a smaller market close while
                 // expecting the rest to stay open (see vltrader_tcp_PROTOCOL.md §1b).
-                closeTarget.Flatten(new[] { instrument });
+                closeTarget.Flatten(closeInstruments.ToArray());
                 // Flatten is async fire-and-forget: the actual fill (or a REJECT, e.g. "no
                 // market data" with the feed down) arrives later in OnOrderUpdate. This log
                 // means SUBMITTED, not closed — the close is confirmed only by the
                 // position_close fill frame (or reported failed by position_close_rejected).
-                LogInfo("VLTraderTCPClient: flatten submitted " + symbol + " (" + contract
+                LogInfo("VLTraderTCPClient: flatten submitted " + symbol + " (" + closeNames
                         + ") on account=" + closeTarget.Name + " — awaiting NT8 fill/reject (not yet closed)");
             }
             catch (Exception ex)
@@ -3144,6 +3300,44 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string contract = VLContractResolver.ResolveFrontMonthContract(symbol);
                 string how;
                 var instrument = VLInstrumentLookup.Resolve(symbol, LogWarn, out how);
+                // CONTRACT ROLL (2026-12-07-a) — A PROTECTIVE STOP GOES ON THE CONTRACT
+                // THE ACCOUNT HOLDS. After NT8 rolls, the front month is March while the
+                // naked position is December: a stop on March would protect nothing and
+                // could fill at once ~250-290 points away. VLContractRoll decides: the
+                // held contract on the position's side (exact qty, else the older month);
+                // nothing held at all -> the front month (as before).
+                {
+                    string root = instrument != null && instrument.MasterInstrument != null ? instrument.MasterInstrument.Name : RootOf(symbol);
+                    var heldRows = new List<VLHeldContract>();
+                    var heldByName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pos in HeldPositions(ba, root))
+                    {
+                        string n = VLInstrumentLookup.ContractName(pos.Instrument);
+                        DateTime exp = DateTime.MinValue;
+                        try { exp = pos.Instrument.Expiry; } catch { }
+                        heldRows.Add(new VLHeldContract(n, pos.MarketPosition == MarketPosition.Long, Math.Abs(pos.Quantity), exp));
+                        if (!heldByName.ContainsKey(n)) heldByName[n] = pos.Instrument;
+                    }
+                    string front = instrument != null ? VLInstrumentLookup.ContractName(instrument) : "";
+                    string why;
+                    string target = VLContractRoll.ProtectiveStopContract(heldRows, side == "LONG", qty, front, out why);
+                    if (string.IsNullOrEmpty(target))
+                    {
+                        LogWarn("VLTraderTCPClient: place_protective_stop — " + symbol + " not placed: "
+                                + (why ?? ("instrument not found (resolved to " + contract + ", " + how + ")"))
+                                + "; position stays UNPROTECTED");
+                        SendAck("place_protective_stop_error");
+                        return;
+                    }
+                    Instrument heldIns;
+                    if (heldByName.TryGetValue(target, out heldIns) && heldIns != null)
+                    {
+                        if (!VLContractRoll.Same(target, front))
+                            LogWarn("VLTraderTCPClient: place_protective_stop " + signalId + " goes on the HELD contract " + target
+                                    + " (NT8's front month is " + (front.Length > 0 ? front : "<unresolved>") + ")");
+                        instrument = heldIns;
+                    }
+                }
                 if (instrument == null)
                 {
                     LogWarn("VLTraderTCPClient: place_protective_stop — instrument " + symbol
@@ -4294,6 +4488,43 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // CONTRACT ROLL (2026-12-07-a) — the heartbeat's contract report: one row per
+        // subscribed symbol. A value NT8 cannot give is omitted (never guessed); a
+        // read that throws leaves the row with what was read.
+        private List<object> BuildContractReport()
+        {
+            var rows = new List<object>();
+            if (barsManager == null) return rows;
+            foreach (var sym in barsManager.SubscribedSymbols())
+            {
+                var row = new Dictionary<string, object> { ["symbol"] = sym };
+                try
+                {
+                    row["bars_contract"] = barsManager.SubscribedContract(sym);
+                    string how;
+                    var ins = VLInstrumentLookup.Resolve(sym, null, out how);
+                    if (ins != null)
+                    {
+                        row["front_month"] = VLInstrumentLookup.ContractName(ins);
+                        string next, date;
+                        long at;
+                        if (VLInstrumentLookup.NextRoll(ins, out next, out at, out date))
+                        {
+                            row["next_contract"] = next;
+                            row["next_roll_at_ms"] = at;
+                            row["next_roll_date"] = date;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogWarn("VLTraderTCPClient: contract report for " + sym + " failed: " + ex.Message);
+                }
+                rows.Add(row);
+            }
+            return rows;
+        }
+
         // === Heartbeat loop (spec L4408: 30s interval) ===
         private void RunHeartbeatLoop(CancellationToken ct)
         {
@@ -4305,6 +4536,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 WriteEnvelope("heartbeat", new Dictionary<string, object>
                 {
                     ["build_id"] = VL_BUILD_ID,
+                    // CONTRACT ROLL (2026-12-07-a, additive — an older Go ignores it):
+                    // per subscribed symbol, the contract an ORDER resolves to now, the
+                    // contract the BARS are on, and NT8's next rollover. Go's pre-roll
+                    // gate and /api/health read it.
+                    ["contracts"] = BuildContractReport(),
                 });
 
                 // F12 — the PERIODIC working-order snapshot. It rides this loop

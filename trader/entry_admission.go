@@ -347,6 +347,19 @@ func (at *AutoTrader) admitChain(in admitIntent, sym, act string, now time.Time)
 		})
 	}
 
+	// CONTRACT ROLL (fix/contract-roll-1207, live audit P1-A) — the PRE-ROLL gate:
+	// NEW entries are refused from 24 h before NT8's own rollover date until the
+	// bars and the orders both name the new contract, and at ANY time while they
+	// name different contracts or the AddOn's report is missing/stale (fail
+	// closed). Exits, stops and closes never ask it — the AddOn resolves them from
+	// the contract the account holds. Automatic resumption: once NT8 has switched
+	// and the bars followed, NT8's next rollover is the following quarter.
+	if reason, blocked := at.entryBlockedByPreRoll(now); blocked {
+		return at.admitRefuse(in, "contract_preroll", "contract_preroll: "+reason, func() {
+			at.logWarnf("📜 contract roll: %s %s REFUSED — %s. Exits, stops and closes act on the contract the account holds.", sym, act, reason)
+		})
+	}
+
 	// r22 RISK-GATES — THE DAILY GUARDRAILS, ON EVERY PATH. Decision, agent
 	// door, planner arms, MENTOR arms and Picture all ask the one verdict
 	// (daily_loss_gate.go): the daily loss limit on the bot's own P&L (latched

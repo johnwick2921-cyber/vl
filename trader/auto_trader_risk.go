@@ -57,6 +57,7 @@ func (at *AutoTrader) monitorTick(now time.Time) {
 	// cycle at all; the link check must not depend on either.
 	wd := at.driveDeadManWatchdogAt(now) // m456: the beat's own clock, so a link-up edge seen HERE anchors the FEED DOWN grace at `now`, never after it
 	at.checkFeedDown(now)
+	at.checkContractMismatch(now) // contract roll: bars and orders on different contracts → P0 + owner push after 2 min
 	ownerpush.Retry()         // m438: re-offer owner pushes a budget / full queue dropped (bounded, stale ones discarded)
 	at.checkUnfilledHole(now) // m432: a hole NT8 has no history for -> P1 + owner push (reload it)
 	at.feedLagAlarmTick(now)  // m134 DS-108 (c): soft lag band under FEED DOWN held > 3 min → WARN

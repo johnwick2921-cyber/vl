@@ -100,3 +100,49 @@ func contractBootLineFor(bh *store.BarHistoryStore, server *ntwire.TCPServer, sy
 	_ = time.Now
 	return ContractBootLine(symbol, fact, have, census, kept, filtered, reseeded)
 }
+
+// OrderContractBootLine (CONTRACT ROLL, fix/contract-roll-1207) — the ORDER side
+// of the contract next to the bars side, every field READ: the bars contract from
+// the subscribed ACK, the order contract (NT8's front month) and NT8's next
+// rollover from the AddOn's report, with the report's source and age, and the
+// far-side build. A field this process has not received prints n/a; "match" is
+// only ever yes/no when BOTH sides were received.
+func OrderContractBootLine(symbol string, bars ntwire.ContractFact, haveBars bool, order ntwire.OrderContractFact, haveOrder bool, farSideBuild string, now time.Time) string {
+	barsTxt := "n/a (no subscribed ACK yet)"
+	if haveBars {
+		barsTxt = bars.Contract
+	}
+	ordersTxt := "n/a (no AddOn contract report yet)"
+	next := "n/a"
+	match := "n/a"
+	if haveOrder {
+		ordersTxt = fmt.Sprintf("%s (NT8 front month; %s %s ago)", order.FrontMonth, order.Source, now.Sub(order.ReceivedAt).Round(time.Second))
+		if order.NextContract != "" && !order.NextRollAt.IsZero() {
+			next = fmt.Sprintf("%s from %s (%s CT, NT8 rollover table)", order.NextContract, order.NextRollDate, order.NextRollAt.In(kernel.CTLocation()).Format("2006-01-02 15:04"))
+		}
+		if haveBars {
+			match = "no — NEW ENTRIES REFUSED until they agree"
+			if strings.EqualFold(strings.TrimSpace(order.FrontMonth), strings.TrimSpace(bars.Contract)) {
+				match = "yes"
+			}
+		}
+	}
+	build := farSideBuild
+	if build == "" {
+		build = "n/a"
+	}
+	return fmt.Sprintf("📜 contract orders-vs-bars %s: bars=%s · orders=%s · match=%s · next roll=%s · addon=%s (reports from %s)",
+		symbol, barsTxt, ordersTxt, match, next, build, ntwire.MinAddonBuildContractRoll)
+}
+
+func orderContractBootLineFor(server *ntwire.TCPServer, symbol string, now time.Time) string {
+	var bars ntwire.ContractFact
+	var order ntwire.OrderContractFact
+	haveBars, haveOrder, build := false, false, ""
+	if server != nil {
+		bars, haveBars = server.CurrentContract(symbol)
+		order, haveOrder = server.OrderContract(symbol)
+		build = server.FarSideBuildID()
+	}
+	return OrderContractBootLine(symbol, bars, haveBars, order, haveOrder, build, now)
+}

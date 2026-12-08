@@ -1,0 +1,109 @@
+// CONTRACT ROLL (AddOn 2026-12-07-a, fix/contract-roll-1207) — pins on the
+// PRODUCTION ninjascript/VLContractRoll.cs: the entry refusal, the exit / close /
+// protective-stop contract choice, the front-month-move trigger and the reading
+// of NT8's rollover table (the MNQ rows below are NT8's own table, read from
+// NinjaTrader.sqlite MasterInstruments.UserData on 2026-12-07).
+// Run (Windows .NET 9 SDK, from WSL), building into a temp dir:
+//   dotnet.exe run --project <win path>\ContractRollHarness.csproj -c Release
+using System;
+using System.Collections.Generic;
+using NinjaTrader.NinjaScript.AddOns;
+
+static class Program
+{
+    static int _pass = 0, _fail = 0;
+
+    static int Main()
+    {
+        // ---- E: ENTRY — frame contract, NT8 front month, this AddOn's bars ----
+        Eq("E1 all agree: place", null, VLContractRoll.EntryRefusal("MNQ 12-26", "MNQ 12-26", "MNQ 12-26"));
+        Has("E2 NT8 rolled, bot still on Dec: refuse", "front month is MNQ 03-27", VLContractRoll.EntryRefusal("MNQ 12-26", "MNQ 03-27", "MNQ 12-26"));
+        Has("E3 older Go (no contract), NT8 rolled, bars still Dec: refuse", "bars are on MNQ 12-26", VLContractRoll.EntryRefusal("", "MNQ 03-27", "MNQ 12-26"));
+        Eq("E4 older Go, no bars subscription here, front known: place (back-compat)", null, VLContractRoll.EntryRefusal("", "MNQ 12-26", ""));
+        Eq("E4b older Go (null contract), bars agree: place", null, VLContractRoll.EntryRefusal(null, "MNQ 12-26", "MNQ 12-26"));
+        Has("E5 bot already on Mar, this AddOn's bars still Dec: refuse", "bars are on MNQ 12-26", VLContractRoll.EntryRefusal("MNQ 03-27", "MNQ 03-27", "MNQ 12-26"));
+        Has("E6 front month unresolved: refuse", "unresolved", VLContractRoll.EntryRefusal("MNQ 12-26", "", "MNQ 12-26"));
+        Has("E7 bot on Mar, NT8 still Dec: refuse", "front month is MNQ 12-26", VLContractRoll.EntryRefusal("MNQ 03-27", "MNQ 12-26", "MNQ 12-26"));
+        Eq("E8 case/space-insensitive names", null, VLContractRoll.EntryRefusal(" mnq 12-26", "MNQ 12-26", "MNQ 12-26 "));
+
+        // ---- C: CLOSE — what the account holds, never the front month ----
+        Eq("C1 Dec held after NT8 rolled to Mar: close Dec", "MNQ 12-26", J(VLContractRoll.CloseContracts(L("MNQ 12-26"), L(), "MNQ 03-27")));
+        Eq("C2 flat, a Dec working order: close (cancel) Dec", "MNQ 12-26", J(VLContractRoll.CloseContracts(L(), L("MNQ 12-26"), "MNQ 03-27")));
+        Eq("C3 nothing held or working: front month (legacy)", "MNQ 03-27", J(VLContractRoll.CloseContracts(L(), L(), "MNQ 03-27")));
+        Eq("C4 Dec AND Mar held: both, held order", "MNQ 12-26,MNQ 03-27", J(VLContractRoll.CloseContracts(L("MNQ 12-26", "MNQ 03-27"), L("MNQ 03-27"), "MNQ 03-27")));
+        Eq("C5 duplicates collapse", "MNQ 12-26", J(VLContractRoll.CloseContracts(L("MNQ 12-26", "mnq 12-26"), L("MNQ 12-26"), "MNQ 12-26")));
+        Eq("C6 nothing and no front: empty (caller refuses loudly)", "", J(VLContractRoll.CloseContracts(L(), L(), "")));
+        Eq("L1 limit exit on the one held contract", "MNQ 12-26", VLContractRoll.LimitExitContract(L("MNQ 12-26")));
+        Eq("L2 two held months: no limit (market flatten of both)", "", VLContractRoll.LimitExitContract(L("MNQ 12-26", "MNQ 03-27")));
+
+        // ---- S: PROTECTIVE STOP — on the held contract and side ----
+        var dec = new DateTime(2026, 12, 1); var mar = new DateTime(2027, 3, 1);
+        string why;
+        Eq("S1 Dec long held, NT8 on Mar: stop on Dec", "MNQ 12-26",
+           VLContractRoll.ProtectiveStopContract(new List<VLHeldContract> { new VLHeldContract("MNQ 12-26", true, 5, dec) }, true, 5, "MNQ 03-27", out why));
+        Eq("S2 nothing held: front month (legacy)", "MNQ 03-27",
+           VLContractRoll.ProtectiveStopContract(new List<VLHeldContract>(), true, 5, "MNQ 03-27", out why));
+        Eq("S3 held only on the opposite side: none", "",
+           VLContractRoll.ProtectiveStopContract(new List<VLHeldContract> { new VLHeldContract("MNQ 12-26", false, 5, dec) }, true, 5, "MNQ 03-27", out why));
+        Has("S3 says why", "opposite side", why);
+        var two = new List<VLHeldContract> { new VLHeldContract("MNQ 12-26", true, 2, dec), new VLHeldContract("MNQ 03-27", true, 1, mar) };
+        Eq("S4 two long months, qty 1 matches Mar", "MNQ 03-27", VLContractRoll.ProtectiveStopContract(two, true, 1, "MNQ 03-27", out why));
+        Eq("S5 two long months, no qty match: the older (Dec)", "MNQ 12-26", VLContractRoll.ProtectiveStopContract(two, true, 5, "MNQ 03-27", out why));
+        Eq("S6 short held, short stop wanted", "MNQ 12-26",
+           VLContractRoll.ProtectiveStopContract(new List<VLHeldContract> { new VLHeldContract("MNQ 12-26", false, 3, dec) }, false, 3, "MNQ 03-27", out why));
+
+        // ---- F: front-month move (the watchdog rebuild trigger) ----
+        Eq("F1 moved", true, VLContractRoll.FrontMonthMoved("MNQ 12-26", "MNQ 03-27"));
+        Eq("F2 same", false, VLContractRoll.FrontMonthMoved("MNQ 12-26", "MNQ 12-26"));
+        Eq("F3 front unknown: no rebuild", false, VLContractRoll.FrontMonthMoved("MNQ 12-26", null));
+        Eq("F4 nothing subscribed: no rebuild", false, VLContractRoll.FrontMonthMoved("", "MNQ 03-27"));
+
+        // ---- R: NT8's rollover table (MNQ rows from NinjaTrader.sqlite, 2026-12-07) ----
+        var rows = new List<VLRolloverRow>
+        {
+            new VLRolloverRow(new DateTime(2026, 6, 1),  new DateTime(2026, 3, 16)),
+            new VLRolloverRow(new DateTime(2026, 9, 1),  new DateTime(2026, 6, 12)),
+            new VLRolloverRow(new DateTime(2026, 12, 1), new DateTime(2026, 9, 14)),
+            new VLRolloverRow(new DateTime(2027, 6, 1),  new DateTime(2027, 3, 9)),   // out of order on purpose
+            new VLRolloverRow(new DateTime(2027, 3, 1),  new DateTime(2026, 12, 14)),
+        };
+        VLRolloverRow next;
+        Eq("R1 front Dec 26: next is Mar 27", true, VLContractRoll.NextRollover(rows, dec, out next));
+        Eq("R1 next contract", "MNQ 03-27", VLContractRoll.ContractNameFor("MNQ", next.ContractMonth));
+        Eq("R1 NT8 switch date 2026-12-14", "2026-12-14", next.Date.ToString("yyyy-MM-dd"));
+        Eq("R2 front Mar 27: next is Jun 27 on 2027-03-09", true, VLContractRoll.NextRollover(rows, mar, out next) && next.Date == new DateTime(2027, 3, 9));
+        Eq("R3 no later month: false", false, VLContractRoll.NextRollover(rows, new DateTime(2027, 6, 1), out next));
+        Eq("R4 empty table: false", false, VLContractRoll.NextRollover(new List<VLRolloverRow>(), dec, out next));
+        Eq("N1 name", "MNQ 03-27", VLContractRoll.ContractNameFor("MNQ", new DateTime(2027, 3, 1)));
+        TimeZoneInfo ct = null;
+        try { ct = TimeZoneInfo.FindSystemTimeZoneById("Central Standard Time"); } catch { }
+        if (ct == null) { try { ct = TimeZoneInfo.FindSystemTimeZoneById("America/Chicago"); } catch { } }
+        Eq("T1 2026-12-14 local midnight CT = 06:00Z", 1797228000000L, VLContractRoll.RollDateEpochMs(new DateTime(2026, 12, 14), ct));
+        Eq("T2 2026-06-12 local midnight CDT = 05:00Z", 1781240400000L, VLContractRoll.RollDateEpochMs(new DateTime(2026, 6, 12), ct));
+
+        // ---- W: the wire — an OLDER parser reads a new frame; the new field is just a key ----
+        var sig = (Dictionary<string, object>)new JsonParser("{\"type\":\"signal\",\"payload\":{\"symbol\":\"MNQ\",\"side\":\"long\",\"quantity\":1,\"contract\":\"MNQ 12-26\"}}").Parse();
+        var pl = (Dictionary<string, object>)sig["payload"];
+        Eq("W1 contract parsed as a plain string", "MNQ 12-26", pl["contract"] as string);
+        var old = (Dictionary<string, object>)new JsonParser("{\"type\":\"signal\",\"payload\":{\"symbol\":\"MNQ\",\"side\":\"long\",\"quantity\":1}}").Parse();
+        Eq("W2 an older Go frame has no contract key", false, ((Dictionary<string, object>)old["payload"]).ContainsKey("contract"));
+
+        Console.WriteLine($"PASS {_pass} FAIL {_fail}");
+        return _fail == 0 ? 0 : 1;
+    }
+
+    static List<string> L(params string[] s) => new List<string>(s);
+    static string J(List<string> l) => string.Join(",", l);
+    static void Eq<T>(string name, T want, T got)
+    {
+        bool ok = EqualityComparer<T>.Default.Equals(want, got);
+        if (ok) _pass++; else _fail++;
+        Console.WriteLine((ok ? "PASS " : "FAIL ") + name + (ok ? "" : $" — want [{want}] got [{got}]"));
+    }
+    static void Has(string name, string want, string got)
+    {
+        bool ok = got != null && got.IndexOf(want, StringComparison.Ordinal) >= 0;
+        if (ok) _pass++; else _fail++;
+        Console.WriteLine((ok ? "PASS " : "FAIL ") + name + (ok ? "" : $" — want contains [{want}] got [{got ?? "<null>"}]"));
+    }
+}

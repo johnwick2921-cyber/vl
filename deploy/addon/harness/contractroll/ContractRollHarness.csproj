@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- The ACTUAL production pure helper (no NT8 assemblies). RollSrc exists only
+         so a RED run can compile the same pins against a stand-in that encodes the
+         pre-2026-12-07-a behaviour (front month for everything, never refuse). -->
+    <RollSrc Condition="'$(RollSrc)' == ''">../../../../ninjascript/VLContractRoll.cs</RollSrc>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="$(RollSrc)" />
+    <Compile Include="../../../../ninjascript/ConnectJsonParser.cs" />
+  </ItemGroup>
+</Project>
