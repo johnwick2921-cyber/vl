@@ -150,6 +150,11 @@ func (at *AutoTrader) mentorExitDrive(bars []market.Kline) {
 			continue
 		}
 		p.BarsSinceFill++
+		// P1-B: a plan FINISHED on its own final exit receipt takes no action
+		// — never an I7 latch on another position's quantity, never a move or
+		// an exit. It leaves the drive on the first fresh book that holds none
+		// of its orders (below), or on the flat reads.
+		finished := at.mentorPlanFinished(p)
 		if sidesOK && !openSides[p.Pos.Side] {
 			p.FlatReads++
 			if p.BarsSinceFill >= 2 && p.FlatReads >= 2 {
@@ -165,6 +170,16 @@ func (at *AutoTrader) mentorExitDrive(bars []market.Kline) {
 		// 12-06 19:46:20 PLH short kept the side open for the stopped-out BOX
 		// plan, which then latched the new lot (I7) and flattened it (19:52).
 		own := at.mentorPlanOwnOrders(nt, p)
+		if finished {
+			at.mentorCount("exit_drive_finished_plan_skipped")
+			if own.known && !own.any() {
+				at.mentorUnregisterLivePos(p.Legs[0].SignalID)
+				at.mentorCount("exit_drive_finished_plan_dropped")
+				at.logInfof("🧑‍🏫 mentor exit plan %s (%s %s) dropped — finished on its own receipts and no own orders stand at NT8 [P1-B]",
+					p.Legs[0].SignalID, p.Pos.Origin, p.Pos.Side)
+			}
+			continue
+		}
 		if at.mentorPlanOrphaned(p, own) {
 			continue
 		}
@@ -493,7 +508,7 @@ type mentorOwnOrders struct {
 }
 
 func (o mentorOwnOrders) has(name string) bool { return o.live[name] }
-func (o mentorOwnOrders) any() bool         { return len(o.live) > 0 }
+func (o mentorOwnOrders) any() bool            { return len(o.live) > 0 }
 
 // mentorOwnOrderSuffixes are the only names an entry bracket's orders carry at
 // the AddOn (-sl/-tp leg 1 or the single bracket, -sl2/-tp2, -sl3/-tp3).
@@ -1747,21 +1762,13 @@ func legAtOrBeyondBE(side string, stop, be float64) bool {
 // the exit drive must not re-send it on the next candle (Sonnet saw 3 closes on
 // 3 candles). Only that leg — a sibling leg is still at the broker with its own
 // stop and is driven (or exited) on its own.
-func (at *AutoTrader) mentorMarkLegExitedAtMarket(signalID string, wireLeg int) {
-	if at == nil || signalID == "" {
+func (at *AutoTrader) mentorMarkLegExitedAtMarket(leg *mentorLeg) {
+	if at == nil || leg == nil {
 		return
 	}
 	at.mentorExitMu.Lock()
-	defer at.mentorExitMu.Unlock()
-	p := at.mentorLivePos[signalID]
-	if p == nil {
-		return
-	}
-	for i := range p.Legs {
-		if p.Legs[i].SignalID == signalID && p.Legs[i].Wire == wireLeg {
-			p.Legs[i].Exited = true
-		}
-	}
+	leg.Exited = true // the caller's leg IS the plan's leg (a pointer into Legs)
+	at.mentorExitMu.Unlock()
 }
 
 // errMentorStopNotLegScoped is the sentinel mentorExitLegThroughMarket returns
@@ -1833,7 +1840,7 @@ func (at *AutoTrader) mentorExitLegThroughMarket(nt *ntTrader.TCPTrader, side st
 			at.mentorCount("through_market_leg_tp_exit")
 			at.logInfof("🧑‍🏫 mentor leg exit %s leg %d: its own TP re-priced through the market @ %.2f — exits ONLY this leg's %d contracts (its own stop is cancelled by the OCO) [P1-B]",
 				leg.SignalID, leg.Wire, limit, leg.Qty)
-			at.mentorMarkLegExitedAtMarket(leg.SignalID, leg.Wire)
+			at.mentorMarkLegExitedAtMarket(leg)
 			return errMentorStopThroughMarket
 		}
 	}
@@ -1844,7 +1851,7 @@ func (at *AutoTrader) mentorExitLegThroughMarket(nt *ntTrader.TCPTrader, side st
 		}
 		at.mentorCount("close_sent")
 		at.mentorCount("through_market_side_close_is_leg")
-		at.mentorMarkLegExitedAtMarket(leg.SignalID, leg.Wire)
+		at.mentorMarkLegExitedAtMarket(leg)
 		return errMentorStopThroughMarket
 	}
 	at.mentorCount("through_market_close_refused_not_leg_scoped")

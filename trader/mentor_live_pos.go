@@ -148,6 +148,14 @@ type mentorLivePos struct {
 	// and is dropped on the second read. Drive goroutine only.
 	OrphanReads  int
 	OrphanLogged bool
+	// Finished (P1-B) — every leg's own exit receipt landed
+	// (mentorFinishPlanOnReceipt): the plan's trade is OVER at NT8. The exit
+	// drive takes NO action for it from that instant, and drops it on the first
+	// fresh book without its orders (or the flat reads). It stays readable
+	// until then for the protection reconciler's driver-stop lookup (REL17-F4,
+	// the look-twice rules), which must still see the stop of a residual the
+	// receipts did not cover. Guarded by mentorExitMu.
+	Finished bool
 }
 
 // noteEntryFrameCandle counts one closed entry-frame candle for a 2m/5m entry
@@ -806,8 +814,9 @@ func (at *AutoTrader) mentorMarkLeg2Exited(key string) bool {
 
 // mentorFinishPlanOnReceipt (P1-B, audit 2026-12-07) marks the leg a broker
 // exit receipt names as ReceiptClosed and, once EVERY leg of the plan carries
-// it, drops the plan from the exit drive — keyed by the plan's OWN signal id,
-// never by side. Before this, a plan left the drive only after two flat reads
+// it, FINISHES the plan — keyed by the plan's OWN signal id, never by side: the
+// exit drive acts on it no more (no I7 latch, no move, no exit) and drops it on
+// the next fresh book without its orders. Before this, a plan left the drive only after two flat reads
 // of its side, so a stop-out followed by a same-side entry inside a minute
 // (12-06 19:45:03 BOX short 3 stopped out → 19:46:20 PLH short 1 filled) kept
 // the dead plan alive: it latched the new lot as its runner (I7, 19:47) and
@@ -851,6 +860,10 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 			}
 		}
 	}
+	already := lp.Finished
+	if finished {
+		lp.Finished = true
+	}
 	side := lp.Pos.Side
 	at.mentorExitMu.Unlock()
 	if !matched {
@@ -861,10 +874,23 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 		at.mentorCount("exit_receipt_leg_closed")
 		return
 	}
-	at.mentorUnregisterLivePos(p.SignalID)
-	at.mentorCount("exit_drive_final_receipt_unregistered")
-	at.logInfof("🧑‍🏫 mentor exit plan %s (%s) FINISHED on its own final exit receipt (leg %d %s @ %.2f) — dropped from the exit drive; a later position on the same side is never driven by it [P1-B]",
+	if already {
+		return // a replayed final receipt: finished once
+	}
+	at.mentorCount("exit_drive_final_receipt_finished")
+	at.logInfof("🧑‍🏫 mentor exit plan %s (%s) FINISHED on its own final exit receipt (leg %d %s @ %.2f) — the exit drive takes no further action for it; a later position on the same side is never driven by it [P1-B]",
 		p.SignalID, side, p.Leg, p.ExitReason, p.ExitPrice)
+}
+
+// mentorPlanFinished reads the Finished flag under mentorExitMu (the receipt
+// writes it from the close-sync goroutine).
+func (at *AutoTrader) mentorPlanFinished(p *mentorLivePos) bool {
+	if at == nil || p == nil {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	return p.Finished
 }
 
 // mentorRegisterPartialFillIfAbsent (B1 + I4) registers a partially filled

@@ -317,43 +317,27 @@ func TestM151ResonanceRebuildRestoresAFromRow(t *testing.T) {
 	}
 }
 
-// ── (h) a wrong-side market close fires once, not every candle.
+// ── (h) a wrong-side exit fires once, not every candle. P1-B (2026-12-07):
+// the exit is the leg's OWN size — its own TP re-priced through the market —
+// never a side close.
 func TestM151ResonanceWrongSideCloseOnce(t *testing.T) {
 	at, _ := newDriveAT(t)
-	oldPrice := mentorLatestPriceSeam
-	mentorLatestPriceSeam = func(*AutoTrader) (float64, bool) { return 9.5, true } // price below BE 10 → sell stop through the market
-	t.Cleanup(func() { mentorLatestPriceSeam = oldPrice })
-	var mu sync.Mutex
-	closes := 0
-	oldClose := mentorCloseLegAtMarketWire
-	mentorCloseLegAtMarketWire = func(*AutoTrader, *nttrader.TCPTrader, string, int) error {
-		mu.Lock()
-		closes++
-		mu.Unlock()
-		return nil
-	}
-	t.Cleanup(func() { mentorCloseLegAtMarketWire = oldClose })
+	legs := [3]mentorLeg{{SignalID: "s-1", Qty: 1, Stop: 9, Final: true}}
+	closes, wires := m198LegExits(t, 9.5, legs) // price below BE 10 → sell stop through the market
 	p := &mentorLivePos{
-		Pos: mentorPosition{Symbol: "MNQ", Side: "long", Origin: "PHL", Entry: 10, Stop: 9, Target: 16, R: 2, Mode: "A-resonance", Scaled: true},
-		Legs: [3]mentorLeg{
-			{SignalID: "s-1", Qty: 1, Stop: 9, Final: true},
-		},
+		Pos:  mentorPosition{Symbol: "MNQ", Side: "long", Origin: "PHL", Entry: 10, Stop: 9, Target: 16, R: 2, Mode: "A-resonance", Scaled: true},
+		Legs: legs,
 	}
 	at.mentorRegisterLivePos("s-1", p)
-	at.mentorExitDrivePos(nil, p, 11, 12, 10, 0) // Scaled → BE move, stop 10 is through the market (price 9.5)
-	at.mentorExitDrivePos(nil, p, 11, 12, 10, 0) // next candle must NOT close again
-	mu.Lock()
-	n := closes
-	mu.Unlock()
-	if n != 1 {
-		t.Fatalf("the wrong-side close must fire once, not %d times", n)
-	}
+	at.mentorExitDrivePos(nil, p, 11, 12, 10, 0)                                         // Scaled → BE move, stop 10 is through the market (price 9.5)
+	at.mentorExitDrivePos(nil, p, 11, 12, 10, 0)                                         // next candle must NOT exit again
+	m198AssertLegExits(t, "the resonance wrong-side BE (two candles)", closes, wires, 0) // the single bracket: wire 0, once
 }
 
-// m176 (Sonnet probe 8): a wrong-side BE close is a FULL FLATTEN — exactly ONE
-// close per candle, never one per open leg. The mutant (continue past the
-// through-market close instead of returning) sends N closes on an N-leg
-// position and turns this RED.
+// m176 (Sonnet probe 8) pinned "a wrong-side BE close is a FULL FLATTEN —
+// exactly ONE close per candle". P1-B (2026-12-07) replaced the flatten with a
+// leg-scoped exit: each open leg exits its OWN size exactly once, and the side
+// is never flattened (12-06 19:52 flattened another position, −$34).
 func TestM176ResonanceWrongSideCloseOncePerPosition(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -371,31 +355,16 @@ func TestM176ResonanceWrongSideCloseOncePerPosition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at, _ := newDriveAT(t)
-			oldPrice := mentorLatestPriceSeam
-			mentorLatestPriceSeam = func(*AutoTrader) (float64, bool) { return 9.5, true } // below BE 10 → sell stop through the market
-			t.Cleanup(func() { mentorLatestPriceSeam = oldPrice })
-			var mu sync.Mutex
-			closes := 0
-			oldClose := mentorCloseLegAtMarketWire
-			mentorCloseLegAtMarketWire = func(*AutoTrader, *nttrader.TCPTrader, string, int) error {
-				mu.Lock()
-				closes++
-				mu.Unlock()
-				return nil
-			}
-			t.Cleanup(func() { mentorCloseLegAtMarketWire = oldClose })
+			closes, wires := m198LegExits(t, 9.5, tc.legs) // below BE 10 → sell stop through the market
 			p := &mentorLivePos{
 				Pos:  mentorPosition{Symbol: "MNQ", Side: "long", Origin: "PHL", Entry: 10, Stop: 9, Target: 16, R: 2, Mode: "A-resonance", Scaled: true},
 				Legs: tc.legs,
 			}
 			at.mentorRegisterLivePos("s-1", p)
 			at.mentorExitDrivePos(nil, p, 11, 12, 10, 0)
-			mu.Lock()
-			n := closes
-			mu.Unlock()
-			if n != 1 {
-				t.Fatalf("a wrong-side BE must send exactly 1 close for a %s, got %d", tc.name, n)
-			}
+			at.mentorExitDrivePos(nil, p, 11, 12, 10, 0) // never twice
+			// Scaled: leg 1's partial is gone — the open legs are the runners.
+			m198AssertLegExits(t, "the resonance wrong-side BE "+tc.name, closes, wires, legWires(tc.legs, true)...)
 		})
 	}
 }

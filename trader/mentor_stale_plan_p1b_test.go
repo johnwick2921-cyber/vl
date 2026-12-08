@@ -311,8 +311,12 @@ func p1bAssertNewLotUntouched(t *testing.T, b *p1bBridge) {
 func TestP1BStopOutThenSameSideReentryReceiptsFinishThePlan(t *testing.T) {
 	b := p1bReplay1945(t, true)
 	p1bAssertNewLotUntouched(t, b)
-	if n := b.at.mentorCountSnapshot()["exit_drive_final_receipt_unregistered"]; n != 1 {
-		t.Fatalf("the BOX plan must finish on its own final receipt exactly once, got %d", n)
+	c := b.at.mentorCountSnapshot()
+	if c["exit_drive_final_receipt_finished"] != 1 {
+		t.Fatalf("the BOX plan must finish on its own final receipt exactly once, got %d", c["exit_drive_final_receipt_finished"])
+	}
+	if c["exit_drive_finished_plan_dropped"] != 1 {
+		t.Fatalf("the finished plan must leave the drive on the first fresh book without its orders, got %d", c["exit_drive_finished_plan_dropped"])
 	}
 }
 
@@ -334,23 +338,30 @@ func TestP1BStopOutThenSameSideReentryReceiptsLostOwnOrdersGate(t *testing.T) {
 }
 
 // TestP1BLeg1ReceiptAloneDoesNotFinishThePlan — leg 1's TP receipt is a
-// partial: the runner is still the plan's, so the plan stays and is Scaled.
-// MUTANT: finish on ANY receipt → the runner loses its BE/trail → RED.
+// partial: the runner is still the plan's, so the plan stays and is Scaled;
+// the runner's own receipt then FINISHES it. MUTANT: finish on ANY receipt →
+// the runner loses its BE/trail → RED.
 func TestP1BLeg1ReceiptAloneDoesNotFinishThePlan(t *testing.T) {
 	b := p1bFixture(t)
 	b.positions("short", 3, p1bBoxEntry)
 	b.registerSplit(p1bBoxSig, "short", "BOX", 3, 2, p1bBoxEntry, p1bBoxStop, p1bBoxTgt, p1bBoxTgt)
+	finished := func() bool {
+		b.at.mentorExitMu.Lock()
+		defer b.at.mentorExitMu.Unlock()
+		lp := b.at.mentorLivePos[p1bBoxSig]
+		return lp != nil && lp.Finished
+	}
 	b.receipt(p1bBoxSig, "short", "tp", 1, 2, p1bBoxTgt, time.Now())
-	if !b.live(p1bBoxSig) || !b.scaled(p1bBoxSig) {
-		t.Fatal("a leg-1 TP receipt must Scale the plan and keep the runner in the drive")
+	if !b.live(p1bBoxSig) || !b.scaled(p1bBoxSig) || finished() {
+		t.Fatal("a leg-1 TP receipt must Scale the plan and keep the runner driven (not finished)")
 	}
 	// A receipt for ANOTHER signal never touches this plan.
 	b.receipt(p1bPLHSig, "short", "sl", 0, 1, p1bPLHStop, time.Now())
-	if !b.live(p1bBoxSig) {
+	if finished() {
 		t.Fatal("another signal's receipt must never finish this plan")
 	}
 	b.receipt(p1bBoxSig, "short", "sl", 2, 1, p1bBoxEntry, time.Now())
-	if b.live(p1bBoxSig) {
+	if !finished() {
 		t.Fatal("the runner's own receipt is the plan's FINAL receipt — the plan must finish")
 	}
 }
@@ -446,18 +457,18 @@ func TestP1BThroughMarketStaleBookSendsNothing(t *testing.T) {
 // (its legs closed at NT8, receipts not applied) and the NEW same-side
 // position that kept the side open.
 type p1bOtherShape struct {
-	name                                    string
-	oldSig, oldCond                         string
-	oldN, oldLeg1                           int
-	oldEntry, oldStop, oldL1TP, oldTgt      float64
-	oldScaled, oldBE                        bool
-	oldRunnerStop                           float64
-	newSig, newCond                         string
-	newN, newLeg1                           int
-	newEntry, newStop, newL1TP, newTgt      float64
-	newLeg1Banked                           bool // the new position's leg 1 already filled (07:46 "qty 1 ≤ runner 2")
-	sideQty                                 int
-	candles                                 [][4]float64
+	name                               string
+	oldSig, oldCond                    string
+	oldN, oldLeg1                      int
+	oldEntry, oldStop, oldL1TP, oldTgt float64
+	oldScaled, oldBE                   bool
+	oldRunnerStop                      float64
+	newSig, newCond                    string
+	newN, newLeg1                      int
+	newEntry, newStop, newL1TP, newTgt float64
+	newLeg1Banked                      bool // the new position's leg 1 already filled (07:46 "qty 1 ≤ runner 2")
+	sideQty                            int
+	candles                            [][4]float64
 }
 
 // TestP1BOtherLiveOccurrences replays the four other live occurrences (12-07
