@@ -3424,14 +3424,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (newSl <= 0 && newTp <= 0) { LogWarn("VLTraderTCPClient: modify_bracket nothing to change"); return; }
 
                 PlacedBracket pb;
-                lock (signalMapLock)
+                bool tracked;
+                lock (signalMapLock) { tracked = placedBrackets.TryGetValue(signalId, out pb); }
+                if (!tracked)
                 {
-                    if (!placedBrackets.TryGetValue(signalId, out pb))
-                    {
-                        LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId);
-                        SendAck("modify_bracket_error");
-                        return;
-                    }
+                    // audit-fix R3 F2 (2026-12-08-a): no in-memory bracket — after an
+                    // AddOn/NT8 restart NT8 restores the GTC -slN/-tpN orders but this map
+                    // is empty. Act on the leg's OWN restored orders, found by name in the
+                    // named account's book (VLBracketRecovery), instead of refusing.
+                    ModifyRestoredBracket(p, signalId, leg, newSl, newTp);
+                    return;
                 }
                 Account ba = pb.Account ?? account;
 
@@ -3494,6 +3496,71 @@ namespace NinjaTrader.NinjaScript.AddOns
                 LogWarn("VLTraderTCPClient: modify_bracket failed: " + ex.Message);
                 SendAck("modify_bracket_error");
             }
+        }
+
+        // audit-fix R3 F2 (AddOn 2026-12-08-a) — modify_bracket with no in-memory bracket
+        // (an AddOn or NT8 restart emptied placedBrackets; NT8 restored the GTC orders).
+        // The account is the one the frame NAMED (else the active account); a non-SIM
+        // account only when named and owner-confirmed (the close path's rule). Only the
+        // leg's own orders change (VLBracketRecovery: exact names, a TP only with its
+        // own stop live in the same OCO group); a refusal is modify_bracket_error, as
+        // before, and Go keeps the leg's broker stop.
+        private void ModifyRestoredBracket(Dictionary<string, object> p, string signalId, int leg, double newSl, double newTp)
+        {
+            string named = GetString(p, "account");
+            Account ba = !string.IsNullOrEmpty(named) ? FindAccountByName(named) : account;
+            if (ba == null)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId + " and the account "
+                        + (string.IsNullOrEmpty(named) ? "(active)" : "'" + named + "'") + " is not resolved — refused");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            if (!IsSimAccount(ba) && !(!string.IsNullOrEmpty(named) && realAuth.AllowsExit(ba.Name)))
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket for " + signalId + " refused — account '" + ba.Name
+                        + "' is not SIM (and not a named, owner-confirmed real account)");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var orders = new List<Order>();
+            var rows = new List<VLOrderRow>();
+            try
+            {
+                lock (ba.Orders)
+                {
+                    foreach (Order o in ba.Orders)
+                    {
+                        if (o == null || string.IsNullOrEmpty(o.Name)) continue;
+                        if (!o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)) continue;
+                        orders.Add(o);
+                        rows.Add(new VLOrderRow(o.Name, o.Oco ?? "", IsLiveAtExchange(o.OrderState)));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket for " + signalId + " — order read on account " + ba.Name + " failed: " + ex.Message + " — refused");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var slIdx = new List<int>();
+            var tpIdx = new List<int>();
+            string why = VLBracketRecovery.SelectRestoredLegOrders(rows, signalId, leg, newSl > 0, newTp > 0, slIdx, tpIdx);
+            if (why != null)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId + " and no restored leg order to act on: " + why);
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var all = new List<Order>();
+            foreach (int i in slIdx) { orders[i].StopPriceChanged = newSl; all.Add(orders[i]); }
+            foreach (int i in tpIdx) { orders[i].LimitPriceChanged = newTp; all.Add(orders[i]); }
+            ba.Change(all.ToArray());
+            LogInfo("VLTraderTCPClient: modify_bracket → SL=" + newSl + " TP=" + newTp + " leg=" + leg + " for " + signalId
+                    + " on its RESTORED orders (no in-memory bracket after a restart; " + all.Count + " order(s) on account "
+                    + ba.Name + ", OCO preserved)");
+            SendAck("modify_bracket");
         }
 
         // Place the protective SL + TP once the entry has filled. They share

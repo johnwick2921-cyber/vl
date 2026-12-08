@@ -275,4 +275,81 @@ namespace NinjaTrader.NinjaScript.AddOns
             return (long)(utc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
         }
     }
+
+    /// <summary>One order of an account's book, as the bracket recovery reads it.</summary>
+    public sealed class VLOrderRow
+    {
+        public string Name;
+        public string Oco;
+        public bool   Live;   // working/accepted at the exchange (not terminal, not dying)
+        public VLOrderRow(string name, string oco, bool live)
+        {
+            Name = name;
+            Oco = oco;
+            Live = live;
+        }
+    }
+
+    /// <summary>
+    /// VLBracketRecovery (audit-fix R3 F2, AddOn 2026-12-08-a) — modify_bracket after an
+    /// AddOn/NT8 restart. The in-memory placedBrackets map is empty after a restart while
+    /// NT8 restores the GTC -slN/-tpN orders; every modify_bracket was then refused, so a
+    /// 3-pair mentor plan whose break-even was through the market never got its leg exit
+    /// (the leg's own TP re-priced through the market) and kept its original stop. The
+    /// recovery finds the leg's OWN orders in the named account's book by their exact
+    /// names and changes ONLY those. A TP may be re-priced only when the leg's own stop
+    /// stands in the SAME OCO group — NT8 then cancels that stop when the TP fills;
+    /// without the partner the leg's stop would stay working after its contracts left
+    /// and could later fill into the runner. Never more than the leg: no other order is
+    /// selected, nothing is closed or submitted.
+    /// </summary>
+    public static class VLBracketRecovery
+    {
+        static readonly string[] SlSuffix = { "", "-sl", "-sl2", "-sl3" };
+        static readonly string[] TpSuffix = { "", "-tp", "-tp2", "-tp3" };
+
+        /// <summary>null = change the rows at slIdx (new stop) and tpIdx (new TP);
+        /// else why nothing may be changed. leg 0 = every leg (1..3).</summary>
+        public static string SelectRestoredLegOrders(IList<VLOrderRow> rows, string signalId, int leg,
+                                                     bool changeSl, bool changeTp, List<int> slIdx, List<int> tpIdx)
+        {
+            if (rows == null || string.IsNullOrEmpty(signalId)) return "no orders or no signal id";
+            if (leg < 0 || leg > 3) return "leg " + leg + " is not 0, 1, 2 or 3";
+            if (!changeSl && !changeTp) return "nothing to change";
+            int from = leg == 0 ? 1 : leg, to = leg == 0 ? 3 : leg;
+            for (int l = from; l <= to; l++)
+            {
+                int sl = -1, tp = -1;
+                string why = FindLive(rows, signalId + SlSuffix[l], out sl);
+                if (why != null) return why;
+                why = FindLive(rows, signalId + TpSuffix[l], out tp);
+                if (why != null) return why;
+                if (changeTp && tp >= 0)
+                {
+                    string oco = rows[tp].Oco ?? "";
+                    if (sl < 0 || oco.Length == 0 || !string.Equals(oco, rows[sl].Oco ?? "", StringComparison.Ordinal))
+                        return "leg " + l + " of " + signalId + ": its TP stands but its own stop is not live in the SAME OCO group"
+                               + " — a TP re-priced through the market would leave the leg's stop working after its contracts left (refused)";
+                    tpIdx.Add(tp);
+                }
+                if (changeSl && sl >= 0) slIdx.Add(sl);
+            }
+            if (slIdx.Count == 0 && tpIdx.Count == 0)
+                return "no live order of " + signalId + " leg " + leg + " in the account's book";
+            return null;
+        }
+
+        static string FindLive(IList<VLOrderRow> rows, string name, out int idx)
+        {
+            idx = -1;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var r = rows[i];
+                if (r == null || !r.Live || !string.Equals(r.Name, name, StringComparison.Ordinal)) continue;
+                if (idx >= 0) return "two live orders are named " + name + " — ambiguous, nothing changed";
+                idx = i;
+            }
+            return null;
+        }
+    }
 }

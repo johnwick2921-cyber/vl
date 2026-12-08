@@ -39,3 +39,28 @@ func TestR3F3WatchdogRollsOnlyOnNT8Table(t *testing.T) {
 		t.Fatal("F3: the subscribed ACK must carry front_source")
 	}
 }
+
+// F2: modify_bracket with no in-memory bracket (an AddOn/NT8 restart) acts on the
+// leg's own RESTORED orders via the pure VLBracketRecovery rule — it used to
+// refuse outright ("no live bracket"), so a through-the-market BE leg exit after
+// a restart never happened. The rule runs BEFORE the Change, on the named
+// account's own book, behind the SIM/owner-confirmed guard.
+func TestR3F2ModifyBracketRecoversRestoredOrders(t *testing.T) {
+	mb := csHandlerBody(t, "private void HandleModifyBracket(Dictionary<string, object> p)", "\n        }\n\n")
+	inOrder(t, "HandleModifyBracket", mb, "tracked = placedBrackets.TryGetValue(signalId, out pb);", "if (!tracked)", "ModifyRestoredBracket(p, signalId, leg, newSl, newTp);", "return;", "Account ba = pb.Account ?? account;")
+	rb := csHandlerBody(t, "private void ModifyRestoredBracket(Dictionary<string, object> p, string signalId, int leg, double newSl, double newTp)", "\n        }\n\n")
+	inOrder(t, "ModifyRestoredBracket", rb,
+		`string named = GetString(p, "account");`,
+		"FindAccountByName(named)",
+		"if (!IsSimAccount(ba) && !(!string.IsNullOrEmpty(named) && realAuth.AllowsExit(ba.Name)))",
+		"lock (ba.Orders)",
+		`o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)`,
+		"VLBracketRecovery.SelectRestoredLegOrders(rows, signalId, leg, newSl > 0, newTp > 0, slIdx, tpIdx)",
+		"if (why != null)",
+		`SendAck("modify_bracket_error");`,
+		"ba.Change(all.ToArray());",
+		`SendAck("modify_bracket");`)
+	if strings.Contains(rb, "Flatten(") || strings.Contains(rb, "Submit(") || strings.Contains(rb, "Cancel(") {
+		t.Fatal("F2: the restored-bracket modify must only CHANGE the leg's own orders — never flatten, submit or cancel")
+	}
+}

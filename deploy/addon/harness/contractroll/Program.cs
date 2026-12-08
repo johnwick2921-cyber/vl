@@ -97,6 +97,43 @@ static class Program
         Eq("T1 2026-12-14 local midnight CT = 06:00Z", 1797228000000L, VLContractRoll.RollDateEpochMs(new DateTime(2026, 12, 14), ct));
         Eq("T2 2026-06-12 local midnight CDT = 05:00Z", 1781240400000L, VLContractRoll.RollDateEpochMs(new DateTime(2026, 6, 12), ct));
 
+        // ---- B: audit-fix R3 F2 — modify_bracket on RESTORED orders (no in-memory
+        // bracket after a restart). Short 5 as 2/1/2, leg 1 filled: the book holds legs 2
+        // and 3 (GTC, restored), each pair in its own OCO group. ----
+        const string bsig = "ab0a0471";
+        var book = new List<VLOrderRow>
+        {
+            new VLOrderRow(bsig + "-sl2", bsig + "-exit2", true),  // 0
+            new VLOrderRow(bsig + "-tp2", bsig + "-exit2", true),  // 1
+            new VLOrderRow(bsig + "-sl3", bsig + "-exit3", true),  // 2
+            new VLOrderRow(bsig + "-tp3", bsig + "-exit3", true),  // 3
+            new VLOrderRow(bsig + "-tp",  bsig + "-exit",  false), // 4 leg 1's TP, filled (terminal)
+            new VLOrderRow("16a2f7d8-sl", "16a2f7d8-exit", true),// 5 another position's stop
+        };
+        var bsl = new List<int>(); var btp = new List<int>();
+        Eq("B1 leg 2 TP through the market: allowed", null, VLBracketRecovery.SelectRestoredLegOrders(book, bsig, 2, false, true, bsl, btp));
+        Eq("B1 exactly leg 2's TP changes (the runner's -sl3/-tp3 untouched)", "1|", string.Join(",", btp) + "|" + string.Join(",", bsl));
+        bsl.Clear(); btp.Clear();
+        Eq("B2 leg 3 stop move: exactly -sl3", null, VLBracketRecovery.SelectRestoredLegOrders(book, bsig, 3, true, false, bsl, btp));
+        Eq("B2 rows", "|2", string.Join(",", btp) + "|" + string.Join(",", bsl));
+        bsl.Clear(); btp.Clear();
+        Has("B3 leg 1 (filled, nothing live): refused", "no live order", VLBracketRecovery.SelectRestoredLegOrders(book, bsig, 1, false, true, bsl, btp));
+        var noPartner = new List<VLOrderRow> { new VLOrderRow(bsig + "-tp2", bsig + "-exit2", true), new VLOrderRow(bsig + "-sl2", bsig + "-exit2", false) };
+        bsl.Clear(); btp.Clear();
+        Has("B4 TP with its stop NOT live: refused (the stop would outlive the leg)", "SAME OCO group", VLBracketRecovery.SelectRestoredLegOrders(noPartner, bsig, 2, false, true, bsl, btp));
+        var otherOco = new List<VLOrderRow> { new VLOrderRow(bsig + "-tp2", "x", true), new VLOrderRow(bsig + "-sl2", "y", true) };
+        bsl.Clear(); btp.Clear();
+        Has("B5 TP and stop in different OCO groups: refused", "SAME OCO group", VLBracketRecovery.SelectRestoredLegOrders(otherOco, bsig, 2, false, true, bsl, btp));
+        var dup = new List<VLOrderRow> { new VLOrderRow(bsig + "-tp2", "g", true), new VLOrderRow(bsig + "-tp2", "g", true), new VLOrderRow(bsig + "-sl2", "g", true) };
+        bsl.Clear(); btp.Clear();
+        Has("B6 two live orders of one name: refused", "ambiguous", VLBracketRecovery.SelectRestoredLegOrders(dup, bsig, 2, false, true, bsl, btp));
+        bsl.Clear(); btp.Clear();
+        Eq("B7 leg 0 (single bracket -sl/-tp): allowed", null, VLBracketRecovery.SelectRestoredLegOrders(
+            new List<VLOrderRow> { new VLOrderRow(bsig + "-sl", "e", true), new VLOrderRow(bsig + "-tp", "e", true) }, bsig, 0, false, true, bsl, btp));
+        Eq("B7 only the TP", "1|", string.Join(",", btp) + "|" + string.Join(",", bsl));
+        bsl.Clear(); btp.Clear();
+        Has("B8 another signal's orders never match", "no live order", VLBracketRecovery.SelectRestoredLegOrders(book, "16a2f7d8x", 1, true, true, bsl, btp));
+
         // ---- W: the wire — an OLDER parser reads a new frame; the new field is just a key ----
         var sig = (Dictionary<string, object>)new JsonParser("{\"type\":\"signal\",\"payload\":{\"symbol\":\"MNQ\",\"side\":\"long\",\"quantity\":1,\"contract\":\"MNQ 12-26\"}}").Parse();
         var pl = (Dictionary<string, object>)sig["payload"];
