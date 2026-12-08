@@ -969,3 +969,96 @@ loading its trading-hours templates; NT8 crashed at 13:18:20 with an unhandled
 `ArgumentOutOfRangeException` in `SessionIterator.GetNextSession` ←
 `BarsSeries.CountTradingDays` ← `RequestBarsBackSeriesRec` on its own thread-pool
 callback — a place no AddOn try/catch can reach.
+
+## Contract roll (2026-12-07) — build `2026-12-07-a` (fix/contract-roll-1207, live audit P1-A)
+
+**Why.** NT8 resolves an ORDER's contract at send time (`VLInstrumentLookup.Resolve`
+→ `MasterInstrument.GetNextExpiry(DateTime.Now)` — its front month), but the
+bars stay on the contract their `BarsRequest`s were opened on until a rebuild, and
+before this build the rebuild told Go nothing. NT8's own rollover table
+(`MasterInstrument.RolloverCollection`, read from `NinjaTrader.sqlite`
+2026-12-07) makes **MNQ 03-27 the front month on 2026-12-14** (ES/NQ/MES the same
+day). Across that switch orders would have gone to March while every price the
+bot read was December; closes would have flattened March, not the December
+position. `PROTOCOL_VERSION` stays 3; every change is ADDITIVE.
+
+### `signal.contract` (Go → AddOn, optional)
+
+- Go stamps the contract its BARS are on (the latest `subscribed` ACK's name) at
+  the `SendSignal` chokepoint — every entry kind (market, limit, stop_entry).
+  Absent when no ACK has named one (and absent from an older Go).
+- The AddOn places the entry only when the frame's contract, NT8's front month
+  and the AddOn's own bars subscription for the symbol name the SAME contract
+  (`VLContractRoll.EntryRefusal`); otherwise it is REFUSED with a `fill`
+  `status:"rejected"` and a WARN naming all three. An absent field skips only the
+  frame comparison (front month vs the AddOn's bars still applies). When present,
+  the order is built on the instrument resolved BY THAT NAME.
+- EXIT frames (`close_position`, `place_protective_stop`, `move_stop`,
+  `modify_bracket`, `cancel_order`) carry NO contract, deliberately: the AddOn
+  acts on what the account HOLDS (below), and a second name on the wire could
+  only disagree with it.
+
+### Exits act on the HELD contract (AddOn side, no wire change)
+
+- `close_position`: the contracts flattened are every contract of the root the
+  named account holds a position on, then every contract it has working orders
+  on; the front month only when it holds and works nothing
+  (`VLContractRoll.CloseContracts`). A front month NT8 cannot resolve no longer
+  refuses a close by itself. A limit exit (`limit_price`) is placed only when ONE
+  contract is held; two held months take the market flatten of all of them.
+- `place_protective_stop`: on the contract held on the position's side (two
+  months on that side: the one whose quantity equals the request, else the older
+  month); nothing held at all → the front month (as before); held only on the
+  OTHER side → not placed (`place_protective_stop_error`), a stop there would
+  open or add.
+- Bracket legs placed on a fill already used the entry order's own instrument.
+
+### `subscribed` on every rebuild + new fields (AddOn → Go)
+
+- The ACK is now sent by EVERY path that (re)opens subscriptions: `bars_subscribe`
+  AND the rebuild (`OnConnectionReconnected` — the NT8 reconnect, the watchdog's
+  75-min backstop, the fast guard, and the new front-month move) — one per symbol.
+- The watchdog asks NT8 for the front month once a minute; when it no longer
+  names the contract the subscriptions are on, it rebuilds (WARN `CONTRACT ROLL`),
+  and that rebuild's ACK names the new contract (Go's roll wave then purges the
+  ring and reseeds, as since 2026-09-10).
+- Additive fields: `front_month` (the contract an order resolves to at that
+  instant), `next_contract`, `next_roll_at_ms` (the NT8 PC's LOCAL midnight of the
+  rollover date, UTC epoch ms — NT8 compares that date with `DateTime.Now`),
+  `next_roll_date` (`yyyy-MM-dd`). The next contract is the first contract month
+  AFTER the one NT8 trades now (keyed on the month, not on "date after now": a
+  table date that has passed while NT8 has not switched is still reported).
+  Fields NT8 cannot give are OMITTED, never guessed.
+
+### `heartbeat.contracts` (AddOn → Go, every 30 s)
+
+`[{symbol, front_month, bars_contract, next_contract, next_roll_at_ms,
+next_roll_date}]` — one row per subscribed symbol. Go records it (and the ACK's
+fields) as the ORDER side of the contract (`TCPServer.OrderContract`), with its
+receipt time.
+
+### Go: the pre-roll gate (`trader/contract_preroll.go`, gate class `contract_preroll`)
+
+For an AddOn ≥ `MinAddonBuildContractRoll` (`2026-12-07-a`) NEW entries are
+refused (exits, stops, closes never ask): while no ACK has named the bars
+contract or no fresh report (≤ 95 s) has named the order contract; while they
+differ; and from **24 h** before NT8's next rollover until the bars and the orders
+both name the new contract — then NT8's next rollover is the following quarter
+and entries resume by themselves. Below that build (or when NT8 names no next
+rollover) a date window on the bars contract applies: third-Friday expiry − 8
+days through the expiry day. A mismatch that outlives 2 minutes raises the P0
+`contract_mismatch` (one owner push per episode, box-level). The boot line
+`📜 contract orders-vs-bars` and `/api/health nt8.<trader>.contract` show bars,
+orders, match, NT8's next rollover and the gate.
+
+### Compatibility (proven 2026-12-07)
+
+- OLD Go (6b1979a20) + NEW AddOn: the extra ACK/heartbeat fields are ignored, the
+  bars contract and build id are recorded as before, the link stays up, a
+  repeated same-contract ACK is not a roll (`TestOldGoReadsNewAddonFrames` run in
+  a copy of the live tree). Old Go sends no `contract`: the AddOn still refuses an
+  entry whose front month differs from its own bars (protective), otherwise places
+  it as before.
+- NEW Go + OLD AddOn: the old `HandleSignal` reads only named keys (`TryGetValue`),
+  so `contract` is ignored; the old AddOn sends no report, so Go's gate falls back
+  to the date window.

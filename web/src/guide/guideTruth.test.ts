@@ -291,7 +291,15 @@ describe('ADDON-CLOSE-ROUTING — Emergency Flat says what the AddOn does', () =
   const modal = web('src/components/trader/EmergencyFlatButton.tsx')
   it('the close is routed by the NAMED account and is a full Flatten (the code the text describes)', () => {
     expect(addon).toContain('closeTarget = FindAccountByName(namedAccount);')
-    expect(addon).toContain('closeTarget.Flatten(new[] { instrument });')
+    // CONTRACT ROLL (2026-12-07-a): the Flatten acts on the contracts the account
+    // HOLDS (or has orders on), never only the front month.
+    expect(addon).toContain('closeTarget.Flatten(closeInstruments.ToArray());')
+    expect(addon).toContain(
+      'List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument);'
+    )
+    expect(sectionText('buttons')).toContain(
+      'a December position is closed on December, not March'
+    )
     expect(expected).not.toBeNull()
     // The guide names the routing floor; the build Go expects is at or past it
     // (build ids compare bytewise — the ISO-date prefix is kept for that).
