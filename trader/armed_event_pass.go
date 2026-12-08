@@ -130,6 +130,12 @@ func (at *AutoTrader) runArmedEventLoop(l *armedEventLoop) {
 	// due (mentorPlacementDue is false on every non-mentor, non-armed state).
 	mentorTicker := time.NewTicker(mentorPlaceCadence)
 	defer mentorTicker.Stop()
+	// P2-C (2026-12-07) — the expiry sweep: every ~1 s, a WORKING mentor entry
+	// past its expiry (bar clock, or wall clock + 2 s grace) is cancelled even
+	// when no FINAL bar or scan would run a pass (mentor_expiry_sweep.go).
+	// Inert (one bool) for a non-mentor trader.
+	expiryTicker := time.NewTicker(mentorExpirySweepCadence)
+	defer expiryTicker.Stop()
 	for {
 		select {
 		case <-l.stop:
@@ -137,6 +143,11 @@ func (at *AutoTrader) runArmedEventLoop(l *armedEventLoop) {
 		case <-l.kick:
 		case <-mentorTicker.C:
 			if at.mentorPlacementCadencePass() {
+				l.passes.Add(1)
+			}
+			continue
+		case <-expiryTicker.C:
+			if at.mentorExpirySweepPass() {
 				l.passes.Add(1)
 			}
 			continue
@@ -176,6 +187,11 @@ func (at *AutoTrader) runArmedEventLoop(l *armedEventLoop) {
 		// dispatch. A non-mentor trader is untouched: mentorEventPassAt returns
 		// false at once and the armed pass below runs exactly as before.
 		if at.mentorEventPassAt(time.Now()) {
+			l.passes.Add(1)
+		}
+		// PEP MODE - the pep evaluator rides the same event loop on every FINAL
+		// 1m bar. Inert (returns false at once) unless pep mode is ON.
+		if at.pepEventPassAt(time.Now()) {
 			l.passes.Add(1)
 		}
 		ran := false

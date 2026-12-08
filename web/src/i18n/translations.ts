@@ -1311,6 +1311,17 @@ export const translations = {
       modelUpdateFailed: 'Update failed',
       save: 'Save',
       loading: 'Loading...',
+      tradeAlertsTitle: 'Trade alerts',
+      tradeAlertsDesc:
+        'One message when a position opens, is added to, partly closes or closes: trader, side, contracts, fill price, stop, target, setup, account; on the exit the P&L (the dashboard number) and the trader’s total for today. Separate from the ops alerts and their budget.',
+      tradeAlertsEnvOff:
+        'Turned off for every trader by TRADE_ALERTS=off in the bot’s environment.',
+      tradeAlertsOn: 'On',
+      tradeAlertsOff: 'Off',
+      tradeAlertsSaved: 'Trade alerts updated',
+      tradeAlertsSaveFailed: 'Could not save the trade alert switch',
+      tradeAlertsLoadFailed: 'Trade alert switches could not be read',
+      tradeAlertsNoTraders: 'No traders yet',
     },
 
     // TraderConfigViewModal
@@ -2570,6 +2581,16 @@ export const translations = {
       modelUpdateFailed: '更新失败',
       save: '保存',
       loading: '加载中...',
+      tradeAlertsTitle: '交易提醒',
+      tradeAlertsDesc:
+        '持仓开仓、加仓、部分平仓或平仓时各发送一条消息：交易员、方向、合约数、成交价、止损、目标、策略、账户；平仓时附盈亏（与仪表盘相同）和该交易员今日合计。与运维告警及其额度分开。',
+      tradeAlertsEnvOff: '机器人环境变量 TRADE_ALERTS=off 已为所有交易员关闭。',
+      tradeAlertsOn: '开',
+      tradeAlertsOff: '关',
+      tradeAlertsSaved: '交易提醒已更新',
+      tradeAlertsSaveFailed: '交易提醒开关保存失败',
+      tradeAlertsLoadFailed: '无法读取交易提醒开关',
+      tradeAlertsNoTraders: '暂无交易员',
     },
 
     traderConfigView: {
@@ -3798,6 +3819,17 @@ export const translations = {
       modelUpdateFailed: 'Gagal memperbarui',
       save: 'Simpan',
       loading: 'Memuat...',
+      tradeAlertsTitle: 'Notifikasi trade',
+      tradeAlertsDesc:
+        'Satu pesan saat posisi dibuka, ditambah, ditutup sebagian atau ditutup: trader, arah, kontrak, harga fill, stop, target, setup, akun; saat keluar P&L (angka dashboard) dan total trader hari ini. Terpisah dari notifikasi ops dan kuotanya.',
+      tradeAlertsEnvOff:
+        'Dimatikan untuk semua trader oleh TRADE_ALERTS=off di environment bot.',
+      tradeAlertsOn: 'Aktif',
+      tradeAlertsOff: 'Mati',
+      tradeAlertsSaved: 'Notifikasi trade diperbarui',
+      tradeAlertsSaveFailed: 'Gagal menyimpan saklar notifikasi trade',
+      tradeAlertsLoadFailed: 'Saklar notifikasi trade tidak dapat dibaca',
+      tradeAlertsNoTraders: 'Belum ada trader',
     },
 
     traderConfigView: {

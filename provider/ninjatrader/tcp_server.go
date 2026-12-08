@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vl/kernel"
 	"vl/telemetry"
 )
 
@@ -104,7 +105,16 @@ type TCPServer struct {
 	// acceptClock is a test-only seam for the accept instant (DEADMAN-ACCEPT-NS:
 	// a test states its own so a snapshot received in the SAME millisecond but
 	// BEFORE the accept is deterministic). nil = time.Now in production.
-	acceptClock func() time.Time
+	// atomic (m456-mainack): the test installs it while the accept goroutine is
+	// already running, so a plain field is a data race (-race).
+	acceptClock atomic.Pointer[func() time.Time]
+
+	// receiptClock is a test-only seam for the RECEIVE instant of the frames the
+	// protection evidence is ordered by (order_snapshot, positions, entry
+	// receipts) — spec look-twice 2026-11-24 "use an injectable clock". nil =
+	// time.Now in production. See ReceiptNow. atomic: installed while the read
+	// loop is already running.
+	receiptClock atomic.Pointer[func() time.Time]
 
 	// E7 capability handshake (2026-08-30): the far-side AddOn's build id,
 	// reported on every heartbeat. Empty until the first heartbeat carries it.
@@ -128,6 +138,10 @@ type TCPServer struct {
 	// can vouch for SIM accounts after a restart with NT8 closed). Optional for
 	// the same reason as orderSnapCB.
 	accountsCB func([]AccountInfo)
+	// positionsCB (m433) is the optional persistence hook for the positions
+	// frame: the account and how many NON-FLAT positions it carried. nil = no
+	// store wired (tests). It never gates the in-memory cache.
+	positionsCB func(account string, openCount int)
 
 	// FIX-DOUBLE-ENTRY (CTO ruling, 2026-09-26) — reconnect-relative broker
 	// truth for attempted entry frames (see attempted_guard.go). Never cleared
@@ -191,6 +205,7 @@ type TCPServer struct {
 	// socket read (which would block heartbeats → spurious reconnect).
 	barCache      *BarCache
 	barIngestCh   chan barIngestMsg
+	ingestEnqMu   sync.Mutex           // m416: serialises live enqueue + final-preserving eviction
 	barsSubscribe BarsSubscribePayload // sent on each (re)connect after flushPending
 	barsSubMu     sync.RWMutex         // protects barsSubscribe + extraBarsSymbols
 	// P5.1 — EXTRA symbol roots auto-subscribed alongside the primary on each
@@ -217,10 +232,34 @@ type TCPServer struct {
 	// arrives (a pre-P5.3 AddOn never acks → stays pending; bars still flow).
 	subStateMu sync.RWMutex
 	// ROLL WAVE — the last contract each symbol's ACK named, and observed rolls.
-	rollMu    sync.RWMutex
-	lastNamed map[string]string
-	rolls     map[string]rollEvent
-	subStates map[string]SymbolSubState
+	rollMu sync.RWMutex
+	// ringRollMu (audit-fix R3 F1) orders a roll against the drain: observeContract
+	// holds it across "name the new contract + purge the ring", applyBarIngest
+	// across "compare the frame's contract with the current one + write the ring".
+	// Without it a frame judged current a moment before the purge could still be
+	// written into the purged ring.
+	ringRollMu sync.Mutex
+	lastNamed  map[string]string
+	// everNamed (audit-fix R4 G3): every contract an ACK has named per symbol
+	// this process (guarded by rollMu). A frame on a contract named before and
+	// no longer current is on a RETIRED contract (dropped at drain); a frame on
+	// a contract NO ACK has named yet is held (heldFrames) until its ACK lands.
+	everNamed map[string]map[string]bool
+	// heldFrames (audit-fix R4 G3): ingest messages naming a contract no ACK
+	// has named yet, per symbol, in arrival order (guarded by ringRollMu,
+	// bounded by heldFramesCap). Applied right after the purge when an ACK
+	// names their contract; dropped (counted) when an ACK names another.
+	heldFrames map[string][]barIngestMsg
+	rolls      map[string]rollEvent
+	// CONTRACT ROLL (AddOn 2026-12-07-a) — the AddOn's latest order-contract report
+	// per symbol (front month, its bars contract, NT8's next rollover), from the
+	// subscribed ACK and every heartbeat. Guarded by rollMu.
+	orderFacts map[string]OrderContractFact
+	subStates  map[string]SymbolSubState
+	// contractEps (audit-fix R4 G6): box-level episode starts of held-entries
+	// contract states, shared by every trader on this server.
+	contractEpMu sync.Mutex
+	contractEps  map[string]time.Time
 
 	// HISTORY IMPORT (wave 101) — request-id-keyed streams for the
 	// bars_history_data / bars_history_error frames. Nothing here feeds the
@@ -236,6 +275,10 @@ type TCPServer struct {
 	// TCPTrader.GetBalance once the first frame arrives.
 	acctMu       sync.RWMutex
 	acctBalances map[string]AccountBalancePayload // per-account snapshots keyed by account name (Issue 2A)
+	// acctBalancesReceived is each balance frame's LOCAL receipt time (real
+	// account 2026-11-29, review P3-8): the broker-truth loss check refuses a
+	// stale one. Guarded by acctMu, written beside acctBalances.
+	acctBalancesReceived map[string]time.Time
 	// Open-position read-back (positions frame) — per-account CURRENT open
 	// positions reported by the C# AddOn. Replaces the fill-only inference so
 	// GetPositions reflects NT8 truth across account switch-back + manual trades.
@@ -249,6 +292,19 @@ type TCPServer struct {
 	// (symbol, account). Lives on the SERVER so adapter replacement (trader
 	// reload) cannot forget which flat snapshots predate an entry.
 	entryReceipts map[string]*entryReceiptState
+	// exitReceipts (look-twice A) — the exit twin: the receive instant of the
+	// newest EXIT fill per (symbol, account). Evidence only; GetPositions does
+	// not read it. See exit_receipt.go.
+	exitReceipts map[string]*exitReceiptState
+	// positionLevels (look-twice) — account -> symbol|side: a positions frame
+	// written late is told by the smaller one before it. late_frame.go. acctMu.
+	positionLevels map[string]map[string]positionLevel
+	// closeSent / stopSent (look-twice B rule 3) — when WE last sent a
+	// close_position / place_protective_stop per (symbol, account). acctMu.
+	closeSent map[string]time.Time
+	stopSent  map[string]time.Time
+	// ownCloses (look-twice C) — the closes we sent, see own_close_log.go. acctMu.
+	ownCloses map[string][]OwnClose
 
 	// Plan 4 Stage 4 — available accounts discovered by the C# AddOn
 	// (accounts_list frame). Emitted on connect and on account change.
@@ -279,7 +335,8 @@ type TCPServer struct {
 	conn          net.Conn
 	pendingConn   net.Conn // connect-key mode only: the unauthenticated dial
 	lastAckTime   time.Time
-	staleOverride time.Duration // test hook: 0 means use TCPStaleSignalAge
+	hbLink        *heartbeatLink // look-twice B: heartbeat/ack accounting of the PUBLISHED conn (link_probe.go)
+	staleOverride time.Duration  // test hook: 0 means use TCPStaleSignalAge
 
 	// U21 — rate-limit the "connect_key refused" warn to once per peer per
 	// minute (a wrong-key AddOn reconnecting every 5 s must not flood the
@@ -319,6 +376,12 @@ type TCPServer struct {
 	// owner-declared set (never signal-self-registered). Guarded by boundAcctMu.
 	boundAcctMu   sync.Mutex
 	boundAccounts map[string]bool
+
+	// Real NT8 account per trader (2026-11-29, real_account_auth.go): the
+	// owner-confirmed real account set, its seq and the AddOn's ack. Guarded
+	// by realAuthMu (never take connMu while holding it).
+	realAuthMu sync.Mutex
+	realAuth   realAuthState
 }
 
 // pendingOpsCap bounds the echo-verify registry so a run of un-retired ops can never
@@ -823,8 +886,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 		barCache:              NewBarCache(0),
 		barIngestCh:           make(chan barIngestMsg, ingestQueueCap()),
 		acctBalances:          make(map[string]AccountBalancePayload),
+		acctBalancesReceived:  make(map[string]time.Time),
 		acctPositionsReceived: make(map[string]time.Time),
 		entryReceipts:         make(map[string]*entryReceiptState),
+		exitReceipts:          make(map[string]*exitReceiptState),
 		acctPositions:         make(map[string][]OpenPosition),
 		barsSubscribe: BarsSubscribePayload{
 			Symbol:     defaultAutoBarsSymbol,
@@ -832,6 +897,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 			BarsBack:   defaultAutoBarsBack,
 		},
 		logger: logger,
+		// Real account (2026-11-29, review P2-1): the seq is seeded PER PROCESS
+		// from the clock, so a restarted bot never sends a lower seq than the
+		// process before it, and the first (possibly empty) set is never seq 0.
+		realAuth: realAuthState{seq: realAuthSeqSeed()},
 	}
 }
 
@@ -871,6 +940,22 @@ func (s *TCPServer) AccountStateFor(account string) (AccountBalancePayload, bool
 	}
 	p, ok := s.acctBalances[account]
 	return p, ok
+}
+
+// AccountStateReceivedFor is AccountStateFor plus the frame's LOCAL receipt
+// time, read under the same lock (real account 2026-11-29, review P3-8). A
+// balance seeded without a time reads the zero time (= not fresh).
+func (s *TCPServer) AccountStateReceivedFor(account string) (AccountBalancePayload, time.Time, bool) {
+	s.acctMu.RLock()
+	defer s.acctMu.RUnlock()
+	if account == "" || s.acctBalances == nil {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	p, ok := s.acctBalances[account]
+	if !ok {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	return p, s.acctBalancesReceived[account], true
 }
 
 // PositionsFor returns the latest open-position snapshot for an account and
@@ -945,6 +1030,11 @@ func (s *TCPServer) SetAccountsList(accounts []AccountInfo, current string) {
 // wiring time; nil disables persistence (a store failure must never cost the
 // wire its account list).
 func (s *TCPServer) SetAccountsSink(fn func([]AccountInfo)) { s.accountsCB = fn }
+
+// SetPositionsSink installs the positions persistence hook (m433). Called once
+// at wiring time; nil disables persistence. A store failure must never cost the
+// wire its positions cache.
+func (s *TCPServer) SetPositionsSink(fn func(account string, openCount int)) { s.positionsCB = fn }
 
 // SetBarsSubscribe overrides the auto-subscribe parameters sent on each
 // (re)connect. Stage 3 will call this with the active strategy's
@@ -1397,6 +1487,16 @@ func (s *TCPServer) SendSignal(payload SignalPayload) error {
 	if err := s.checkSignalAge(payload, time.Now()); err != nil {
 		return err
 	}
+	// CONTRACT ROLL (AddOn 2026-12-07-a) — every ENTRY names the contract the bot's
+	// bars are on (the subscribed ACK's name), stamped HERE, the one chokepoint all
+	// entry kinds pass. The AddOn refuses it unless NT8's front month and its own
+	// bars contract name the same. No ACK yet = no name (the pre-roll gate has
+	// already refused a proven AddOn's entry in that state).
+	if payload.Contract == "" {
+		if f, ok := s.CurrentContract(payload.Symbol); ok {
+			payload.Contract = f.Contract
+		}
+	}
 	// A2 (G1) — stamp the monotonic seq + register (trader_id, account, signal_id)
 	// so the AddOn's echo on the paired ack/fill/close can be verified.
 	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID)
@@ -1415,16 +1515,7 @@ func (s *TCPServer) SendSignal(payload SignalPayload) error {
 // Unlike SendSignal it is NOT queued — a close is an immediate command; if no
 // client is connected it errors so the caller can report it.
 func (s *TCPServer) SendClosePosition(payload ClosePositionPayload) error {
-	c := s.connectedAuthed()
-	if c == nil {
-		return fmt.Errorf("ninjatrader/tcp: no NT client connected")
-	}
-	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID) // A2 (G1)
-	s.writeMu.Lock()
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := WriteFrame(c, FrameClosePosition, payload)
-	s.writeMu.Unlock()
-	return err
+	return s.SendClosePositionIf(payload, nil)
 }
 
 // SendMoveStop asks the AddOn to move a resting stop to a new price without
@@ -1447,16 +1538,7 @@ func (s *TCPServer) SendMoveStop(payload MoveStopPayload) error {
 // resting limit entry and/or its bracket legs. Immediate command.
 // SendPlaceProtectiveStop puts a standalone protective stop on the wire (D5).
 func (s *TCPServer) SendPlaceProtectiveStop(payload PlaceProtectiveStopPayload) error {
-	c := s.connectedAuthed()
-	if c == nil {
-		return fmt.Errorf("ninjatrader/tcp: no NT client connected")
-	}
-	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID)
-	s.writeMu.Lock()
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := WriteFrame(c, FramePlaceProtectiveStop, payload)
-	s.writeMu.Unlock()
-	return err
+	return s.SendPlaceProtectiveStopIf(payload, nil)
 }
 
 func (s *TCPServer) SendCancelOrder(payload CancelOrderPayload) error {
@@ -1636,6 +1718,7 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 	if s.acctPositionsReceived == nil {
 		s.acctPositionsReceived = make(map[string]time.Time)
 	}
+	s.notePositionLevelsLocked(account, ps, receivedAt)
 	s.acctPositions[account] = ps
 	s.acctPositionsReceived[account] = receivedAt
 	s.acctMu.Unlock()
@@ -1644,11 +1727,21 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 // SeedAccountBalanceForTest injects a per-account balance snapshot (normally set
 // by account_balance frames). Tests only.
 func (s *TCPServer) SeedAccountBalanceForTest(account string, p AccountBalancePayload) {
+	s.SeedAccountBalanceForTestAt(account, p, time.Now())
+}
+
+// SeedAccountBalanceForTestAt is the seamed twin: the receipt instant is
+// passed IN. Tests only.
+func (s *TCPServer) SeedAccountBalanceForTestAt(account string, p AccountBalancePayload, receivedAt time.Time) {
 	s.acctMu.Lock()
 	if s.acctBalances == nil {
 		s.acctBalances = make(map[string]AccountBalancePayload)
 	}
+	if s.acctBalancesReceived == nil {
+		s.acctBalancesReceived = make(map[string]time.Time)
+	}
 	s.acctBalances[account] = p
+	s.acctBalancesReceived[account] = receivedAt
 	s.acctMu.Unlock()
 }
 
@@ -1720,6 +1813,10 @@ func (s *TCPServer) acceptLoop(ctx context.Context) {
 		}
 
 		// No key (owner box): publish at accept, byte-identical to today.
+		// m456-mainack: the accept instant is read BEFORE connMu (the test seam may
+		// block) and the connection record is begun INSIDE the same critical section
+		// that publishes s.conn, so "connected" and "its record" appear together.
+		acceptAt := s.acceptNow()
 		s.connMu.Lock()
 		if s.conn != nil {
 			s.logger.Warn("tcp_server: rejecting concurrent client", "addr", c.RemoteAddr())
@@ -1728,12 +1825,13 @@ func (s *TCPServer) acceptLoop(ctx context.Context) {
 			continue
 		}
 		s.conn = c
+		s.hbLink = newHeartbeatLink()
 		s.lastAckTime = time.Now()
 		s.lastFrameUnixMs.Store(time.Now().UnixMilli()) // B11: a fresh conn restarts the read-idle clock
+		s.beginConnectionRecord(c, acceptAt)            // W-ONE-BUTTON M2 site 7 (lock order connMu → maint.mu)
 		s.connMu.Unlock()
-		s.beginConnectionRecord(c, s.acceptNow()) // W-ONE-BUTTON M2 site 7
-		s.attempted.noteReconnect(time.Now())     // FIX-DOUBLE-ENTRY: reconnect instant for fresh-truth checks
-		s.barCache.NoteReconnect(time.Now())      // WAVE 26: arm the stale-print guard for the AddOn's reloaded-series re-emit
+		s.attempted.noteReconnect(time.Now()) // FIX-DOUBLE-ENTRY: reconnect instant for fresh-truth checks
+		s.barCache.NoteReconnect(time.Now())  // WAVE 26: arm the stale-print guard for the AddOn's reloaded-series re-emit
 
 		s.logger.Info("tcp_server: client connected", "addr", c.RemoteAddr())
 		s.wg.Add(2)
@@ -1752,6 +1850,11 @@ func (s *TCPServer) sendPostAccept(c net.Conn) {
 	// A3 (G2) — declare the bound-account allowlist BEFORE flushing any queued
 	// signals, so the AddOn's allowlist is established before it can execute one.
 	s.sendAccountAllowlist(c)
+	// Real account (2026-11-29) — the owner-confirmed real account set, right
+	// AFTER the allow-list (the AddOn checks both) and BEFORE the flush. Sent
+	// on every connect, even empty: an AddOn restart starts with no real
+	// account and only this re-send gives the confirmation back.
+	s.sendRealAccountAuth(c)
 	// W-ONE-BUTTON M2 site 7 — a held installation tells the AddOn BEFORE
 	// the flush (which itself drops queued entries while held).
 	s.pushMaintenance(c, time.Now())
@@ -1934,45 +2037,242 @@ func (s *TCPServer) drainBarIngest(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case msg := <-s.barIngestCh:
-			if msg.historical {
-				s.barCache.SeedHistorical(msg.symbol, msg.timeframe, msg.bars)
-			} else {
-				s.barCache.Upsert(msg.symbol, msg.timeframe, msg.bars)
-				// LIVE-only fan-out to deterministic evaluators (two-picture
-				// mode). Historical replays must NOT mint opportunities.
-				//
-				// W4/D24: neither may a frame that reached us long after it was
-				// emitted. It is real data and the cache write above keeps it,
-				// but a backlogged queue draining all at once must not present
-				// old prices as news.
-				if liveFrameTooOld(msg.bars, time.Now().UnixMilli()) {
-					staleLiveFrames.Add(1)
-					if n := staleLiveFrames.Load(); n%100 == 1 {
-						s.logger.Warn("picture-htf: bar_update frame refused as a live entry event — too old; cached, not traded",
-							"max_age_ms", LiveFrameMaxAgeMs, "refused_total", n, "symbol", msg.symbol, "timeframe", msg.timeframe)
-					}
-				} else {
-					fanOutLiveBars(msg.symbol, msg.timeframe, msg.contract, msg.bars)
-				}
-			}
-			// Bar persistence (2026-08-26) — fan-out AFTER the cache write, in
-			// its own goroutine: a slow/failing DB must never stall the drain
-			// (backpressure invariant) or the socket read loop.
-			//
-			// The AddOn DOES re-emit the just-closed bar at the boundary
-			// (VLBarsSubscriptionManager.cs:539-551) and the cache finalises it,
-			// so live candidates come from the cache tail — the cache always
-			// holds the final closed bars. Historical replays persist from the
-			// frame batch.
-			var persistBars []Bar
-			if msg.historical {
-				persistBars = ClosedBarsOnly(msg.bars, msg.timeframe, time.Now().UnixMilli())
-			} else {
-				persistBars = ClosedCacheTail(s.barCache.Get, msg.symbol, msg.timeframe, time.Now().UnixMilli(), 8)
-			}
-			fanOutBarPersist(s.logger.Warn, msg.historical, msg.symbol, msg.timeframe, persistBars)
+			s.applyBarIngest(msg)
 		}
 	}
+}
+
+// applyBarIngest is ONE drained ingest message: the ring write, the live
+// fan-out and the persist hand-off. drainBarIngest calls it for every message;
+// it is a function so the roll pins drive the PRODUCTION body (A29).
+func (s *TCPServer) applyBarIngest(msg barIngestMsg) {
+	// AUDIT-FIX R3 F1 — A FRAME IS APPLIED ONLY ON ITS OWN CONTRACT. The roll ACK
+	// is handled on the READER goroutine (observeContract purges the ring there)
+	// while frames read before it wait in this channel; a December frame drained
+	// after the March ACK used to land in the purged ring as a live bar, be kept
+	// over March's replay, and be persisted as March (2026-09-14 10:26-10:33 CT:
+	// 8 September bars under December). Now: a frame whose contract is a RETIRED
+	// one (an ACK named it before; another ACK named a newer one since) is
+	// DROPPED (counted, said), and every bar that is applied carries its frame's
+	// contract into the ring and the store.
+	// AUDIT-FIX R4 G3 — a frame naming a contract NO ACK has named yet is not
+	// stale, it is EARLY: NT8 runs the historical callbacks on its own threads,
+	// and the new contract's replay could reach the wire before its ACK. It is
+	// HELD and applied right after the purge when its ACK lands
+	// (observeContractFrom), never dropped and never written into the ring the
+	// ACK is about to purge. The reference is the contract the last ACK NAMED
+	// (lastNamed), not the subscription state: after a Go reconnect the state
+	// reads "pending" until the ACK, and a new-contract frame in that window
+	// used to be applied and then purged by its own ACK.
+	s.ringRollMu.Lock()
+	switch verdict, cur := s.frameContractVerdictLocked(msg); verdict {
+	case frameHold:
+		// The data-truth contract guard (m446) SEES a held frame as it saw a
+		// dropped one: two contracts were on the wire (the ACK that releases it
+		// resets the trackers with the purge and notes it again when written).
+		// Noted BEFORE the unlock: once held, the frame's bars belong to the
+		// releasing ACK (it stamps them on the reader goroutine) — the R4 G4
+		// race test caught the note reading them after the unlock.
+		if msg.historical {
+			histContracts.note(msg.symbol, msg.contract, msg.bars)
+		} else {
+			liveContracts.note(msg.symbol, msg.contract, msg.bars)
+		}
+		held, overflow := s.holdFrameLocked(msg)
+		s.ringRollMu.Unlock()
+		n := heldContractFrames.Add(1)
+		if overflow {
+			heldContractFramesDropped.Add(1)
+		}
+		if n <= 3 || n%100 == 0 || overflow {
+			s.logger.Warn("📜 bars: frame on a contract NO subscribed ACK has named yet HELD — applied when its ACK lands, never written into the ring that ACK purges (audit-fix R4 G3)",
+				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "last_named", cur,
+				"historical", msg.historical, "bars", len(msg.bars), "held_now", held, "held_total", n, "oldest_dropped_cap", overflow)
+		}
+		return
+	case frameDrop:
+		s.ringRollMu.Unlock()
+		// The data-truth contract guard (m446) still SEES the frame: it is
+		// evidence that two contracts were on the wire, recorded exactly as
+		// before this fix; only the ring and the store are kept clean.
+		if msg.historical {
+			histContracts.note(msg.symbol, msg.contract, msg.bars)
+		} else {
+			liveContracts.note(msg.symbol, msg.contract, msg.bars)
+		}
+		n := staleContractFrames.Add(1)
+		if n <= 3 || n%100 == 0 {
+			s.logger.Warn("📜 bars: frame on a contract that is no longer current DROPPED — queued before the roll ACK, never written to the ring or the store (audit-fix R3 F1)",
+				"symbol", msg.symbol, "timeframe", msg.timeframe, "frame_contract", msg.contract, "current", cur,
+				"historical", msg.historical, "bars", len(msg.bars), "dropped_total", n)
+		}
+		return
+	}
+	liveOut, persistBars := s.writeRingLocked(&msg)
+	s.ringRollMu.Unlock()
+	// The evaluators and the persist queue never run under ringRollMu (a slow
+	// consumer must not hold up the reader goroutine's roll handling).
+	s.fanOutIngest(msg, liveOut, persistBars)
+}
+
+type frameContractVerdict int
+
+const (
+	frameApply frameContractVerdict = iota
+	frameDrop                       // on a RETIRED contract (R3 F1)
+	frameHold                       // on a contract no ACK has named yet (R4 G3)
+)
+
+// frameContractVerdictLocked judges one ingest message against the contract the
+// last ACK named for its symbol. Caller holds ringRollMu. cur is that contract.
+func (s *TCPServer) frameContractVerdictLocked(msg barIngestMsg) (frameContractVerdict, string) {
+	fc := strings.TrimSpace(msg.contract)
+	if fc == "" {
+		return frameApply, "" // an older AddOn that names no contract: nothing to judge
+	}
+	key := strings.ToUpper(strings.TrimSpace(msg.symbol))
+	s.rollMu.RLock()
+	defer s.rollMu.RUnlock()
+	cur := strings.TrimSpace(s.lastNamed[key])
+	if cur == "" || strings.EqualFold(fc, cur) {
+		return frameApply, cur // no ACK named anything yet, or the current contract
+	}
+	for c := range s.everNamed[key] {
+		if strings.EqualFold(c, fc) {
+			return frameDrop, cur
+		}
+	}
+	return frameHold, cur
+}
+
+// heldFramesCap bounds the frames held per symbol for a contract no ACK has
+// named (audit-fix R4 G3). A roll's replay is one historical batch per
+// timeframe plus a few live frames; past the cap the OLDEST held is dropped.
+const heldFramesCap = 256
+
+// heldContractFrames counts frames held for a not-yet-ACKed contract;
+// heldContractFramesDropped those dropped (cap overflow, or an ACK that named
+// another contract). Never reset.
+var heldContractFrames, heldContractFramesDropped, heldContractFramesApplied atomic.Int64
+
+// HeldContractFrames: held / applied on their ACK / dropped, since boot.
+func HeldContractFrames() (held, applied, dropped int64) {
+	return heldContractFrames.Load(), heldContractFramesApplied.Load(), heldContractFramesDropped.Load()
+}
+
+// holdFrameLocked appends msg to its symbol's held list. Caller holds ringRollMu.
+func (s *TCPServer) holdFrameLocked(msg barIngestMsg) (held int, overflow bool) {
+	key := strings.ToUpper(strings.TrimSpace(msg.symbol))
+	if s.heldFrames == nil {
+		s.heldFrames = make(map[string][]barIngestMsg)
+	}
+	msg.bars = append([]Bar(nil), msg.bars...) // the held frame owns its bars
+	q := append(s.heldFrames[key], msg)
+	if len(q) > heldFramesCap {
+		q = append([]barIngestMsg(nil), q[len(q)-heldFramesCap:]...)
+		overflow = true
+	}
+	s.heldFrames[key] = q
+	return len(q), overflow
+}
+
+// takeHeldLocked removes the symbol's held frames and returns those naming
+// contract (in arrival order) and how many named another one. Caller holds
+// ringRollMu.
+func (s *TCPServer) takeHeldLocked(key, contract string) (apply []barIngestMsg, dropped int) {
+	q := s.heldFrames[key]
+	if len(q) == 0 {
+		return nil, 0
+	}
+	delete(s.heldFrames, key)
+	for _, m := range q {
+		if strings.EqualFold(strings.TrimSpace(m.contract), strings.TrimSpace(contract)) {
+			apply = append(apply, m)
+		} else {
+			dropped++
+		}
+	}
+	return apply, dropped
+}
+
+// writeRingLocked is the ring half of one applied ingest message: stamp every
+// bar with the frame's contract, write the ring, note the contract (m446) and
+// pick the persist batch. Caller holds ringRollMu.
+func (s *TCPServer) writeRingLocked(msg *barIngestMsg) (liveOut bool, persistBars []Bar) {
+	if c := strings.TrimSpace(msg.contract); c != "" {
+		for i := range msg.bars {
+			msg.bars[i].Contract = c
+		}
+	}
+	if msg.historical {
+		s.barCache.SeedHistorical(msg.symbol, msg.timeframe, msg.bars)
+		histContracts.note(msg.symbol, msg.contract, msg.bars) // m446: the seed's contract
+	} else {
+		s.barCache.Upsert(msg.symbol, msg.timeframe, msg.bars)
+		liveContracts.note(msg.symbol, msg.contract, msg.bars) // m446: contract-roll guard
+		// LIVE-only fan-out to deterministic evaluators (two-picture
+		// mode). Historical replays must NOT mint opportunities.
+		//
+		// W4/D24: neither may a frame that reached us long after it was
+		// emitted. It is real data and the cache write above keeps it,
+		// but a backlogged queue draining all at once must not present
+		// old prices as news.
+		if liveFrameTooOld(msg.bars, time.Now().UnixMilli()) {
+			staleLiveFrames.Add(1)
+			if n := staleLiveFrames.Load(); n%100 == 1 {
+				s.logger.Warn("picture-htf: bar_update frame refused as a live entry event — too old; cached, not traded",
+					"max_age_ms", LiveFrameMaxAgeMs, "refused_total", n, "symbol", msg.symbol, "timeframe", msg.timeframe)
+			}
+		} else {
+			liveOut = true
+		}
+	}
+	// Bar persistence (2026-08-26) — fan-out AFTER the cache write, in
+	// its own goroutine: a slow/failing DB must never stall the drain
+	// (backpressure invariant) or the socket read loop.
+	//
+	// The AddOn DOES re-emit the just-closed bar at the boundary
+	// (VLBarsSubscriptionManager.cs:539-551) and the cache finalises it,
+	// so live candidates come from the cache tail — the cache always
+	// holds the final closed bars. Historical replays persist from the
+	// frame batch.
+	if msg.historical {
+		persistBars = ClosedBarsOnly(msg.bars, msg.timeframe, time.Now().UnixMilli())
+	} else {
+		persistBars = ClosedCacheTail(s.barCache.Get, msg.symbol, msg.timeframe, time.Now().UnixMilli(), 8)
+	}
+	return liveOut, persistBars
+}
+
+// fanOutIngest is the consumer half of one applied ingest message (never under
+// ringRollMu): the live evaluators and the persist queue.
+func (s *TCPServer) fanOutIngest(msg barIngestMsg, liveOut bool, persistBars []Bar) {
+	if liveOut {
+		fanOutLiveBars(msg.symbol, msg.timeframe, msg.contract, msg.bars)
+	}
+	fanOutBarPersist(s.logger.Warn, msg.historical, msg.symbol, msg.timeframe, persistBars)
+}
+
+// staleContractFrames counts ingest frames dropped at drain because their
+// contract was no longer the current one (audit-fix R3 F1). Never reset.
+var staleContractFrames atomic.Int64
+
+// StaleContractFramesDropped is that count since boot.
+func StaleContractFramesDropped() int64 { return staleContractFrames.Load() }
+
+// frameContractAtEnqueue is the contract an ingest message carries: the frame's
+// own `contract` (every bar frame names it since the 2026-09-11 AddOn), else —
+// an older AddOn — the contract CURRENT at enqueue. Enqueue runs on the reader
+// goroutine, in wire order with the roll ACK, so "current at enqueue" is the
+// contract the frame was sent on; "current at drain" is not (audit-fix R3 F1).
+func (s *TCPServer) frameContractAtEnqueue(symbol, contract string) string {
+	if c := strings.TrimSpace(contract); c != "" {
+		return c
+	}
+	if f, ok := s.CurrentContract(symbol); ok {
+		return f.Contract
+	}
+	return ""
 }
 
 // enqueueBarUpdate posts a bar_update to the ingest channel using a
@@ -1996,12 +2296,25 @@ var (
 // sampleIngestDepth updates the peak-depth high-water mark and resets it at
 // the CME 17:00 CT session roll (per-session peak, FORENSICS HYGIENE).
 func sampleIngestDepth(depth int) {
-	now := time.Now()
-	day := int64(now.Year()*10000 + int(now.Month())*100 + now.Day())
-	if now.Hour() == 17 {
-		if ingestPeakDay.CompareAndSwap(ingestPeakDay.Load(), day) && ingestPeakDay.Load() == day {
-			ingestPeakDepth.Store(0)
-		}
+	sampleIngestDepthAt(depth, time.Now())
+}
+
+// sampleIngestDepthAt is sampleIngestDepth with an explicit `now` seam so a
+// pin can drive the 17:00 roll deterministically (#36, m220).
+func sampleIngestDepthAt(depth int, now time.Time) {
+	// The session day is the 17:00 CT roll date, NOT the host-local calendar
+	// day — the old code read host-local now.Hour() and would also mis-reset
+	// on a box whose TZ is not America/Chicago.
+	sd := kernel.CMESessionDayStart(now)
+	day := int64(sd.Year()*10000 + int(sd.Month())*100 + sd.Day())
+	// Reset ONCE per session roll: CAS against the PREVIOUSLY stored day. The
+	// old pattern CompareAndSwap(ingestPeakDay.Load(), day) fed its own fresh
+	// Load back as the "old" value, so it succeeded on EVERY call for the whole
+	// 17:00 hour and zeroed the peak exactly during the reopen burst — when the
+	// high-water mark is most valuable.
+	prev := ingestPeakDay.Load()
+	if prev != day && ingestPeakDay.CompareAndSwap(prev, day) {
+		ingestPeakDepth.Store(0)
 	}
 	for {
 		cur := ingestPeakDepth.Load()
@@ -2015,7 +2328,12 @@ func (s *TCPServer) enqueueBarUpdate(symbol, timeframe, contract string, bars []
 	// Stamp the live-feed freshness signal (IsFeedConnected uses it to override a
 	// stale edge-triggered feed_status). Cheap atomic store on the hot path.
 	s.lastBarNano.Store(time.Now().UnixNano())
+	contract = s.frameContractAtEnqueue(symbol, contract)
 	msg := barIngestMsg{historical: false, symbol: symbol, timeframe: timeframe, contract: contract, bars: bars}
+	// m416: every live producer serialises here so the full-queue eviction below
+	// can pop and re-push without another producer interleaving.
+	s.ingestEnqMu.Lock()
+	defer s.ingestEnqMu.Unlock()
 	select {
 	case s.barIngestCh <- msg:
 		sampleIngestDepth(len(s.barIngestCh))
@@ -2026,20 +2344,96 @@ func (s *TCPServer) enqueueBarUpdate(symbol, timeframe, contract string, bars []
 		return
 	default:
 	}
-	// Channel full — drop oldest (counted, summarized 1-line/min), retry.
+	// Channel full — evict (counted, summarized 1-line/min), retry.
 	sampleIngestDepth(len(s.barIngestCh))
-	select {
-	case <-s.barIngestCh:
-		ingestDropOld.Add(1)
-		ingestDropSummary()
-	default:
+	s.evictForIngest(msg)
+}
+
+// barsCarryFinal reports whether any bar in the frame is the AddOn's one-shot
+// close (final=true). Losing such a frame loses the only proof the minute
+// closed (m416: M415 root cause).
+func barsCarryFinal(bars []Bar) bool {
+	for i := range bars {
+		if bars[i].Final {
+			return true
+		}
 	}
-	select {
-	case s.barIngestCh <- msg:
-	default:
+	return false
+}
+
+// evictForIngest makes room for msg on a FULL ingest channel without ever
+// discarding a frame that carries a final bar while a non-final frame is
+// queued (m416 B). It pops from the head: the first non-final frame is the
+// victim (dropped, counted as the usual drop-oldest); final-carrying frames
+// popped on the way are re-queued behind the survivors (final_kept). Overload
+// may therefore deliver a kept final slightly later than its neighbours — the
+// cache accepts a final for a bar it already holds at any later point, which is
+// the whole reason a late final is still worth delivering. If the queue holds
+// ONLY finals, an incoming non-final frame is the one dropped; an incoming
+// final then displaces the oldest final (final_dropped, the unavoidable loss,
+// counted separately and loud in the summary). The cap is unchanged.
+// Caller holds ingestEnqMu.
+func (s *TCPServer) evictForIngest(msg barIngestMsg) {
+	var kept []barIngestMsg
+	dropped := false
+	for n := len(s.barIngestCh); n > 0 && !dropped; n-- {
+		select {
+		case head := <-s.barIngestCh:
+			if barsCarryFinal(head.bars) {
+				kept = append(kept, head)
+				continue
+			}
+			ingestDropOld.Add(1)
+			noteIngestLoss(head) // m446: a historical batch or a plain forming frame
+			dropped = true
+		default:
+			n = 0
+		}
+	}
+	requeue := func(m barIngestMsg) bool {
+		select {
+		case s.barIngestCh <- m:
+			return true
+		default:
+			return false
+		}
+	}
+	if !dropped && len(kept) > 0 {
+		// Only finals were queued.
+		if barsCarryFinal(msg.bars) {
+			ingestFinalDropped.Add(1) // oldest final displaced by a newer final
+			noteIngestLoss(kept[0])   // m446: DATA LOSS - ledgered until verified
+			kept = kept[1:]
+			dropped = true
+		} else {
+			ingestDropCur.Add(1) // incoming forming frame is the one lost
+			noteIngestLoss(msg)
+			for _, k := range kept {
+				if !requeue(k) {
+					ingestFinalDropped.Add(1)
+					noteIngestLoss(k)
+				}
+			}
+			ingestFinalKept.Add(int64(len(kept)))
+			ingestDropSummary()
+			return
+		}
+	}
+	for _, k := range kept {
+		if !requeue(k) {
+			ingestFinalDropped.Add(1)
+			noteIngestLoss(k)
+		}
+	}
+	ingestFinalKept.Add(int64(len(kept)))
+	if !requeue(msg) {
+		if barsCarryFinal(msg.bars) {
+			ingestFinalDropped.Add(1)
+		}
 		ingestDropCur.Add(1)
-		ingestDropSummary()
+		noteIngestLoss(msg)
 	}
+	ingestDropSummary()
 }
 
 // enqueueBarHistorical posts a bars_historical message to the ingest
@@ -2050,13 +2444,24 @@ func (s *TCPServer) enqueueBarUpdate(symbol, timeframe, contract string, bars []
 // longer than 2s, log + drop (better to lose this batch than deadlock
 // the read loop forever).
 func (s *TCPServer) enqueueBarHistorical(symbol, timeframe string, bars []Bar) {
+	s.enqueueBarHistoricalContract(symbol, timeframe, "", bars)
+}
+
+// enqueueBarHistoricalContract is enqueueBarHistorical carrying the front month
+// the batch named (BarsHistoricalPayload.Contract, parsed since 2026-09-11 and
+// until m446 dropped here): the data-truth contract guard compares it with the
+// live contract, so a ring seeded on an old month under new-month live frames is
+// seen. "" = unknown, never a match.
+func (s *TCPServer) enqueueBarHistoricalContract(symbol, timeframe, contract string, bars []Bar) {
 	s.histAtSub.note(symbol, timeframe, len(bars)) // 101 E1: what arrived, per tf
-	msg := barIngestMsg{historical: true, symbol: symbol, timeframe: timeframe, bars: bars}
+	contract = s.frameContractAtEnqueue(symbol, contract)
+	msg := barIngestMsg{historical: true, symbol: symbol, timeframe: timeframe, contract: contract, bars: bars}
 	select {
 	case s.barIngestCh <- msg:
 		return
 	case <-time.After(2 * time.Second):
 		ingestDropHist.Add(1)
+		noteIngestLoss(msg) // m446: a dropped historical batch is DATA LOSS
 		ingestDropSummary()
 	}
 }
@@ -2106,19 +2511,23 @@ func (s *TCPServer) authenticateKeyHello(ctx context.Context, c net.Conn, env En
 
 	// Publish only if this conn is still the pending one (a preempting dial must
 	// not be clobbered by a stale readLoop) and no authed incumbent appeared.
+	// m456-mainack: the accept instant is read before connMu, and the record is
+	// begun in the same critical section that publishes s.conn.
+	acceptAt := s.acceptNow()
 	s.connMu.Lock()
 	if s.pendingConn != c || s.conn != nil {
 		s.connMu.Unlock()
 		return false
 	}
 	s.conn = c
+	s.hbLink = newHeartbeatLink()
 	s.pendingConn = nil
 	s.lastAckTime = time.Now()
 	s.lastFrameUnixMs.Store(time.Now().UnixMilli()) // the alive clock starts at auth
+	s.beginConnectionRecord(c, acceptAt)            // lock order connMu → maint.mu
 	s.connMu.Unlock()
 
-	// The accept-time bookkeeping, now at the moment of auth (GATE 3).
-	s.beginConnectionRecord(c, s.acceptNow())
+	// The rest of the accept-time bookkeeping, now at the moment of auth (GATE 3).
 	s.attempted.noteReconnect(time.Now())
 	s.barCache.NoteReconnect(time.Now())
 
@@ -2305,6 +2714,16 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				return
 			}
 
+		case FrameRealAccountAuthAck:
+			// Real account (2026-11-29) — the AddOn acks the set it now holds.
+			var p RealAccountAuthAckPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				s.logger.Warn("tcp_server: bad real_account_auth_ack payload", "err", err)
+				continue
+			}
+			ok := s.recordRealAuthAck(c, p)
+			s.logger.Info("tcp_server: real_account_auth_ack", "seq", p.Seq, "accounts", p.Accounts, "current", ok)
+
 		case FrameMaintenanceAck:
 			// W-ONE-BUTTON M2 site 7 — recorded on THIS connection's record only.
 			var p MaintenanceAckPayload
@@ -2372,6 +2791,11 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			if oup.CancelReport && !CancelReportRegimeOn() {
 				continue
 			}
+			// look-twice A — the exit fence, before anything downstream can
+			// act on this frame. The AddOn writes order_update, then the
+			// order_snapshot without the filled leg, so the fence is up before
+			// the stop-less book can be read.
+			s.noteExitOrderUpdate(oup)
 			// W117 F2 — enqueue to the owner's worker (stamped with the
 			// snapshot watermark for the post-change book gate, R4).
 			if s.enqueueOrdered(subKey(oup.Symbol, oup.Account), orderedItem{kind: orderedOrder, order: oup, snapAt: s.snapSeqFor(oup.Account)}) {
@@ -2401,7 +2825,7 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				continue
 			}
 			if s.orderSnaps != nil {
-				s.orderSnaps.PutAt(p, time.Now())
+				s.orderSnaps.putFrom(p, s.ReceiptNow(), c)
 			}
 			// W117 F2 — R4 watermark: every order_snapshot advances the
 			// counter the ordered workers wait on before applying the
@@ -2428,6 +2852,8 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			var ack AckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil && ack.Seq != 0 {
 				_ = s.verifyInbound("ack", ack.Seq, ack.TraderID, ack.Account, ack.SignalID, "")
+			} else if err == nil && ack.Acks == "heartbeat" {
+				s.noteHeartbeatAck(c) // look-twice B rule 4
 			}
 
 		case FrameHeartbeat:
@@ -2437,6 +2863,13 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				if prev, _ := s.farSideBuild.Load().(string); prev != hb.BuildID {
 					s.farSideBuild.Store(hb.BuildID)
 					s.logger.Info("tcp_server: far-side AddOn build_id=" + hb.BuildID)
+				}
+			}
+			// CONTRACT ROLL (2026-12-07-a): the AddOn's order-vs-bars contract report.
+			if len(hb.Contracts) > 0 {
+				now := time.Now()
+				for _, r := range hb.Contracts {
+					s.noteOrderContract(r, "heartbeat", now)
 				}
 			}
 			// Respond to peer heartbeat with an ack (spec L4410). Set our
@@ -2467,11 +2900,18 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.logger.Warn("tcp_server: bad subscribed payload", "err", err)
 				continue
 			}
-			s.logger.Info("tcp_server: subscription ACK", "symbol", p.Symbol, "contract", p.ResolvedContract)
+			s.logger.Info("tcp_server: subscription ACK", "symbol", p.Symbol, "contract", p.ResolvedContract, "front_source", nonEmpty(p.FrontSource, "n/a"))
 			// ROLL WAVE — this ACK is the ONE frame that names the contract.
 			// observeContract records the subscription state AND detects a
 			// roll (a different name than last time → purge, record, notify).
-			s.observeContract(p.Symbol, p.ResolvedContract, time.Now())
+			ackAt := time.Now()
+			s.observeContractFrom(p.Symbol, p.ResolvedContract, p.FrontSource, ackAt)
+			// CONTRACT ROLL (2026-12-07-a): a new AddOn's ACK also reports the front
+			// month and NT8's next rollover (an older one sends neither: no fact).
+			if p.FrontMonth != "" {
+				s.noteOrderContract(ContractReport{Symbol: p.Symbol, FrontMonth: p.FrontMonth, BarsContract: p.ResolvedContract,
+					NextContract: p.NextContract, NextRollAtMs: p.NextRollAtMs, NextRollDate: p.NextRollDate}, "subscribed", ackAt)
+			}
 
 		case FrameUnsubscribed:
 			var p UnsubscribedPayload
@@ -2508,7 +2948,7 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 					"symbol", p.Symbol, "timeframe", p.Timeframe, "bars", len(p.Bars))
 				continue
 			}
-			s.enqueueBarHistorical(p.Symbol, p.Timeframe, p.Bars)
+			s.enqueueBarHistoricalContract(p.Symbol, p.Timeframe, p.Contract, p.Bars)
 
 		case FrameBarsHistoryData:
 			// HISTORY IMPORT (wave 101) — fan one chunk out to the importer
@@ -2592,6 +3032,10 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.acctBalances = make(map[string]AccountBalancePayload)
 			}
 			s.acctBalances[p.Account] = p
+			if s.acctBalancesReceived == nil {
+				s.acctBalancesReceived = make(map[string]time.Time)
+			}
+			s.acctBalancesReceived[p.Account] = time.Now()
 			s.acctMu.Unlock()
 			// Update current account if it changed
 			s.accountsListMu.Lock()
@@ -2654,6 +3098,9 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.logger.Warn("tcp_server: bad position_close payload", "err", err)
 				continue
 			}
+			// look-twice A — the exit fence BEFORE the identity check: a close we
+			// refuse to record is still a fill the broker made.
+			s.noteExitClose(p)
 			// A2 (G1) — verify the echoed identity; a mismatch freezes the trader and
 			// the close is NOT recorded (never record a close for the wrong originator).
 			if !s.verifyInbound("position_close", p.Seq, p.TraderID, p.Account, p.SignalID, "") {
@@ -2689,13 +3136,28 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			if s.acctPositionsReceived == nil {
 				s.acctPositionsReceived = make(map[string]time.Time)
 			}
+			receivedAt := s.ReceiptNow()
+			s.notePositionLevelsLocked(p.Account, p.Positions, receivedAt) // look-twice: before the stamp below moves
 			s.acctPositions[p.Account] = p.Positions
 			// W117 F-1 (CTO P0) — stamp the receipt clock HERE, on the
 			// production receive path. Only the test seeder stamped it, so
 			// in production the clock stayed 0001-01-01 forever and every
 			// snapshot after the first entry receipt was refused as stale.
-			s.acctPositionsReceived[p.Account] = time.Now()
+			s.acctPositionsReceived[p.Account] = receivedAt
 			s.acctMu.Unlock()
+			s.notePositionsOnLink(c, p.Account) // look-twice B
+			// m433 — persist the last frame (nil hook = no store wired). Outside
+			// the lock: the hook does a DB write. p.Positions is local to this
+			// readLoop iteration.
+			if cb := s.positionsCB; cb != nil {
+				open := 0
+				for _, pos := range p.Positions {
+					if pos.Quantity != 0 {
+						open++
+					}
+				}
+				cb(p.Account, open)
+			}
 			s.logger.Info("tcp_server: positions snapshot", "account", p.Account, "count", len(p.Positions))
 
 		case FramePositionCloseRejected:
@@ -2784,17 +3246,14 @@ func (s *TCPServer) heartbeatLoop(ctx context.Context, c net.Conn) {
 				return
 			}
 			since := time.Since(s.lastAckTime)
+			link := s.hbLink
 			s.connMu.Unlock()
 			if since > TCPHeartbeatAckTimeout {
 				s.logger.Warn("tcp_server: heartbeat ack timeout, closing", "since", since)
 				s.closeConn()
 				return
 			}
-			s.writeMu.Lock()
-			_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			err := WriteFrame(c, FrameHeartbeat, HeartbeatPayload{})
-			s.writeMu.Unlock()
-			if err != nil {
+			if _, err := s.writeHeartbeat(c, link); err != nil {
 				s.logger.Warn("tcp_server: write heartbeat", "err", err)
 				s.closeConn()
 				return
@@ -3010,6 +3469,20 @@ func (s *TCPServer) PendingAttemptedCount() int {
 func (s *TCPServer) closeConn() {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
+	s.closeConnLocked()
+}
+
+// closeConnIf closes c only while it is still the published connection.
+func (s *TCPServer) closeConnIf(c net.Conn) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if c != nil && s.conn == c {
+		s.closeConnLocked()
+	}
+}
+
+// closeConnLocked: connMu held.
+func (s *TCPServer) closeConnLocked() {
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
@@ -3029,6 +3502,9 @@ func (s *TCPServer) closeConn() {
 	// older AddOn. Fail closed: until the new connection proves itself,
 	// FarSideBuildID() reads "".
 	s.farSideBuild.Store("")
+	// Real account (2026-11-29) — the ack belongs to THIS connection's AddOn;
+	// the next one starts with an empty set and must ack again.
+	s.retireRealAuthAckLocked()
 	// P0 feed freshness — the broker mode is session-scoped: a disconnect
 	// retires the old session's "delayed"/"realtime" evidence. The next
 	// session must re-report its mode; an old client's feed_status cannot

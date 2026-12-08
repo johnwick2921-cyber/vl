@@ -66,12 +66,12 @@ func fullJob(t *testing.T, dd string) Job {
 		Dist: "/home/u/vl-backups/updater/" + id + "/install/web/dist", ReleaseFile: "/home/u/vl-backups/updater/" + id + "/install/deploy/RELEASE"}
 	step(t, dd, &j, &now, StateBackupDone)
 	cs := false
-	j.NT8 = &NT8Decision{Decision: NT8Updated, Reason: "ninjascript/*.cs changed", ManifestBuildID: "2026-09-24-m4", AckedBuildID: "2026-09-23-m21", AckedAt: "2026-09-24T18:02:30Z", AckAcceptSeq: 7, CSUnchanged: &cs, Absent: true, F5Owed: true, OldInstallBuildID: "2026-09-23-m21"}
+	j.NT8 = &NT8Decision{Decision: NT8Updated, Reason: "ninjascript/*.cs changed", ManifestBuildID: "2026-09-24-m4", AckedBuildID: "2026-09-23-m21", AckedAt: "2026-09-24T18:02:30Z", AckAcceptSeq: 7, CSUnchanged: &cs, Absent: true, F5Owed: true, OldInstallBuildID: "2026-09-23-m21", PlacedBuildID: "2026-09-24-m4", PlacedSha256: "4e37e8a1c2d70d688f307ef343b8ba12c87b24b14115bd7c9bff54f99ac62a91", PlacedProof: "set, but never persisted (json:\"-\"): the golden must not show these keys"}
 	step(t, dd, &j, &now, StateNT8Updated)
 	j.Addon = &AddonState{DllPath: "/tmp/vl-addon-build/" + id + "/ps1-out/VL.AddOn.dll", Sha256: "fedcba9876543210fedcba9876543210fedcba98",
 		BuiltBy:          "roslyn-ps1",
 		MigrationPending: true,
-		BackupDir:        "/mnt/c/Users/hoang/Documents/NinjaTrader 8/bin/Custom/AddOns/.vl-backups/VL.AddOn.dll.bak", Restarted: true, OldAcceptSeq: 7}
+		BackupDir:        "/mnt/c/Users/hoang/Documents/NinjaTrader 8/bin/Custom/AddOns/.vl-backups/VL.AddOn.dll.bak", Restarted: true, StoppedNT8: true, OldAcceptSeq: 7}
 	step(t, dd, &j, &now, StateAddonBuilt)
 	step(t, dd, &j, &now, StateAddonPlaced)
 	step(t, dd, &j, &now, StateNT8Restarted)
@@ -136,7 +136,10 @@ func schemaKeys(rt reflect.Type, prefix string, out map[string]bool) {
 	for i := 0; i < rt.NumField(); i++ {
 		f := rt.Field(i)
 		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "" || name == "-" {
+		if name == "-" {
+			continue // never persisted (nt8.Placed*: review P1-A, Release 1's strict reader)
+		}
+		if name == "" {
 			name = f.Name
 		}
 		out[prefix+name] = true
@@ -213,6 +216,11 @@ func TestJobFileSchemaGolden(t *testing.T) {
 	// them (absent ≠ false).
 	delete(want, "catchup")
 	delete(want, "catchup_nt8_open")
+	// addon.expected_build (m355) and addon.pre_job_build (m357 D) are set only
+	// when a catch-up job is created — the install path never writes them
+	// (absent ≠ empty).
+	delete(want, "addon.expected_build")
+	delete(want, "addon.pre_job_build")
 	// friends (W-FRIEND-HOSTED Segment 5) is written only by the worker's
 	// post-complete friend sweep, which the golden's install path does not
 	// run (no friend registry configured): absent ≠ empty, like the others.

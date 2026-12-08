@@ -55,8 +55,13 @@ func TestEffectiveEODFlat(t *testing.T) {
 		t.Fatalf("a later early-close must not push the flat out, got %q", got)
 	}
 	// A full-closure day exposes no early close at all: the flat is untouched.
-	if got := effectiveEODFlatCT(reg, "2026-11-26", "14:45"); got != "14:45" {
-		t.Fatalf("Thanksgiving is a full closure, not a half-day; flat = %q want 14:45", got)
+	if got := effectiveEODFlatCT(reg, "2026-12-25", "14:45"); got != "14:45" {
+		t.Fatalf("Christmas Day is a full closure, not a half-day; flat = %q want 14:45", got)
+	}
+	// Thanksgiving is SHORTENED 12:00 (owner ruling 2026-11-29: CME real hours,
+	// replacing the 2026-09-07 full-closure ruling): the flat is pulled in.
+	if got := effectiveEODFlatCT(reg, "2026-11-26", "14:45"); got != "12:00" {
+		t.Fatalf("Thanksgiving (CME halt 12:00) flat = %q want 12:00", got)
 	}
 }
 

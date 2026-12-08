@@ -100,3 +100,121 @@ func contractBootLineFor(bh *store.BarHistoryStore, server *ntwire.TCPServer, sy
 	_ = time.Now
 	return ContractBootLine(symbol, fact, have, census, kept, filtered, reseeded)
 }
+
+// OrderContractBootLine (CONTRACT ROLL, fix/contract-roll-1207) — the ORDER side
+// of the contract next to the bars side, every field READ: the bars contract from
+// the subscribed ACK, the order contract (NT8's front month) and NT8's next
+// rollover from the AddOn's report, with the report's source and age, and the
+// far-side build. A field this process has not received prints n/a; "match" is
+// only ever yes/no when BOTH sides were received.
+func OrderContractBootLine(symbol string, bars ntwire.ContractFact, haveBars bool, order ntwire.OrderContractFact, haveOrder bool, farSideBuild string, now time.Time) string {
+	barsTxt := "n/a (no subscribed ACK yet)"
+	if haveBars {
+		barsTxt = bars.Contract
+	}
+	ordersTxt := "n/a (no AddOn contract report yet)"
+	next := "n/a"
+	match := "n/a"
+	if haveOrder {
+		ordersTxt = fmt.Sprintf("%s (NT8 front month; %s %s ago)", order.FrontMonth, order.Source, now.Sub(order.ReceivedAt).Round(time.Second))
+		if order.NextContract != "" && !order.NextRollAt.IsZero() {
+			next = fmt.Sprintf("%s from %s (%s, NT8 rollover table)", order.NextContract, order.NextRollDate, kernel.FormatCT(order.NextRollAt))
+		}
+		if haveBars {
+			match = "no — NEW ENTRIES REFUSED until they agree"
+			if strings.EqualFold(strings.TrimSpace(order.FrontMonth), strings.TrimSpace(bars.Contract)) {
+				match = "yes"
+			}
+		}
+	}
+	build := farSideBuild
+	if build == "" {
+		build = "n/a"
+	}
+	return fmt.Sprintf("📜 contract orders-vs-bars %s: bars=%s · orders=%s · match=%s · next roll=%s · addon=%s (reports from %s)",
+		symbol, barsTxt, ordersTxt, match, next, build, ntwire.MinAddonBuildContractRoll)
+}
+
+func orderContractBootLineFor(server *ntwire.TCPServer, symbol string, now time.Time) string {
+	var bars ntwire.ContractFact
+	var order ntwire.OrderContractFact
+	haveBars, haveOrder, build := false, false, ""
+	if server != nil {
+		bars, haveBars = server.CurrentContract(symbol)
+		order, haveOrder = server.OrderContract(symbol)
+		build = server.FarSideBuildID()
+	}
+	return OrderContractBootLine(symbol, bars, haveBars, order, haveOrder, build, now)
+}
+
+// RollBookSummary (audit-fix R3 F4) is the owner-facing "what is open right
+// now" for the contract-roll pushes: per account NT8 listed (else this trader's
+// bound account), the open positions and the WORKING orders as the AddOn last
+// reported them — every value READ from the received frames; an account with no
+// positions/orders frame yet says n/a (never "flat").
+func (t *TCPTrader) RollBookSummary() string {
+	if t == nil || t.server == nil {
+		return "n/a (no NT8 wire)"
+	}
+	var names []string
+	if accts, _ := t.server.GetAccountsList(); len(accts) > 0 {
+		for _, a := range accts {
+			if strings.TrimSpace(a.Name) != "" {
+				names = append(names, a.Name)
+			}
+		}
+	}
+	if len(names) == 0 && strings.TrimSpace(t.boundAccount) != "" {
+		names = []string{t.boundAccount}
+	}
+	if len(names) == 0 {
+		return "n/a (NT8 has listed no account yet)"
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, acct := range names {
+		pos := "positions n/a (no positions frame yet)"
+		if ps, ok := t.server.PositionsFor(acct); ok {
+			if len(ps) == 0 {
+				pos = "flat"
+			} else {
+				ss := make([]string, 0, len(ps))
+				for _, p := range ps {
+					ss = append(ss, fmt.Sprintf("%s %d %s @ %.2f", p.Side, p.Quantity, p.Symbol, p.AvgPrice))
+				}
+				pos = strings.Join(ss, ", ")
+			}
+		}
+		ord := "working orders n/a (no order book yet)"
+		if book, ok := t.server.OrderSnapshots().Latest(acct); ok {
+			var ws []string
+			for _, o := range book.Orders {
+				if o.Liveness() == ntwire.LivenessTerminal {
+					continue
+				}
+				px := o.LimitPrice
+				if o.StopPrice > 0 {
+					px = o.StopPrice
+				}
+				ws = append(ws, fmt.Sprintf("%s %s %.2f ×%d", nonEmptyName(o.Name, o.OrderID), o.Type, px, o.Quantity))
+			}
+			if len(ws) == 0 {
+				ord = "no working orders"
+			} else {
+				ord = fmt.Sprintf("%d working order(s): %s", len(ws), strings.Join(ws, ", "))
+			}
+		}
+		parts = append(parts, acct+": "+pos+"; "+ord)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func nonEmptyName(name, id string) string {
+	if strings.TrimSpace(name) != "" {
+		return name
+	}
+	if strings.TrimSpace(id) != "" {
+		return "id " + id
+	}
+	return "(unnamed)"
+}

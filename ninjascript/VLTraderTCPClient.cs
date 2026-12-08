@@ -71,7 +71,89 @@ namespace NinjaTrader.NinjaScript.AddOns
         // 2026-10-14-a (release #24, AC-1): close_position honours its `account` field.
         // 2026-10-21-b (release #43): strict connect.json, reconnect backoff 5s→60s,
         //   hello-first write gate, hello-close warning (superseded by -c).
-        private const string  VL_BUILD_ID             = "2026-10-21-c";
+        // 2026-10-22-a (release #46): order_update de-dupe keys on state+filled
+        //   (m227 bug-hunt #4) — the #45 source change shipped under the same id.
+        // 2026-10-22-b (release #46 P0 m373): e.Filled is an int, so "R" threw a
+        //   FormatException on every order_update — format with InvariantCulture.
+        // 2026-10-22-c (release #48 m387): CancelBracketsFor cancels EVERY matched
+        //   bracket; the build id also travels as the anchored VL_BUILD_ID_ANCHOR.
+        // 2026-10-22-d (release #48.2 m400): the anchor is now static READONLY, not
+        //   const — a const anchor sat in the #Blob heap IMMEDIATELY after the id
+        //   blob (no terminal byte), so the INSTALLED #46.1 reader read the next
+        //   blob's 0x30 size byte as a trailing '0' ("2026-10-22-c0") and refused.
+        // 2026-11-29-r (real account): real_account_auth / real_account_auth_ack,
+        //   one owner-confirmed REAL account may be entered (second wall: stop
+        //   present, qty <= max_qty, account flat) and is always exitable; streams
+        //   include it. Go gates real entries on this build (MinAddonBuildRealAccount).
+        // 2026-11-29-s (real account, review round 2): the real set's seq floor
+        //   resets on each new connection (a restarted bot is accepted); losing
+        //   the entry right cancels that account's RESTING entries; the real
+        //   protective stop is reduce-only by qty (held + working stops).
+        // 2026-11-29-t (real account, final review): a cancel_order and the
+        //   lost-entry-right sweep fall back to the account's own Orders when
+        //   workingEntries is empty (an NT8/AddOn restart) — the ENTRY named by
+        //   the signal id only, never a bracket/exit — and the cancel report is
+        //   read from the order's own account; the second wall also refuses
+        //   while a working ENTRY already rests on the real account.
+        // 2026-12-05-a (fix/nt8-autostart-1205): CONNECTED GATE — no BarsRequest
+        //   (live subscribe, reconnect/watchdog rebuild, history pull) until a data
+        //   connection reports PriceStatus=Connected and the trading-hours template
+        //   is loaded (VLBarsRequestGate); earlier requests are queued and retried
+        //   on the next status change / a 2s..60s backoff. A subscribe made while
+        //   "lucid" was Connecting crashed NT8 on 2026-12-05 13:18:20.
+        // 2026-12-05-b (fix/nt8-autostart-1205 review round 2): the gate keys on
+        //   the data connection that SERVES the instrument
+        //   (Instrument.GetMarketDataConnection; every price connection when it
+        //   cannot be read), which must have read Connected WITHOUT A BREAK for
+        //   30 s (from the AddOn's start or its last transition into Connected —
+        //   every status event restarts the clock): NT8's trading-hours push is
+        //   not ordered after Connected (15:09 run: 1.3 s before). The gate retry
+        //   probes first and takes the queue in one lock. Count-form BarsRequest
+        //   kept (from/to evaluated: not the same bars to Go).
+        // 2026-12-07-a (fix/contract-roll-1207, live audit P1-A): CONTRACT ROLL —
+        //   an ENTRY is placed only when the frame's `contract` (the bot's bars
+        //   contract), NT8's front month and this AddOn's bars subscription agree
+        //   (VLContractRoll.EntryRefusal); closes and protective stops act on the
+        //   contract the account HOLDS (a December position is closed/protected on
+        //   December after NT8 rolls to March); every rebuild sends the subscribed
+        //   ACK, and the watchdog rebuilds when NT8's front month moves; the ACK and
+        //   the heartbeat report front month, bars contract and NT8's next rollover
+        //   (MasterInstrument.RolloverCollection) for Go's pre-roll gate.
+        // 2026-12-08-a (release/audit-fix-1207, final review round 3):
+        //   F2 modify_bracket with no in-memory bracket (an AddOn/NT8 restart)
+        //      changes the leg's OWN restored GTC orders found by name in the
+        //      named account (VLBracketRecovery: a TP only with its own stop live
+        //      in the same OCO group; never submit/cancel/flatten) instead of
+        //      refusing — a through-the-market BE leg exit works after a restart;
+        //   F3 the front-month watchdog rebuilds only when NT8's OWN table names
+        //      the new month (VLContractRoll.RollTrigger), never on the date-rule
+        //      fallback; the subscribed ACK carries front_source;
+        //   F6 a FAILED positions read refuses the close / protective stop (Go
+        //      retries) instead of reading as "nothing held" and acting on the
+        //      front month.
+        // 2026-12-08-b (release/audit-fix-1207, final review round 4):
+        //   G1 a (re)subscribe — the Go bars_subscribe AND the rebuild behind a data
+        //      reconnect, the stall watchdog and the fast guard — re-opens the
+        //      ALREADY-named contract when Resolve's answer is the date-rule
+        //      fallback (VLContractRoll.KeepNamedContract; only NT8's own table
+        //      moves the bars);
+        //   G2 ModifyRestoredBracket hooks the account it changes, and every
+        //      account holding a live VL-named exit order is hooked at start and
+        //      on every Go connect (a restored TP/stop fill on a non-active
+        //      account sent no position_close);
+        //   G3 each symbol's subscribed ACK goes out BEFORE its Subscribe/Request
+        //      calls (bars_subscribe and the rebuild);
+        //   G5 every bracket-exit receipt carries order_qty and leg_filled_qty
+        //      (the leg's cumulative exit fills across all its own orders).
+        private const string  VL_BUILD_ID             = "2026-12-08-b";
+        // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
+        // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
+        // anchor to the constant instead of any id-shaped value in a comment or
+        // resource. static readonly (NOT const): a const anchor lands in the #Blob
+        // heap with no terminal byte, and its 0x30 size byte can be misread as a
+        // trailing '0' by the INSTALLED (older) reader's even-byte scan. A #US
+        // user string carries a terminal byte, which stops that scan.
+        private static readonly string VL_BUILD_ID_ANCHOR = "VL_BUILD_ID=" + VL_BUILD_ID;
         private const int    MAX_FRAME_BYTES         = 1 << 20; // 1 MB, spec L4376
 
         // === State ===
@@ -285,6 +367,278 @@ namespace NinjaTrader.NinjaScript.AddOns
             SendAllOrderSnapshots("account_register");
         }
 
+        // REAL ACCOUNT (2026-11-29) — the owner-confirmed real account set, sent
+        // by Go (real_account_auth). Created EMPTY: after an AddOn/NT8 restart it
+        // holds nothing until Go re-sends, so the AddOn is SIM-only (fail closed).
+        // Always checked BESIDE IsSessionAccount, never instead of it.
+        private readonly VLRealAccountAuth realAuth = new VLRealAccountAuth();
+
+        // A real account "holds" while it has a non-flat position or a working
+        // order — the AddOn then keeps its exit rights even if Go drops it.
+        private bool RealAccountHolds(string name)
+        {
+            Account a = FindAccountByName(name);
+            if (a == null) return false;
+            if (!AccountIsFlat(a)) return true;
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                    if (o != null && !IsTerminalOrderState(o.OrderState)) return true;
+            }
+            return false;
+        }
+
+        // True when the account holds no non-flat position (any instrument).
+        private bool AccountIsFlat(Account a)
+        {
+            if (a == null) return false;
+            lock (a.Positions)
+            {
+                foreach (Position pos in a.Positions)
+                    if (pos != null && pos.MarketPosition != MarketPosition.Flat && pos.Quantity != 0) return false;
+            }
+            return true;
+        }
+
+        private void HandleRealAccountAuth(Dictionary<string, object> p)
+        {
+            long seq; List<VLRealAccountAuthEntry> entries; string err;
+            if (!VLRealAccountAuth.TryParse(p, out seq, out entries, out err))
+            {
+                LogWarn("VLTraderTCPClient: real_account_auth REFUSED (" + err + ") — real-account set unchanged");
+                return;
+            }
+            List<string> acked = realAuth.Replace(seq, entries, RealAccountHolds);
+            if (acked == null)
+            {
+                LogWarn("VLTraderTCPClient: real_account_auth seq " + seq + " is older than the held set (" + realAuth.Seq + ") — ignored");
+                return;
+            }
+            var names = new List<object>();
+            foreach (var n in acked) names.Add(n);
+            LogInfo("VLTraderTCPClient: real_account_auth seq=" + seq + " accounts=[" + string.Join(",", acked)
+                    + "] held=[" + string.Join(",", realAuth.Names()) + "]");
+            // REAL ACCOUNT (review P2-2) — an account that lost its entry right
+            // (Stop, exits_only, revoke) must not keep a RESTING entry that could
+            // fill after Stop: cancel it now. Entries only — brackets, stops and
+            // targets are never touched (exits are never blocked).
+            CancelRestingRealEntriesWithoutEntryRight();
+            WriteEnvelope("real_account_auth_ack", new Dictionary<string, object> { ["seq"] = seq, ["accounts"] = names });
+            // The bot must SEE an authorised account: position updates, then
+            // fresh positions + balance snapshots for every streamed account.
+            SubscribePositionUpdatesAllSim();
+            SendAllOpenPositions();
+            SendAllAccountBalances();
+        }
+
+        // REAL ACCOUNT (review P2-2, 2026-11-29) — cancel every RESTING entry
+        // (workingEntries: armed limit / stop entries; after a restart, the
+        // account's own Orders — final review P2-2) on a non-SIM account that
+        // no longer has the entry right. ENTRIES ONLY: the bracket bookkeeping is
+        // not touched, so an entry that fills while the cancel is in flight
+        // still gets its protective bracket on fill. The cancel's order_update
+        // (Cancelled) reaches the bot through the normal OnOrderUpdate path.
+        private void CancelRestingRealEntriesWithoutEntryRight()
+        {
+            var toCancel = new List<KeyValuePair<string, Order>>();
+            lock (signalMapLock)
+            {
+                foreach (var kv in workingEntries)
+                {
+                    Order o = kv.Value;
+                    if (o == null) continue;
+                    Account oa = null;
+                    try { oa = o.Account; } catch { }
+                    if (oa == null) continue;
+                    if (!realAuth.ShouldCancelRestingEntry(oa.Name, IsSimAccount(oa))) continue;
+                    try { if (IsTerminalOrderState(o.OrderState)) continue; } catch { }
+                    toCancel.Add(kv);
+                }
+                foreach (var kv in toCancel) workingEntries.Remove(kv.Key);
+            }
+            // Final review P2-2 (2026-11-29): after an NT8/AddOn restart
+            // workingEntries is EMPTY, so a real resting entry placed before the
+            // restart is found in the account's own Orders instead: every
+            // non-SIM account the bot knows (the real set, or this session's
+            // allow-list) that has no entry right is scanned for the BOT's own
+            // resting entries (uuid-named, entry action, no OCO group —
+            // VLRealAccountAuth.IsRestingBotEntry). Never a bracket leg or an
+            // exit, never the owner's manual order. SIM accounts are not scanned.
+            var seen = new HashSet<Order>();
+            foreach (var kv in toCancel) if (kv.Value != null) seen.Add(kv.Value);
+            var scanAccounts = new List<Account>();
+            lock (Account.All)
+            {
+                foreach (var a in Account.All)
+                {
+                    if (a == null || IsSimAccount(a)) continue;
+                    if (!realAuth.Contains(a.Name) && !IsSessionAccount(a.Name)) continue;
+                    if (!realAuth.ShouldCancelRestingEntry(a.Name, false)) continue;
+                    scanAccounts.Add(a);
+                }
+            }
+            foreach (var a in scanAccounts)
+            {
+                lock (a.Orders)
+                {
+                    foreach (Order o in a.Orders)
+                    {
+                        if (o == null || seen.Contains(o)) continue;
+                        bool terminal = true;
+                        try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                        if (!VLRealAccountAuth.IsRestingBotEntry(o.Name ?? "", o.Oco ?? "", IsEntryAction(o.OrderAction), terminal)) continue;
+                        seen.Add(o);
+                        toCancel.Add(new KeyValuePair<string, Order>(o.Name ?? "", o));
+                    }
+                }
+            }
+            foreach (var kv in toCancel)
+            {
+                string an = "";
+                try
+                {
+                    an = kv.Value.Account.Name;
+                    kv.Value.Account.Cancel(new[] { kv.Value });
+                    LogWarn("VLTraderTCPClient: REAL account '" + an + "' lost its entry right — cancelled RESTING entry "
+                            + kv.Key + " (entries only; brackets/stops untouched)");
+                }
+                catch (Exception ex)
+                {
+                    LogWarn("VLTraderTCPClient: cancel of RESTING real entry " + kv.Key + " on '" + an + "' FAILED: " + ex.Message);
+                }
+            }
+        }
+
+        // An ENTRY action as the AddOn submits one (HandleSignal: Buy for a long,
+        // SellShort for a short). Exits are Sell / BuyToCover.
+        private static bool IsEntryAction(OrderAction a)
+        {
+            return a == OrderAction.Buy || a == OrderAction.SellShort;
+        }
+
+        // HasWorkingEntryOrder (final review P3-2) — the second wall's "a working
+        // ENTRY already rests on this account": the account's own Orders (any
+        // non-terminal entry-shaped order, the owner's own included — fail
+        // closed) and this AddOn's workingEntries for that account. Read-only.
+        private bool HasWorkingEntryOrder(Account a)
+        {
+            if (a == null) return true; // unknown = refuse
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                {
+                    if (o == null) continue;
+                    bool terminal = true;
+                    try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                    if (VLRealAccountAuth.IsWorkingEntryOrder(o.Name ?? "", o.Oco ?? "", IsEntryAction(o.OrderAction), terminal)) return true;
+                }
+            }
+            lock (signalMapLock)
+            {
+                foreach (var kv in workingEntries)
+                {
+                    Order o = kv.Value;
+                    if (o == null) continue;
+                    try
+                    {
+                        if (o.Account == a && !IsTerminalOrderState(o.OrderState)) return true;
+                    }
+                    catch { return true; }
+                }
+            }
+            return false;
+        }
+
+        // FindRestingRealEntryForCancel (final review P2-2) — cancel_order's
+        // fallback when workingEntries has no entry for the signal (an NT8/AddOn
+        // restart empties it). Scans the NAMED account when it is non-SIM, or —
+        // with no account named — every non-SIM account of the real set, for the
+        // non-terminal ENTRY whose Name is the signal id
+        // (VLRealAccountAuth.IsEntryOrderToCancel: never a -sl/-tp/-lx bracket or
+        // exit, never an OCO member). A SIM account is never scanned here, so
+        // SIM behaviour is unchanged. null = nothing to cancel.
+        private Order FindRestingRealEntryForCancel(string accountName, string signalId)
+        {
+            if (string.IsNullOrEmpty(signalId)) return null;
+            var accounts = new List<Account>();
+            if (!string.IsNullOrEmpty(accountName))
+            {
+                Account named = FindAccountByName(accountName);
+                if (named != null && !IsSimAccount(named)) accounts.Add(named);
+            }
+            else
+            {
+                foreach (var n in realAuth.Names())
+                {
+                    Account a = FindAccountByName(n);
+                    if (a != null && !IsSimAccount(a)) accounts.Add(a);
+                }
+            }
+            foreach (var a in accounts)
+            {
+                lock (a.Orders)
+                {
+                    foreach (Order o in a.Orders)
+                    {
+                        if (o == null) continue;
+                        bool terminal = true;
+                        try { terminal = IsTerminalOrderState(o.OrderState); } catch { }
+                        if (VLRealAccountAuth.IsEntryOrderToCancel(o.Name ?? "", signalId, o.Oco ?? "", IsEntryAction(o.OrderAction), terminal))
+                            return o;
+                    }
+                }
+            }
+            return null;
+        }
+
+        // RealCancelReportAccount (final review P2-2) — the account the cancel
+        // report is read from: the cancelled order's own account when it is
+        // non-SIM, else the named non-SIM account (an entry that already filled
+        // or was cancelled before a restart is still in that account's book);
+        // null = the old path (the active account), so SIM is unchanged.
+        private Account RealCancelReportAccount(Order working, string accountName)
+        {
+            if (working != null)
+            {
+                Account wa = null;
+                try { wa = working.Account; } catch { }
+                if (wa != null && !IsSimAccount(wa)) return wa;
+                return null;
+            }
+            Account named = FindAccountByName(accountName);
+            if (named != null && !IsSimAccount(named)) return named;
+            return null;
+        }
+
+        // WorkingStopExitQty — the qty of the STOP orders already working on
+        // account a for this instrument on the exit side (Sell for a long,
+        // BuyToCover/Buy for a short): the protection that already covers the
+        // position. Targets (limits) are not counted, so a missing stop next
+        // to a resting target is still placed. Read-only.
+        private int WorkingStopExitQty(Account a, Instrument instrument, OrderAction exitSide)
+        {
+            int n = 0;
+            if (a == null || instrument == null) return 0;
+            string want = instrument.FullName;
+            lock (a.Orders)
+            {
+                foreach (Order o in a.Orders)
+                {
+                    if (o == null || o.Instrument == null) continue;
+                    if (IsTerminalOrderState(o.OrderState)) continue;
+                    if (o.OrderType != OrderType.StopMarket && o.OrderType != OrderType.StopLimit) continue;
+                    if (!string.Equals(o.Instrument.FullName, want, StringComparison.OrdinalIgnoreCase)) continue;
+                    bool exitSideMatch = exitSide == OrderAction.Sell
+                        ? (o.OrderAction == OrderAction.Sell)
+                        : (o.OrderAction == OrderAction.BuyToCover || o.OrderAction == OrderAction.Buy);
+                    if (!exitSideMatch) continue;
+                    int left = o.Quantity - o.Filled;
+                    if (left > 0) n += left;
+                }
+            }
+            return n;
+        }
+
         // Plan 4.4 Stage 1 — multi-timeframe BarsRequest subscriptions. Owns
         // its own state; calls back into SendFrame() which serializes through
         // writeLock so bar frames cannot interleave with signal/fill bytes.
@@ -335,6 +689,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (account != null)
                 {
                     SubscribeOrderUpdate(account);   // PHASE 3: dedup'd OrderUpdate subscription
+                    // audit-fix R4 G2: and every account holding a live VL-named exit
+                    // order NT8 restored (GTC -sl/-tp on a non-active account).
+                    SubscribeOrderUpdatesForLiveVLOrders();
                     // Plan 4.11 — emit the real account balance on cash/PnL
                     // changes so the dashboard reflects the live SIM account.
                     account.AccountItemUpdate += OnAccountItemUpdate;
@@ -357,7 +714,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // history pull manager beside the bars manager. It owns ONLY
                 // disposable, per-request BarsRequests for EXPLICIT contract
                 // names; it never touches the live subscriptions.
-                historyPulls = new VLHistoryPullManager(SendFrame, LogInfo, LogWarn);
+                historyPulls = new VLHistoryPullManager(SendFrame, LogInfo, LogWarn,
+                    ins => barsManager != null ? barsManager.ProbeWaitingFor(ins) : null); // CONNECTED GATE (2026-12-05-b: the contract's serving connection, held 30 s)
 
                 // P0 feed freshness — re-emit feed_status ~1/min so the Go side
                 // sees the truthful market-timestamp freshness even when there is
@@ -489,6 +847,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                             + ") — recreating BarsRequests via OnConnectionReconnected");
                     barsManager?.OnConnectionReconnected();
                 }
+                // CONNECTED GATE (2026-12-05-a, -b): every status change re-checks a
+                // subscribe/rebuild queued while NT8 could not serve bars (it runs
+                // after the settle delay / the 30 s window, off this NT8 event
+                // thread), and a transition INTO Connected restarts that
+                // connection's continuous-Connected clock (2026-12-05-b).
+                string statusConn = "?";
+                try { if (eCopy.Connection != null && eCopy.Connection.Options != null && !string.IsNullOrEmpty(eCopy.Connection.Options.Name)) statusConn = eCopy.Connection.Options.Name; } catch { }
+                barsManager?.OnDataConnectionStatusChanged(statusConn, priceStatus, prevPriceStatus);
 
                 // TRACK A — forward the price-feed status to Go so the bot can gate
                 // opens/closes when the feed is down (the SIM rejects "no market
@@ -610,6 +976,48 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (added) LogInfo("VLTraderTCPClient: subscribed OrderUpdate on account '" + a.Name + "'");
         }
+        // audit-fix R4 G2 (AddOn 2026-12-08-b) — after an AddOn or NT8 restart NT8
+        // restores the GTC -slN/-tpN orders on EVERY account, but only the ACTIVE
+        // account was hooked (State.Active) — a restored TP/stop that filled on another
+        // account raised no OnOrderUpdate here, so Go got no position_close receipt.
+        // Hook every account holding a LIVE VL-named exit order (idempotent: the
+        // dedup'd SubscribeOrderUpdate). Called at start and on every Go connect.
+        private void SubscribeOrderUpdatesForLiveVLOrders()
+        {
+            var hook = new List<Account>();
+            try
+            {
+                lock (Account.All)
+                {
+                    foreach (var a in Account.All)
+                    {
+                        if (a == null) continue;
+                        bool any = false;
+                        try
+                        {
+                            lock (a.Orders)
+                            {
+                                foreach (Order o in a.Orders)
+                                {
+                                    if (o != null && IsLiveAtExchange(o.OrderState) && VLBracketRecovery.IsVLExitOrderName(o.Name)) { any = true; break; }
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            LogWarn("VLTraderTCPClient: order read on account '" + a.Name + "' failed while hooking restored VL orders: " + ex.Message);
+                        }
+                        if (any) hook.Add(a);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: hooking accounts with restored VL orders failed: " + ex.Message);
+            }
+            foreach (var a in hook) SubscribeOrderUpdate(a);
+        }
+
         private void UnsubscribeOrderUpdate(Account a)
         {
             if (a == null) return;
@@ -631,7 +1039,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (!IsSimAccount(a)) continue;
+                    if (!IsSimAccount(a) && !realAuth.Contains(a.Name)) continue; // + the confirmed real account
                     lock (positionSubLock)
                     {
                         if (positionSubscribed.Add(a))
@@ -711,7 +1119,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     client = new TcpClient();
                     client.Connect(serverHost, serverPort);
                     stream = client.GetStream();
-                    LogInfo("VLTraderTCPClient: CONNECTED");
+                    LogInfo("VLTraderTCPClient: CONNECTED " + VL_BUILD_ID_ANCHOR);
                     // C11 — do NOT reset the backoff/log-throttle here: a refused key
                     // would otherwise reset it every connect and never grow. The reset
                     // happens in OnAuthenticated() on the server's hello reply.
@@ -720,6 +1128,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // told it. Go re-sends it at accept while held.
                     maintenanceHeld = false;
                     maintenanceJobId = "";
+                    // REAL ACCOUNT (review P2-1, 2026-11-29) — a new connection may
+                    // be a RESTARTED bot with its own (lower) seq: reset ONLY the
+                    // real set's seq floor so its first real_account_auth (incl. a
+                    // Stop) is accepted. The map is kept: retained exit rights
+                    // survive until the bot's set replaces it.
+                    realAuth.ResetSeqFloor();
 
                     // P5.2 — hello MUST be the FIRST frame so the Go server
                     // can version-check before any data. On a mismatch the
@@ -744,6 +1158,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // active account's (companion to the Phase 0 reconnect fix + the
                     // BUG A all-account positions fix).
                     SendAllOpenPositions();
+                    // audit-fix R4 G2 (AddOn 2026-12-08-b): hook every account that holds
+                    // a live VL-named exit order (restored after an AddOn/NT8 restart).
+                    SubscribeOrderUpdatesForLiveVLOrders();
                     // REL19-ADDON — snapshot EVERY SIM account's working orders on
                     // (re)connect, not just the active account's (companion to the
                     // all-account positions/balances fixes). A trader bound to a
@@ -926,6 +1343,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 else if (type == "account_register")
                 {
                     HandleAccountRegister(payload);
+                }
+                else if (type == "real_account_auth")
+                {
+                    // REAL ACCOUNT (2026-11-29) — the owner-confirmed real account set.
+                    HandleRealAccountAuth(payload);
                 }
                 else if (type == "maintenance")
                 {
@@ -1172,10 +1594,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                     return;
                 }
-                if (!IsSimAccount(resolved))
+                // REAL ACCOUNT (2026-11-29): the NAMED target may be the one
+                // owner-confirmed real account with entries on (Go's
+                // real_account_auth). The active account above stays SIM-only.
+                if (!IsSimAccount(resolved) && !realAuth.AllowsEntry(resolved.Name))
                 {
                     LogWarn("VLTraderTCPClient: REFUSING order " + signalId + " — target account '"
-                            + targetAccount + "' is NOT a SIM account; live/funded accounts are never auto-traded");
+                            + targetAccount + "' is NOT a SIM account and not an owner-confirmed real account with entries on");
                     SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                     return;
                 }
@@ -1211,6 +1636,42 @@ namespace NinjaTrader.NinjaScript.AddOns
                 return;
             }
 
+            // CONTRACT ROLL (AddOn 2026-12-07-a) — an ENTRY is placed only when the
+            // contract the frame names (the bars contract the Go bot trades; absent
+            // from an older Go), NT8's front month and this AddOn's own bars
+            // subscription all agree. Across NT8's rollover the front month moves
+            // first and the bars follow on the rebuild: an entry in that window would
+            // land on March while every price the bot read was December. REFUSED,
+            // never re-pointed. Exits never come through here.
+            {
+                string frameContract = GetString(p, "contract") ?? "";
+                string frontMonth = VLInstrumentLookup.ContractName(instrument);
+                string barsContract = barsManager != null ? barsManager.SubscribedContract(symbol) : "";
+                string rollRefusal = VLContractRoll.EntryRefusal(frameContract, frontMonth, barsContract);
+                if (rollRefusal != null)
+                {
+                    LogWarn("VLTraderTCPClient: REFUSING entry " + signalId + " — " + rollRefusal
+                            + " (frame=" + (frameContract.Length > 0 ? frameContract : "<none>")
+                            + " front=" + frontMonth + " bars=" + (barsContract.Length > 0 ? barsContract : "<none>") + ")");
+                    SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                    return;
+                }
+                if (frameContract.Length > 0)
+                {
+                    // The order is built on the contract the frame NAMES (proven equal
+                    // to the front month above), resolved by that exact name.
+                    var named = VLInstrumentLookup.ResolveNamed(frameContract, LogWarn);
+                    if (named == null || !VLContractRoll.Same(VLInstrumentLookup.ContractName(named), frameContract))
+                    {
+                        LogWarn("VLTraderTCPClient: REFUSING entry " + signalId + " — the named contract '" + frameContract
+                                + "' did not resolve to itself in NT8 (" + (named != null ? VLInstrumentLookup.ContractName(named) : "<null>") + ")");
+                        SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                        return;
+                    }
+                    instrument = named;
+                }
+            }
+
             // PHASE 3 (per-order ROUTING) — submit to the RESOLVED account when the frame
             // named one (already guarded above), else the active account (back-compat —
             // every order today, since Go sends no account field until Phase 5). FINAL
@@ -1219,15 +1680,33 @@ namespace NinjaTrader.NinjaScript.AddOns
             // the LIVE account can never be a submit target. (The Go-side allow-list is
             // enforced at placeEntry; there is no config channel into the AddOn.)
             Account submitAccount = resolved ?? account;
-            if (!IsSimAccount(submitAccount)
+            if (submitAccount == null
+                || !(IsSimAccount(submitAccount) || (resolved != null && realAuth.AllowsEntry(submitAccount.Name)))
                 || submitAccount.Connection == null
                 || submitAccount.Connection.Status != ConnectionStatus.Connected)
             {
                 LogWarn("VLTraderTCPClient: REFUSING order " + signalId + " — submit target '"
                         + (submitAccount != null ? submitAccount.Name : "<null>")
-                        + "' failed the final SIM/connected guard");
+                        + "' failed the final SIM-or-confirmed-real/connected guard");
                 SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
                 return;
+            }
+            // REAL ACCOUNT (2026-11-29) — the SECOND WALL, on the exact submit
+            // target: a real entry must carry a stop, ask for 1..max_qty
+            // contracts and find the account flat — and (final review P3-2) no
+            // working ENTRY order already resting on it. Go checks the rest
+            // first; this is the AddOn's own refusal if anything upstream is wrong.
+            if (!IsSimAccount(submitAccount))
+            {
+                string wall = realAuth.CheckEntry(submitAccount.Name, qty, sl, AccountIsFlat(submitAccount), HasWorkingEntryOrder(submitAccount));
+                if (wall != null)
+                {
+                    LogWarn("VLTraderTCPClient: REFUSING REAL order " + signalId + " — " + wall);
+                    SendFillFrame(signalId, 0.0, side, qty, 0.0, "rejected", symbol: symbol);
+                    return;
+                }
+                LogInfo("VLTraderTCPClient: REAL order " + signalId + " on '" + submitAccount.Name
+                        + "' passed the second wall (qty=" + qty + " stop=" + sl + ")");
             }
             // A3 (G2) — HARD REFUSE if the resolved submit account is not in this
             // session's bound-trader allowlist (populated above + on account_select).
@@ -1430,14 +1909,22 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void CancelBracketsFor(string signalId, string rootSymbol, string acctName)
         {
             if (string.IsNullOrEmpty(signalId)) return;
-            PlacedBracket pb = null;
-            List<string> keysToRemove = new List<string>();
+            List<KeyValuePair<string, PlacedBracket>> victims = new List<KeyValuePair<string, PlacedBracket>>();
             lock (signalMapLock)
             {
-                placedBrackets.TryGetValue(signalId, out pb);
-                if (pb == null)
+                PlacedBracket direct = null;
+                placedBrackets.TryGetValue(signalId, out direct);
+                if (direct != null)
                 {
-                    // Fresh close id → find the entry bracket by (account, instrument).
+                    victims.Add(new KeyValuePair<string, PlacedBracket>(signalId, direct));
+                }
+                else
+                {
+                    // Fresh close id → find the entry bracket(s) by (account, instrument).
+                    // QUEUE-47 (DS-104): collect EVERY match. The old loop kept only
+                    // the LAST one (`pb = cand`) while retiring every matched key, so a
+                    // second bracket on the same instrument was dropped from tracking
+                    // with its orders still live.
                     foreach (var kv in placedBrackets)
                     {
                         var cand = kv.Value;
@@ -1449,17 +1936,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                         if (string.Equals(candRoot, rootSymbol, StringComparison.OrdinalIgnoreCase)
                             && (string.IsNullOrEmpty(acctName) || string.Equals(candAcct, acctName, StringComparison.OrdinalIgnoreCase)))
                         {
-                            pb = cand;
-                            keysToRemove.Add(kv.Key);
+                            victims.Add(kv);
                         }
                     }
                 }
-                else
+                // QUEUE-47: cancel EVERY matched bracket, and retire a key from
+                // tracking only after that bracket's OWN orders were cancelled. A
+                // failed cancel leaves the key; nothing re-drives it — the legs
+                // settle through order_update or a later sweep (the next netting
+                // flat via CancelAllBracketsFor, or the next close).
+                foreach (var v in victims)
                 {
-                    keysToRemove.Add(signalId);
-                }
-                if (pb != null)
-                {
+                    PlacedBracket pb = v.Value;
+                    if (pb == null) { placedBrackets.Remove(v.Key); continue; }
                     Account ba = pb.Account ?? account;
                     var toCancel = new List<Order>();
                     if (pb.SlOrder != null) toCancel.Add(pb.SlOrder);
@@ -1470,11 +1959,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // release #31: leg 3's pair too.
                     if (pb.SlOrder3 != null) toCancel.Add(pb.SlOrder3);
                     if (pb.TpOrder3 != null) toCancel.Add(pb.TpOrder3);
+                    bool retired = (toCancel.Count == 0); // nothing resting: the key is stale
                     if (toCancel.Count > 0 && ba != null)
                     {
                         try
                         {
                             ba.Cancel(toCancel);
+                            retired = true;
                             LogInfo("VLTraderTCPClient: bracket legs cancelled after exit (signal_id=" + signalId + ")");
                         }
                         catch (Exception ex)
@@ -1482,9 +1973,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                             LogWarn("VLTraderTCPClient: bracket cancel after exit failed: " + ex.Message);
                         }
                     }
-                    foreach (var k in keysToRemove)
+                    if (retired)
                     {
-                        placedBrackets.Remove(k);
+                        placedBrackets.Remove(v.Key);
                     }
                 }
             }
@@ -1563,6 +2054,101 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // CONTRACT ROLL (2026-12-07-a) — the root of a Go-side symbol when NT8 could not
+        // resolve an instrument ("MNQ", "MNQ.c.0" -> "MNQ").
+        private static string RootOf(string symbol)
+        {
+            if (string.IsNullOrEmpty(symbol)) return "";
+            string r = symbol.Trim();
+            int sp = r.IndexOf(' ');
+            if (sp > 0) r = r.Substring(0, sp);
+            int c = r.IndexOf(".c.", StringComparison.OrdinalIgnoreCase);
+            if (c > 0) r = r.Substring(0, c);
+            return r.ToUpperInvariant();
+        }
+
+        // CONTRACT ROLL (2026-12-07-a) — the non-flat positions an account holds on a
+        // root, every contract month (a December position after NT8 rolled to March
+        // is one of them). audit-fix R3 F6 (2026-12-08-a): a read FAILURE returns
+        // null (logged), never the partial/empty list — the callers refuse the close
+        // or the stop (Go retries) instead of falling back to the front month.
+        private List<Position> HeldPositions(Account acct, string root)
+        {
+            var outList = new List<Position>();
+            if (acct == null || string.IsNullOrEmpty(root)) return outList;
+            try
+            {
+                lock (acct.Positions)
+                {
+                    foreach (Position pos in acct.Positions)
+                    {
+                        if (pos == null || pos.Instrument == null || pos.Instrument.MasterInstrument == null) continue;
+                        if (!string.Equals(pos.Instrument.MasterInstrument.Name, root, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (pos.MarketPosition == MarketPosition.Flat || pos.Quantity == 0) continue;
+                        outList.Add(pos);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: held-position read on account " + acct.Name + " failed: " + ex.Message
+                        + " — the close/stop that asked is REFUSED (never aimed at the front month on a failed read)");
+                return null;
+            }
+            return outList;
+        }
+
+        // CONTRACT ROLL (2026-12-07-a) — the instruments a close acts on, decided by
+        // VLContractRoll.CloseContracts: held contracts, then contracts with working
+        // orders, else the front month (may be null).
+        private List<Instrument> CloseInstruments(Account acct, string root, Instrument frontMonth, out string refusal)
+        {
+            refusal = null;
+            var byName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
+            List<string> held = null;
+            var heldPos = HeldPositions(acct, root);
+            if (heldPos != null)
+            {
+                held = new List<string>();
+                foreach (var pos in heldPos)
+                {
+                    string n = VLInstrumentLookup.ContractName(pos.Instrument);
+                    held.Add(n);
+                    if (!byName.ContainsKey(n)) byName[n] = pos.Instrument;
+                }
+            }
+            var working = new List<string>();
+            try
+            {
+                lock (acct.Orders)
+                {
+                    foreach (Order o in acct.Orders)
+                    {
+                        if (o == null || o.Instrument == null || o.Instrument.MasterInstrument == null) continue;
+                        if (IsTerminalOrderState(o.OrderState)) continue;
+                        if (!string.Equals(o.Instrument.MasterInstrument.Name, root, StringComparison.OrdinalIgnoreCase)) continue;
+                        string n = VLInstrumentLookup.ContractName(o.Instrument);
+                        working.Add(n);
+                        if (!byName.ContainsKey(n)) byName[n] = o.Instrument;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: working-order read on account " + acct.Name + " failed: " + ex.Message);
+                working = null; // audit-fix R3 F6: a failed read is not "no working orders"
+            }
+            string front = frontMonth != null ? VLInstrumentLookup.ContractName(frontMonth) : "";
+            if (frontMonth != null && !byName.ContainsKey(front)) byName[front] = frontMonth;
+            var outList = new List<Instrument>();
+            foreach (var n in VLContractRoll.CloseContractsOrRefuse(held, working, front, out refusal))
+            {
+                Instrument ins;
+                if (byName.TryGetValue(n, out ins) && ins != null) outList.Add(ins);
+            }
+            return outList;
+        }
+
         // RefuseClose — every close this AddOn will not act on is LOUD on both sides: a
         // WARN here and a position_close_rejected frame to Go (close_sync.go logs
         // "🚨 NT close REJECTED … STILL OPEN"). The frame carries the account the close
@@ -1590,15 +2176,13 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 string contract = VLContractResolver.ResolveFrontMonthContract(symbol);
                 string how;
+                // CONTRACT ROLL (2026-12-07-a): the front month is only the FALLBACK
+                // for a close — what the account actually holds decides (below). A
+                // front month NT8 cannot resolve no longer refuses a close by itself.
                 var instrument = VLInstrumentLookup.Resolve(symbol, LogWarn, out how);
-                if (instrument == null)
-                {
-                    RefuseClose(closeSignalId, root, sideStr, namedAccount,
-                                "instrument not found " + symbol + " (" + contract + ", " + how + ")");
-                    return;
-                }
                 // The SAME normalized root the entry-fill populate uses (MasterInstrument.Name).
-                try { root = instrument.MasterInstrument.Name; } catch { }
+                if (instrument != null) { try { root = instrument.MasterInstrument.Name; } catch { } }
+                else root = RootOf(symbol);
 
                 Account closeTarget = null;
                 string source;
@@ -1645,13 +2229,43 @@ namespace NinjaTrader.NinjaScript.AddOns
                         return;
                     }
                 }
-                // GUARD: never flatten a non-SIM (LIVE) account, whatever named it.
-                if (!IsSimAccount(closeTarget))
+                // GUARD: never flatten a non-SIM (LIVE) account, whatever named it —
+                // EXCEPT the owner-confirmed real account (2026-11-29), and only when
+                // the frame NAMED it (never inferred from the map or the active
+                // account). A listed real account is always exitable.
+                if (!IsSimAccount(closeTarget) && !(source == "payload" && realAuth.AllowsExit(closeTarget.Name)))
                 {
                     RefuseClose(closeSignalId, root, sideStr, closeTarget.Name,
-                                "resolved account '" + closeTarget.Name + "' is not a SIM account");
+                                "resolved account '" + closeTarget.Name + "' is not a SIM account (and not a named, owner-confirmed real account)");
                     return;
                 }
+
+                // CONTRACT ROLL (2026-12-07-a) — EXITS RESOLVE FROM WHAT THE ACCOUNT
+                // HOLDS. Every contract of this root the account holds a position on,
+                // then every one it has working orders on; the front month only when
+                // it holds and works nothing. A December position is closed on
+                // December after NT8 has rolled to March (it used to flatten March).
+                string closeRefusal;
+                List<Instrument> closeInstruments = CloseInstruments(closeTarget, root, instrument, out closeRefusal);
+                if (closeInstruments.Count == 0)
+                {
+                    RefuseClose(closeSignalId, root, sideStr, closeTarget.Name,
+                                closeRefusal != null
+                                    ? closeRefusal + " (account '" + closeTarget.Name + "')"
+                                    : "nothing of " + root + " is held or working on account '" + closeTarget.Name
+                                      + "' and the front month did not resolve (" + contract + ", " + how + ")");
+                    return;
+                }
+                string closeNames = string.Join(",", closeInstruments.ConvertAll(i => VLInstrumentLookup.ContractName(i)).ToArray());
+                if (instrument == null || closeInstruments.Count != 1
+                    || !VLContractRoll.Same(VLInstrumentLookup.ContractName(closeInstruments[0]), VLInstrumentLookup.ContractName(instrument)))
+                {
+                    LogInfo("VLTraderTCPClient: close_position " + root + " acts on the HELD contract(s) " + closeNames
+                            + " (front month " + (instrument != null ? VLInstrumentLookup.ContractName(instrument) : "<unresolved>") + ")");
+                }
+                // A limit exit needs ONE contract; two held months take the market flatten.
+                Instrument limitInstrument = closeInstruments.Count == 1 ? closeInstruments[0] : null;
+                instrument = closeInstruments[0];
 
                 int askedQty = GetInt(p, "quantity");
                 MarketPosition heldMp;
@@ -1677,7 +2291,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // market flatten below instead — a limit is never sized from a guess and
                 // never opens or adds to a position.
                 double limitPrice = GetDouble(p, "limit_price");
-                if (limitPrice > 0)
+                if (limitPrice > 0 && limitInstrument == null)
+                {
+                    LogWarn("VLTraderTCPClient: limit exit NOT placed on account=" + closeTarget.Name + " " + root
+                            + " — the account holds more than one contract (" + closeNames + "); market flatten of every held contract instead");
+                }
+                if (limitPrice > 0 && limitInstrument != null)
                 {
                     bool wantLong = string.Equals(sideStr, "long", StringComparison.OrdinalIgnoreCase);
                     bool sideMatches = heldKnown && heldQty > 0
@@ -1719,12 +2338,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // the account (bracket legs and resting entries). KNOWN LIMIT: `quantity`
                 // is not honoured here — no Go path sends a smaller market close while
                 // expecting the rest to stay open (see vltrader_tcp_PROTOCOL.md §1b).
-                closeTarget.Flatten(new[] { instrument });
+                closeTarget.Flatten(closeInstruments.ToArray());
                 // Flatten is async fire-and-forget: the actual fill (or a REJECT, e.g. "no
                 // market data" with the feed down) arrives later in OnOrderUpdate. This log
                 // means SUBMITTED, not closed — the close is confirmed only by the
                 // position_close fill frame (or reported failed by position_close_rejected).
-                LogInfo("VLTraderTCPClient: flatten submitted " + symbol + " (" + contract
+                LogInfo("VLTraderTCPClient: flatten submitted " + symbol + " (" + closeNames
                         + ") on account=" + closeTarget.Name + " — awaiting NT8 fill/reject (not yet closed)");
             }
             catch (Exception ex)
@@ -1924,8 +2543,38 @@ namespace NinjaTrader.NinjaScript.AddOns
                         }
                         closeLeg = wasSplit ? 1 : 0;
                     }
+                    // audit-fix R4 G5 (AddOn 2026-12-08-b): the receipt carries the order's
+                    // own quantity and the leg's CUMULATIVE exit fills across all its own
+                    // -slN/-tpN orders. A TP that part-fills and is then cancelled by the
+                    // stop's fill (OCO) never reaches Filled, so it sends no receipt: the
+                    // stop's receipt alone (2 of a 3-lot leg) left a fully exited leg open.
+                    int legFilled = 0;
+                    try
+                    {
+                        Account la = e.Order.Account;
+                        if (la != null)
+                        {
+                            var legRows = new List<VLLegFill>();
+                            lock (la.Orders)
+                            {
+                                foreach (Order o in la.Orders)
+                                {
+                                    if (o == null || ReferenceEquals(o, e.Order) || string.IsNullOrEmpty(o.Name)) continue;
+                                    if (o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)) legRows.Add(new VLLegFill(o.Name, o.Filled));
+                                }
+                            }
+                            legRows.Add(new VLLegFill(orderName, e.Filled));
+                            legFilled = VLBracketRecovery.LegFilledQty(legRows, orderName);
+                        }
+                    }
+                    catch (Exception lx)
+                    {
+                        legFilled = 0; // absent: Go keeps the per-receipt rule
+                        LogWarn("VLTraderTCPClient: leg fill read for " + orderName + " failed: " + lx.Message + " — receipt sent without leg_filled_qty");
+                    }
                     SendPositionCloseFrame(signalId, rootSymbol, positionSide,
-                                           e.AverageFillPrice, e.Filled, exitReason ?? "manual", exitAcct, closeLeg);
+                                           e.AverageFillPrice, e.Filled, exitReason ?? "manual", exitAcct, closeLeg,
+                                           e.Order.Quantity, legFilled);
                     // P1-1: clear ONLY the filled leg's references; drop the record
                     // and the A2 identity only when NO live leg remains. A leg-1 TP
                     // fill must not untrack the runner (leg 2/3) — its BE/trail
@@ -2447,10 +3096,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string state = e.OrderState.ToString().ToLowerInvariant();
                 string key = orderName.Length > 0 ? orderName : (e.Order.Oco ?? "");
                 if (string.IsNullOrEmpty(key)) return;
+                // bug-hunt #4: de-dupe on (state, cumulative filled) — a second
+                // PartFilled with a LARGER cumulative e.Filled must be SENT (Go's
+                // only cumulative-quantity feed is order_update), not suppressed
+                // as "the same state".
+                string filled = e.Filled.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                string stateKey = state + ":" + filled;
                 lock (signalMapLock)
                 {
-                    if (lastOrderState.TryGetValue(key, out var prev) && prev == state) return;
-                    lastOrderState[key] = state;
+                    if (lastOrderState.TryGetValue(key, out var prev) && prev == stateKey) return;
+                    lastOrderState[key] = stateKey;
                 }
                 string signalId = orderName.Length > 0 ? orderName : (e.Order.Oco ?? "");
                 // REVIEW-SPLIT-2 P2-3: strip the leg suffixes first so an
@@ -2548,6 +3203,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                     workingEntries.TryGetValue(signalId, out working);
                     workingEntries.Remove(signalId);
                 }
+                // Final review P2-2 (2026-11-29): after an NT8/AddOn restart the
+                // map is EMPTY, so a real resting entry placed before it could
+                // never be withdrawn. Fall back to the named (or real-set)
+                // non-SIM account's own Orders: the non-terminal ENTRY whose Name
+                // IS this signal id — never a -sl/-tp/-lx bracket or exit name.
+                // SIM keeps its old path (no fallback for a SIM account).
+                string cancelAccount = GetString(p, "account");
+                bool fromOrders = false;
+                if (working == null)
+                {
+                    working = FindRestingRealEntryForCancel(cancelAccount, signalId);
+                    fromOrders = working != null;
+                }
                 if (working != null)
                 {
                     OrderState wst = OrderState.Unknown;
@@ -2557,7 +3225,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                         var acct = working.Account ?? account;
                         acct.Cancel(new[] { working });
                         LogInfo("VLTraderTCPClient: cancel_order cancelled resting ENTRY " + signalId
-                                + " state=" + wst + " source=workingEntries (bracket legs untouched)");
+                                + " state=" + wst + " source=" + (fromOrders ? "account-orders (after restart) account=" + acct.Name : "workingEntries")
+                                + " (bracket legs untouched)");
                     }
                     catch (Exception ex)
                     {
@@ -2589,7 +3258,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // no-op when the entry already filled, because the bracket was
                 // placed and the note consumed at that moment.
                 lock (signalMapLock) { pendingBrackets.Remove(signalId); }
-                SendCancelReport(signalId);
+                // The report is for the order's OWN account (a real account's
+                // entry is not in the active SIM account's book).
+                SendCancelReport(signalId, RealCancelReportAccount(working, cancelAccount));
                 SendAck("cancel_order");
             }
             catch (Exception ex)
@@ -2614,16 +3285,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         // account's collection (never placed, or purged), NOTHING is emitted —
         // the Go side settles nothing and the slot stays busy. An absence we
         // cannot explain is never dressed up as a report.
-        private void SendCancelReport(string signalId)
+        // reportAccount (final review P2-2): the order's own NON-SIM account
+        // (RealCancelReportAccount); null = the old path (the active account) —
+        // SIM is unchanged.
+        private void SendCancelReport(string signalId, Account reportAccount)
         {
             try
             {
                 Order target = null;
-                Account acct = account;
+                Account acct = reportAccount ?? account;
                 lock (signalMapLock)
                 {
                     workingEntries.TryGetValue(signalId, out target);
-                    if (target != null) { try { acct = target.Account ?? account; } catch { } }
+                    if (target != null) { try { acct = target.Account ?? acct; } catch { } }
                 }
                 if (target == null && acct != null)
                 {
@@ -2729,7 +3403,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
                 Account ba = resolved ?? account;
-                if (ba == null || !IsSimAccount(ba)
+                // REAL ACCOUNT (2026-11-29): a NAMED owner-confirmed real account
+                // may get a protective stop (an exit), reduce-only below.
+                if (ba == null || !(IsSimAccount(ba) || (resolved != null && realAuth.AllowsExit(ba.Name)))
                     || ba.Connection == null || ba.Connection.Status != ConnectionStatus.Connected
                     || !IsSessionAccount(ba.Name))
                 {
@@ -2742,12 +3418,75 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string contract = VLContractResolver.ResolveFrontMonthContract(symbol);
                 string how;
                 var instrument = VLInstrumentLookup.Resolve(symbol, LogWarn, out how);
+                // CONTRACT ROLL (2026-12-07-a) — A PROTECTIVE STOP GOES ON THE CONTRACT
+                // THE ACCOUNT HOLDS. After NT8 rolls, the front month is March while the
+                // naked position is December: a stop on March would protect nothing and
+                // could fill at once ~250-290 points away. VLContractRoll decides: the
+                // held contract on the position's side (exact qty, else the older month);
+                // nothing held at all -> the front month (as before).
+                {
+                    string root = instrument != null && instrument.MasterInstrument != null ? instrument.MasterInstrument.Name : RootOf(symbol);
+                    // audit-fix R3 F6: a FAILED positions read hands null to the rule,
+                    // which refuses — never the front month for a position it could not see.
+                    var heldPos = HeldPositions(ba, root);
+                    var heldRows = heldPos != null ? new List<VLHeldContract>() : null;
+                    var heldByName = new Dictionary<string, Instrument>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pos in heldPos ?? new List<Position>())
+                    {
+                        string n = VLInstrumentLookup.ContractName(pos.Instrument);
+                        DateTime exp = DateTime.MinValue;
+                        try { exp = pos.Instrument.Expiry; } catch { }
+                        heldRows.Add(new VLHeldContract(n, pos.MarketPosition == MarketPosition.Long, Math.Abs(pos.Quantity), exp));
+                        if (!heldByName.ContainsKey(n)) heldByName[n] = pos.Instrument;
+                    }
+                    string front = instrument != null ? VLInstrumentLookup.ContractName(instrument) : "";
+                    string why;
+                    string target = VLContractRoll.ProtectiveStopContract(heldRows, side == "LONG", qty, front, out why);
+                    if (string.IsNullOrEmpty(target))
+                    {
+                        LogWarn("VLTraderTCPClient: place_protective_stop — " + symbol + " not placed: "
+                                + (why ?? ("instrument not found (resolved to " + contract + ", " + how + ")"))
+                                + "; position stays UNPROTECTED");
+                        SendAck("place_protective_stop_error");
+                        return;
+                    }
+                    Instrument heldIns;
+                    if (heldByName.TryGetValue(target, out heldIns) && heldIns != null)
+                    {
+                        if (!VLContractRoll.Same(target, front))
+                            LogWarn("VLTraderTCPClient: place_protective_stop " + signalId + " goes on the HELD contract " + target
+                                    + " (NT8's front month is " + (front.Length > 0 ? front : "<unresolved>") + ")");
+                        instrument = heldIns;
+                    }
+                }
                 if (instrument == null)
                 {
                     LogWarn("VLTraderTCPClient: place_protective_stop — instrument " + symbol
                             + " (resolved to " + contract + ", " + how + ") not found; position stays UNPROTECTED");
                     SendAck("place_protective_stop_error");
                     return;
+                }
+                // REAL ACCOUNT (2026-11-29; qty rule review P2-3) — reduce-only:
+                // on a real account a standalone stop is placed only against a
+                // position NT8 shows on the same side, for no more than the held
+                // qty, and not on top of stops that already cover it — so it can
+                // never open a position.
+                if (!IsSimAccount(ba))
+                {
+                    MarketPosition rmp; int rq;
+                    bool known = TryAccountPosition(ba, instrument, out rmp, out rq);
+                    bool sameSide = known && ((side == "LONG" && rmp == MarketPosition.Long) || (side == "SHORT" && rmp == MarketPosition.Short));
+                    OrderAction exitSide = (side == "LONG") ? OrderAction.Sell : OrderAction.BuyToCover;
+                    int working = WorkingStopExitQty(ba, instrument, exitSide);
+                    string refuse = VLRealAccountAuth.CheckProtectiveStop(qty, known ? Math.Abs(rq) : 0, sameSide, working);
+                    if (refuse != null)
+                    {
+                        LogWarn("VLTraderTCPClient: place_protective_stop HARD-REFUSED for " + signalId
+                                + " — " + refuse + " (side=" + side + " held=" + (known ? Math.Abs(rq) : 0)
+                                + " working_stops=" + working + ")");
+                        SendAck("place_protective_stop_error");
+                        return;
+                    }
                 }
 
                 OrderAction exitAction = (side == "LONG") ? OrderAction.Sell : OrderAction.BuyToCover;
@@ -2789,14 +3528,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (newSl <= 0 && newTp <= 0) { LogWarn("VLTraderTCPClient: modify_bracket nothing to change"); return; }
 
                 PlacedBracket pb;
-                lock (signalMapLock)
+                bool tracked;
+                lock (signalMapLock) { tracked = placedBrackets.TryGetValue(signalId, out pb); }
+                if (!tracked)
                 {
-                    if (!placedBrackets.TryGetValue(signalId, out pb))
-                    {
-                        LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId);
-                        SendAck("modify_bracket_error");
-                        return;
-                    }
+                    // audit-fix R3 F2 (2026-12-08-a): no in-memory bracket — after an
+                    // AddOn/NT8 restart NT8 restores the GTC -slN/-tpN orders but this map
+                    // is empty. Act on the leg's OWN restored orders, found by name in the
+                    // named account's book (VLBracketRecovery), instead of refusing.
+                    ModifyRestoredBracket(p, signalId, leg, newSl, newTp);
+                    return;
                 }
                 Account ba = pb.Account ?? account;
 
@@ -2859,6 +3600,75 @@ namespace NinjaTrader.NinjaScript.AddOns
                 LogWarn("VLTraderTCPClient: modify_bracket failed: " + ex.Message);
                 SendAck("modify_bracket_error");
             }
+        }
+
+        // audit-fix R3 F2 (AddOn 2026-12-08-a) — modify_bracket with no in-memory bracket
+        // (an AddOn or NT8 restart emptied placedBrackets; NT8 restored the GTC orders).
+        // The account is the one the frame NAMED (else the active account); a non-SIM
+        // account only when named and owner-confirmed (the close path's rule). Only the
+        // leg's own orders change (VLBracketRecovery: exact names, a TP only with its
+        // own stop live in the same OCO group); a refusal is modify_bracket_error, as
+        // before, and Go keeps the leg's broker stop.
+        private void ModifyRestoredBracket(Dictionary<string, object> p, string signalId, int leg, double newSl, double newTp)
+        {
+            string named = GetString(p, "account");
+            Account ba = !string.IsNullOrEmpty(named) ? FindAccountByName(named) : account;
+            if (ba == null)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId + " and the account "
+                        + (string.IsNullOrEmpty(named) ? "(active)" : "'" + named + "'") + " is not resolved — refused");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            if (!IsSimAccount(ba) && !(!string.IsNullOrEmpty(named) && realAuth.AllowsExit(ba.Name)))
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket for " + signalId + " refused — account '" + ba.Name
+                        + "' is not SIM (and not a named, owner-confirmed real account)");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var orders = new List<Order>();
+            var rows = new List<VLOrderRow>();
+            try
+            {
+                lock (ba.Orders)
+                {
+                    foreach (Order o in ba.Orders)
+                    {
+                        if (o == null || string.IsNullOrEmpty(o.Name)) continue;
+                        if (!o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)) continue;
+                        orders.Add(o);
+                        rows.Add(new VLOrderRow(o.Name, o.Oco ?? "", IsLiveAtExchange(o.OrderState)));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket for " + signalId + " — order read on account " + ba.Name + " failed: " + ex.Message + " — refused");
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var slIdx = new List<int>();
+            var tpIdx = new List<int>();
+            string why = VLBracketRecovery.SelectRestoredLegOrders(rows, signalId, leg, newSl > 0, newTp > 0, slIdx, tpIdx);
+            if (why != null)
+            {
+                LogWarn("VLTraderTCPClient: modify_bracket no live bracket for " + signalId + " and no restored leg order to act on: " + why);
+                SendAck("modify_bracket_error");
+                return;
+            }
+            var all = new List<Order>();
+            foreach (int i in slIdx) { orders[i].StopPriceChanged = newSl; all.Add(orders[i]); }
+            foreach (int i in tpIdx) { orders[i].LimitPriceChanged = newTp; all.Add(orders[i]); }
+            // audit-fix R4 G2 (AddOn 2026-12-08-b): after a restart only the ACTIVE
+            // account is hooked — hook THIS account before the Change, so the restored
+            // TP/stop's fill reaches OnOrderUpdate and Go gets its position_close.
+            SubscribeOrderUpdate(ba);
+            ba.Change(all.ToArray());
+            LogInfo("VLTraderTCPClient: modify_bracket → SL=" + newSl + " TP=" + newTp + " leg=" + leg + " for " + signalId
+                    + " on its RESTORED orders (no in-memory bracket after a restart; " + all.Count + " order(s) on account "
+                    + ba.Name + ", OCO preserved)");
+            SendAck("modify_bracket");
         }
 
         // Place the protective SL + TP once the entry has filled. They share
@@ -3303,7 +4113,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void SendPositionCloseFrame(string signalId, string symbol,
                                             string positionSide, double exitPrice,
                                             int qty, string exitReason,
-                                            string acctName = "", int leg = 0)
+                                            string acctName = "", int leg = 0,
+                                            int orderQty = 0, int legFilledQty = 0)
         {
             var payload = new Dictionary<string, object>
             {
@@ -3321,6 +4132,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ["leg"]           = leg,
                 ["exit_time"]     = DateTime.UtcNow.ToString("o")
             };
+            // audit-fix R4 G5 (AddOn 2026-12-08-b): additive — an older Go ignores them.
+            if (orderQty > 0) payload["order_qty"] = orderQty;
+            if (legFilledQty > 0) payload["leg_filled_qty"] = legFilledQty;
             StampIdentity(payload, signalId); // A2 (G1) — echo trader_id + seq (entry identity)
             WriteEnvelope("position_close", payload);
         }
@@ -3747,7 +4561,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (IsSimAccount(a)) SendAccountBalanceFor(a);
+                    if (IsSimAccount(a) || realAuth.Contains(a.Name)) SendAccountBalanceFor(a); // + the confirmed real account
                 }
             }
         }
@@ -3766,7 +4580,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 foreach (var a in Account.All)
                 {
-                    if (IsSimAccount(a)) SendOpenPositions(a);
+                    if (IsSimAccount(a) || realAuth.Contains(a.Name)) SendOpenPositions(a); // + the confirmed real account
                 }
             }
         }
@@ -3793,7 +4607,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // DECLARED bound (account_register allowlist), even a non-SIM
                     // one. Before the allowlist is declared we fail OPEN to the
                     // SIM set (mirrors SendAllOpenPositions; never brick trading).
-                    bool target = IsSimAccount(a);
+                    bool target = IsSimAccount(a) || realAuth.Contains(a.Name); // + the confirmed real account
                     if (!target)
                     {
                         lock (sessionAccountsLock)
@@ -3870,6 +4684,43 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        // CONTRACT ROLL (2026-12-07-a) — the heartbeat's contract report: one row per
+        // subscribed symbol. A value NT8 cannot give is omitted (never guessed); a
+        // read that throws leaves the row with what was read.
+        private List<object> BuildContractReport()
+        {
+            var rows = new List<object>();
+            if (barsManager == null) return rows;
+            foreach (var sym in barsManager.SubscribedSymbols())
+            {
+                var row = new Dictionary<string, object> { ["symbol"] = sym };
+                try
+                {
+                    row["bars_contract"] = barsManager.SubscribedContract(sym);
+                    string how;
+                    var ins = VLInstrumentLookup.Resolve(sym, null, out how);
+                    if (ins != null)
+                    {
+                        row["front_month"] = VLInstrumentLookup.ContractName(ins);
+                        string next, date;
+                        long at;
+                        if (VLInstrumentLookup.NextRoll(ins, out next, out at, out date))
+                        {
+                            row["next_contract"] = next;
+                            row["next_roll_at_ms"] = at;
+                            row["next_roll_date"] = date;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogWarn("VLTraderTCPClient: contract report for " + sym + " failed: " + ex.Message);
+                }
+                rows.Add(row);
+            }
+            return rows;
+        }
+
         // === Heartbeat loop (spec L4408: 30s interval) ===
         private void RunHeartbeatLoop(CancellationToken ct)
         {
@@ -3881,6 +4732,11 @@ namespace NinjaTrader.NinjaScript.AddOns
                 WriteEnvelope("heartbeat", new Dictionary<string, object>
                 {
                     ["build_id"] = VL_BUILD_ID,
+                    // CONTRACT ROLL (2026-12-07-a, additive — an older Go ignores it):
+                    // per subscribed symbol, the contract an ORDER resolves to now, the
+                    // contract the BARS are on, and NT8's next rollover. Go's pre-roll
+                    // gate and /api/health read it.
+                    ["contracts"] = BuildContractReport(),
                 });
 
                 // F12 — the PERIODIC working-order snapshot. It rides this loop

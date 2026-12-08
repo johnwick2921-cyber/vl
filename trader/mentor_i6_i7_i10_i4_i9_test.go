@@ -98,14 +98,39 @@ func TestMentorI7BrokerSnapshotLatchesScaledWhenLeg1Gone(t *testing.T) {
 	mentorDriveOpenQty = func(*AutoTrader) (map[string]float64, bool) { return qty, true }
 	t.Cleanup(func() { mentorDriveOpenQty = oldQty })
 
+	// P1-B: the latch also needs THIS plan's own book evidence — a fresh book
+	// (received past the registration + grace) holding leg 1's orders while
+	// they stand, and only the runner's once leg 1 is gone.
+	full := []ntwire.NT8Order{
+		{Name: "sig-split-sl", State: "Accepted", StopPrice: 8, Quantity: 3},
+		{Name: "sig-split-tp", State: "Working", LimitPrice: 12, Quantity: 3},
+		{Name: "sig-split-sl2", State: "Accepted", StopPrice: 8, Quantity: 2},
+		{Name: "sig-split-tp2", State: "Working", LimitPrice: 16, Quantity: 2},
+	}
+	bookOrders := full
+	oldBook := mentorStopBook
+	mentorStopBook = func(*nttrader.TCPTrader) (ntwire.OrderSnapshotPayload, time.Time, bool) {
+		return ntwire.OrderSnapshotPayload{Orders: bookOrders}, time.Now().Add(10 * time.Second), true
+	}
+	t.Cleanup(func() { mentorStopBook = oldBook })
+
 	bars := []market.Kline{{OpenTime: T + 100, Close: 14, High: 14.5, Low: 13.5, Final: true}}
 	at.mentorExitDrive(bars)
 	if lp.Pos.Scaled {
 		t.Fatal("I7: qty 5 (leg 1 present) must not latch Scaled")
 	}
 
-	// The broker now shows only the runner's 2 contracts — leg 1 is gone.
+	// P1-B: the side shows 2 — but leg 1's OWN orders still stand: the 2 is not
+	// proven to be this plan's runner (12-06 19:47: it was another position).
 	qty["long"] = 2
+	at.mentorExitDrive(bars)
+	if lp.Pos.Scaled {
+		t.Fatal("P1-B: the side qty alone (leg 1's own orders still standing) must not latch Scaled")
+	}
+
+	// The broker now shows only the runner's 2 contracts AND only the runner's
+	// own orders — leg 1 is gone.
+	bookOrders = full[2:]
 	at.mentorExitDrive(bars)
 	if !lp.Pos.Scaled || lp.Pos.Leg1ExitedAtMs != T {
 		t.Fatalf("I7: qty 2 (leg 1 gone) must latch Scaled at now: %+v", lp.Pos)

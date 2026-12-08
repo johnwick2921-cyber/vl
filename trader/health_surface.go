@@ -46,6 +46,22 @@ func (at *AutoTrader) HealthFeedMode() string {
 	return nt.FeedMode()
 }
 
+// HealthLinkDownSince (fix/nt8-autostart-1205 round 2, P3-4) is the NT8 link
+// down spell start the nt8-link-down P0 keys its episode on (ntLinkStateFn — the
+// same read, so the worker's "AddOn link down" alert for the outage carries the
+// same "linkdown:<unix>" id and is not pushed twice). ok=false while the link is
+// up, for a non-NT trader, or when no spell start is known.
+func (at *AutoTrader) HealthLinkDownSince() (time.Time, bool) {
+	if at == nil {
+		return time.Time{}, false
+	}
+	connected, since, known := ntLinkStateFn(at)
+	if !known || connected || since.IsZero() {
+		return time.Time{}, false
+	}
+	return since, true
+}
+
 // HealthLinkConnected reports the REAL NT8 TCP socket state for the health
 // payload (P-D stale link latch): true only while a client is actually
 // connected. A latched feed_status frame alone is NOT link evidence —

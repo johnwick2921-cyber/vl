@@ -133,6 +133,14 @@ const (
 	// 58 eligible rows carry today, and it stays the value for the eleven
 	// CEX/DEX sync paths, which have no OCO event to report.
 	CloseReasonSync = "sync"
+	// CloseReasonBotExit — the bot's OWN rule-driven exit at market (P1-B,
+	// audit 2026-12-07): the mentor exit drive re-priced a leg's own TP through
+	// the market, or closed the side at market itself. The broker reports such
+	// a fill as "tp" (the leg's TP order filled) or "manual" (a Flatten's
+	// "Close" order); without this cause rows 1900/1901 (12-06 19:52 CT) read as
+	// an owner flatten. Stamped by the close-sync from the bot's own send
+	// record (trader/ninjatrader/bot_exit_label.go), never inferred from price.
+	CloseReasonBotExit = "bot_exit"
 )
 
 // ExitCauseFromBroker maps NT8's own exit_reason to a stored close_reason.
@@ -146,6 +154,8 @@ func ExitCauseFromBroker(brokerReason string) string {
 		return CloseReasonTarget
 	case "manual":
 		return CloseReasonManual
+	case CloseReasonBotExit:
+		return CloseReasonBotExit
 	default:
 		return CloseReasonSync
 	}
@@ -192,16 +202,21 @@ type TraderPosition struct {
 	Status            string   `gorm:"column:status;default:OPEN;index:idx_positions_status" json:"status"`
 	CloseReason       string   `gorm:"column:close_reason;default:''" json:"close_reason"`
 	Source            string   `gorm:"column:source;default:system" json:"source"`
-	CreatedAt         int64    `gorm:"column:created_at" json:"created_at"` // Unix milliseconds UTC
-	UpdatedAt         int64    `gorm:"column:updated_at" json:"updated_at"` // Unix milliseconds UTC
+	// m425b E3: GORM auto-stamps an int64 field NAMED CreatedAt/UpdatedAt in
+	// SECONDS unless the tag says otherwise, so every Updates() that did not set
+	// updated_at itself wrote seconds into a milliseconds column (rows 691-697
+	// vs 690). The tags below make the auto-stamp milliseconds like every
+	// explicit writer; PositionEpochMs tolerates the old second-valued rows.
+	CreatedAt int64 `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"` // Unix milliseconds UTC
+	UpdatedAt int64 `gorm:"column:updated_at;autoUpdateTime:milli" json:"updated_at"` // Unix milliseconds UTC
 	// P2.4 — excursion analytics (additive, futures day-plan): max adverse /
 	// favorable excursion over the hold (points) + the AI's entry confidence.
 	// Zero when not computed (crypto / pre-migration).
 	// E4 (wave 1A, 2026-09-02) — NULLABLE. `float64` with DEFAULT 0 could not
 	// tell a computed zero from a value nobody ever computed, and 517 of 586
 	// closed rows carried the never-computed pair (D15). nil means UNKNOWN.
-	MAE             *float64 `gorm:"column:mae;default:0" json:"mae"`
-	MFE             *float64 `gorm:"column:mfe;default:0" json:"mfe"`
+	MAE *float64 `gorm:"column:mae;default:0" json:"mae"`
+	MFE *float64 `gorm:"column:mfe;default:0" json:"mfe"`
 	// R22 P2 — NULLABLE like mae/mfe: a plan-arm entry carries NO AI
 	// confidence; the old int stored a fabricated 0 (#649/#650). nil = absent.
 	EntryConfidence *int `gorm:"column:entry_confidence;default:0" json:"entry_confidence"`
@@ -244,6 +259,8 @@ func (TraderPosition) TableName() string {
 // PositionStore position storage
 type PositionStore struct {
 	db *gorm.DB
+	// sink observes committed fill changes (position_events.go); nil = none.
+	sink positionSink
 }
 
 // SetEntryConfidence records the AI's entry confidence on a position (P2.4).
@@ -473,6 +490,8 @@ func (s *PositionStore) Create(pos *TraderPosition) error {
 		}
 		pos.MAE, pos.MFE = nil, nil
 	}
+	s.emit(PositionEvent{Kind: PositionOpened, PositionID: pos.ID, TraderID: pos.TraderID,
+		Qty: pos.Quantity, Price: pos.EntryPrice, QtyAfter: pos.Quantity, Writer: "Create", AtMs: pos.EntryTime})
 	return nil
 }
 
@@ -487,15 +506,21 @@ func (s *PositionStore) Create(pos *TraderPosition) error {
 func (s *PositionStore) ClosePosition(id int64, exitPrice float64, exitOrderID string, realizedPnL float64, fee float64, closeReason string) (bool, error) {
 	nowMs := time.Now().UTC().UnixMilli()
 	res := s.db.Model(&TraderPosition{}).Where("id = ? AND status = ?", id, "OPEN").Updates(map[string]interface{}{
-		"exit_price":    exitPrice,
-		"exit_order_id": exitOrderID,
-		"exit_time":     nowMs,
-		"realized_pnl":  realizedPnL,
-		"fee":           fee,
-		"status":        "CLOSED",
-		"close_reason":  closeReason,
-		"updated_at":    nowMs,
+		"exit_price":          exitPrice,
+		"exit_order_id":       exitOrderID,
+		"exit_time":           nowMs,
+		"realized_pnl":        realizedPnL,
+		"fee":                 fee,
+		"status":              "CLOSED",
+		"close_reason":        closeReason,
+		"pnl_corrected":       nil,
+		"pnl_correction_note": "reconcile close — pnl_corrected reset (a booked partial may be omitted; UNRESOLVED until the true total is stamped)",
+		"updated_at":          nowMs,
 	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, Price: exitPrice, QtyAfter: 0,
+			Writer: "ClosePosition(" + exitOrderID + ")"})
+	}
 	return res.RowsAffected > 0, res.Error
 }
 
@@ -516,9 +541,13 @@ func (s *PositionStore) ClosePositionUnresolved(id int64, note string) (bool, er
 		"fee":                 0.0,
 		"status":              "CLOSED",
 		"close_reason":        CloseReasonUnresolved,
+		"pnl_corrected":       nil,
 		"pnl_correction_note": note,
 		"updated_at":          nowMs,
 	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, QtyAfter: 0, Writer: "ClosePositionUnresolved"})
+	}
 	return res.RowsAffected > 0, res.Error
 }
 
@@ -579,13 +608,18 @@ func (s *PositionStore) UpdatePositionQuantityAndPrice(id int64, addQty float64,
 	newFee := pos.Fee + addFee
 	nowMs := time.Now().UTC().UnixMilli()
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":       newQty,
 		"entry_quantity": newEntryQty,
 		"entry_price":    newEntryPrice,
 		"fee":            newFee,
 		"updated_at":     nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 && addQty > 0 {
+		s.emit(PositionEvent{Kind: PositionAdded, PositionID: id, TraderID: pos.TraderID,
+			Qty: addQty, Price: addPrice, QtyAfter: newQty, Writer: "UpdatePositionQuantityAndPrice"})
+	}
+	return res.Error
 }
 
 // SetPositionQuantityAndPrice (N2, 2026-10-04) sets the position quantity and
@@ -595,12 +629,20 @@ func (s *PositionStore) UpdatePositionQuantityAndPrice(id int64, addQty float64,
 // frame must not decrease the position).
 func (s *PositionStore) SetPositionQuantityAndPrice(id int64, qty, avgPrice float64) error {
 	nowMs := time.Now().UTC().UnixMilli()
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":       qty,
 		"entry_quantity": qty,
 		"entry_price":    avgPrice,
 		"updated_at":     nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		// The caller passes the new CUMULATIVE size and the broker's running
+		// average; the contracts added are not known here (Qty 0) — the
+		// observer states the new size and average.
+		s.emit(PositionEvent{Kind: PositionAdded, PositionID: id, Price: avgPrice, AvgPrice: true,
+			QtyAfter: qty, Writer: "SetPositionQuantityAndPrice"})
+	}
+	return res.Error
 }
 
 // ReducePositionQuantity reduces position quantity for partial close
@@ -636,7 +678,7 @@ func (s *PositionStore) ReducePositionQuantity(id int64, reduceQty float64, exit
 	const QUANTITY_TOLERANCE = 0.0001
 	if newQty <= QUANTITY_TOLERANCE {
 		// Auto-close: set status to CLOSED
-		return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+		res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 			"quantity":     0,
 			"fee":          newFee,
 			"exit_price":   newExitPrice,
@@ -645,16 +687,29 @@ func (s *PositionStore) ReducePositionQuantity(id int64, reduceQty float64, exit
 			"exit_time":    nowMs,
 			"close_reason": ExitCauseFromBroker(exitReason),
 			"updated_at":   nowMs,
-		}).Error
+			// M251-S2: realized_pnl just changed, so any earlier pnl_corrected is stale.
+			"pnl_corrected":       nil,
+			"pnl_correction_note": "auto-close via partial reduction — pnl_corrected reset (UNRESOLVED until the true total is stamped)",
+		})
+		if res.Error == nil && res.RowsAffected > 0 {
+			s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, TraderID: pos.TraderID, Qty: reduceQty,
+				Price: exitPrice, QtyAfter: 0, LegPnL: pnlPtr(addPnL), BrokerReason: exitReason, Writer: "ReducePositionQuantity"})
+		}
+		return res.Error
 	}
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quantity":     newQty,
 		"fee":          newFee,
 		"exit_price":   newExitPrice,
 		"realized_pnl": newPnL,
 		"updated_at":   nowMs,
-	}).Error
+	})
+	if res.Error == nil && res.RowsAffected > 0 {
+		s.emit(PositionEvent{Kind: PositionReduced, PositionID: id, TraderID: pos.TraderID, Qty: reduceQty,
+			Price: exitPrice, QtyAfter: newQty, LegPnL: pnlPtr(addPnL), BrokerReason: exitReason, Writer: "ReducePositionQuantity"})
+	}
+	return res.Error
 }
 
 // UpdatePositionExchangeInfo updates exchange_id and exchange_type
@@ -680,17 +735,28 @@ func (s *PositionStore) ClosePositionFully(id int64, exitPrice float64, exitOrde
 		quantity = pos.EntryQuantity
 	}
 
-	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"quantity":      quantity,
-		"exit_price":    exitPrice,
-		"exit_order_id": exitOrderID,
-		"exit_time":     exitTimeMs,
-		"realized_pnl":  totalRealizedPnL,
-		"fee":           totalFee,
-		"status":        "CLOSED",
-		"close_reason":  closeReason,
-		"updated_at":    time.Now().UTC().UnixMilli(),
-	}).Error
+	wasOpen := pos.Status == "OPEN"
+	res := s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"quantity":            quantity,
+		"exit_price":          exitPrice,
+		"exit_order_id":       exitOrderID,
+		"exit_time":           exitTimeMs,
+		"realized_pnl":        totalRealizedPnL,
+		"fee":                 totalFee,
+		"status":              "CLOSED",
+		"close_reason":        closeReason,
+		"pnl_corrected":       nil,
+		"pnl_correction_note": "close — pnl_corrected reset (a booked partial may be omitted; UNRESOLVED until the true total is stamped)",
+		"updated_at":          time.Now().UTC().UnixMilli(),
+	})
+	if res.Error == nil && res.RowsAffected > 0 && wasOpen {
+		// Not Settled: pnl_corrected was just reset to NULL here and the caller
+		// (the NT8 legacy close, the AI fill poll) stamps it afterwards — the
+		// observer composes after its delay. AtMs is the exit time handed in.
+		s.emit(PositionEvent{Kind: PositionClosed, PositionID: id, TraderID: pos.TraderID, Qty: pos.Quantity,
+			Price: exitPrice, QtyAfter: 0, Writer: "ClosePositionFully", AtMs: exitTimeMs})
+	}
+	return res.Error
 }
 
 // DeleteAllOpenPositions deletes all OPEN positions for a trader
@@ -709,6 +775,28 @@ func (s *PositionStore) GetOpenPositions(traderID string) ([]*TraderPosition, er
 	}
 
 	// Fix EntryQuantity if it's 0
+	for _, pos := range positions {
+		if pos.EntryQuantity == 0 {
+			pos.EntryQuantity = pos.Quantity
+		}
+	}
+	return positions, nil
+}
+
+// GetHistoryPositions is the trade-history list: CLOSED rows PLUS open rows that
+// have already booked a partial leg (realized_pnl != 0) — m232, the owner-visible
+// partial exit. Ordered by the row's last activity (exit_time for closed,
+// updated_at for an open partial). The caller labels an OPEN row "partial".
+func (s *PositionStore) GetHistoryPositions(traderID string, limit int, account ...string) ([]*TraderPosition, error) {
+	var positions []*TraderPosition
+	q := s.db.Where("trader_id = ? AND (status = ? OR (status = ? AND realized_pnl <> 0))", traderID, "CLOSED", "OPEN")
+	if len(account) > 0 && account[0] != "" {
+		q = q.Where("account = ?", account[0])
+	}
+	err := q.Order("CASE WHEN exit_time > 0 THEN exit_time WHEN updated_at > 0 AND updated_at < 100000000000 THEN updated_at * 1000 ELSE updated_at END DESC").Limit(limit).Find(&positions).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to query position history: %w", err)
+	}
 	for _, pos := range positions {
 		if pos.EntryQuantity == 0 {
 			pos.EntryQuantity = pos.Quantity
@@ -944,7 +1032,14 @@ func (s *PositionStore) CreateOpenPosition(pos *TraderPosition) error {
 		}
 		pos.MAE, pos.MFE = nil, nil
 	}
-	return s.nullEntryConfidence(pos, noConfidence)
+	if err := s.nullEntryConfidence(pos, noConfidence); err != nil {
+		return err
+	}
+	if pos.Status == "OPEN" {
+		s.emit(PositionEvent{Kind: PositionOpened, PositionID: pos.ID, TraderID: pos.TraderID,
+			Qty: pos.Quantity, Price: pos.EntryPrice, QtyAfter: pos.Quantity, Writer: "CreateOpenPosition", AtMs: pos.EntryTime})
+	}
+	return nil
 }
 
 // nullEntryConfidence (R22 P2) writes entry_confidence NULL right after the
@@ -965,15 +1060,21 @@ func (s *PositionStore) nullEntryConfidence(pos *TraderPosition, absent bool) er
 // ClosePositionWithAccurateData closes a position with accurate data from exchange
 // exitTimeMs is Unix milliseconds UTC
 func (s *PositionStore) ClosePositionWithAccurateData(id int64, exitPrice float64, exitOrderID string, exitTimeMs int64, realizedPnL float64, fee float64, closeReason string) error {
+	// Trade alerts (2026-11-28): NOT announced. This write has no caller in the
+	// tree (the crypto exchange-history path that used it is gone) and is
+	// unguarded on status, so announcing it could report a re-close as a new
+	// exit. A future live caller must route through a guarded close.
 	return s.db.Model(&TraderPosition{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"exit_price":    exitPrice,
-		"exit_order_id": exitOrderID,
-		"exit_time":     exitTimeMs,
-		"realized_pnl":  realizedPnL,
-		"fee":           fee,
-		"status":        "CLOSED",
-		"close_reason":  closeReason,
-		"updated_at":    time.Now().UTC().UnixMilli(),
+		"exit_price":          exitPrice,
+		"exit_order_id":       exitOrderID,
+		"exit_time":           exitTimeMs,
+		"realized_pnl":        realizedPnL,
+		"fee":                 fee,
+		"status":              "CLOSED",
+		"close_reason":        closeReason,
+		"pnl_corrected":       nil,
+		"pnl_correction_note": "close — pnl_corrected reset (a booked partial may be omitted; UNRESOLVED until the true total is stamped)",
+		"updated_at":          time.Now().UTC().UnixMilli(),
 	}).Error
 }
 
@@ -1006,3 +1107,17 @@ func (p *TraderPosition) CorrectedPnL() (float64, bool) {
 
 // IsUnresolved reports whether the row carries no verified P&L.
 func (p *TraderPosition) IsUnresolved() bool { return p.PnlCorrected == nil }
+
+// PositionEpochMs normalizes a trader_positions timestamp to Unix milliseconds.
+// Rows written before m425b E3 may hold SECONDS in updated_at (GORM's default
+// auto-stamp); any value below 1e11 (year 5138 in seconds, 1973 in ms) is
+// seconds. 0 and negatives pass through. No DB rewrite: readers call this.
+func PositionEpochMs(v int64) int64 {
+	if v > 0 && v < 100_000_000_000 {
+		return v * 1000
+	}
+	return v
+}
+
+// UpdatedAtMs is UpdatedAt in milliseconds whatever unit the row was written in.
+func (p *TraderPosition) UpdatedAtMs() int64 { return PositionEpochMs(p.UpdatedAt) }

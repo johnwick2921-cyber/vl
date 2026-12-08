@@ -92,6 +92,53 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
 
         /// <summary>
+        /// ResolveNamed returns the Instrument for an EXPLICIT contract name
+        /// ("MNQ 12-26"), or null. CONTRACT ROLL (2026-12-07-a): an entry frame names
+        /// the contract the bot's bars are on; the order is built on THAT name, and
+        /// only after VLContractRoll.EntryRefusal proved it is NT8's front month.
+        /// </summary>
+        public static Instrument ResolveNamed(string contractName, Action<string> logWarn)
+        {
+            if (string.IsNullOrEmpty(contractName)) return null;
+            try { return Instrument.GetInstrument(contractName.Trim()); }
+            catch (Exception ex)
+            {
+                if (logWarn != null) logWarn("VLInstrumentLookup: GetInstrument(\"" + contractName + "\") threw: " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// NextRoll reads NT8's OWN rollover table (MasterInstrument.RolloverCollection)
+        /// for the contract that follows <paramref name="instrument"/> and the date NT8
+        /// makes it the front month. false when the table names no later month or
+        /// cannot be read — the caller then omits the fields (never a guessed date).
+        /// rollAtMs is the NT8 PC's local midnight of that date, in UTC epoch ms.
+        /// </summary>
+        public static bool NextRoll(Instrument instrument, out string nextContract, out long rollAtMs, out string rollDate)
+        {
+            nextContract = "";
+            rollAtMs = 0;
+            rollDate = "";
+            if (instrument == null || instrument.MasterInstrument == null) return false;
+            var rows = new System.Collections.Generic.List<VLRolloverRow>();
+            var mi = instrument.MasterInstrument;
+            var coll = mi.RolloverCollection;
+            if (coll == null) return false;
+            foreach (var r in coll)
+            {
+                if (r == null) continue;
+                rows.Add(new VLRolloverRow(r.ContractMonth, r.Date));
+            }
+            VLRolloverRow next;
+            if (!VLContractRoll.NextRollover(rows, instrument.Expiry, out next)) return false;
+            nextContract = VLContractRoll.ContractNameFor(mi.Name, next.ContractMonth);
+            rollAtMs = VLContractRoll.RollDateEpochMs(next.Date, TimeZoneInfo.Local);
+            rollDate = next.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        /// <summary>
         /// ContractName is the qualified name of the contract NT8 resolved —
         /// "<root> <MM-yy>" from the instrument's expiry — so a rolling lookup
         /// still names the real contract on the wire.

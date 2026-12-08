@@ -36,6 +36,35 @@ type mentorLeg struct {
 	// BE/trail move. Only the runner partial (wire 2) sets it in a 3-pair plan;
 	// leg 1 uses Pos.Scaled, the runner (Final) uses the whole-position close.
 	Exited bool
+	// ReceiptClosed (P1-B, audit 2026-12-07): the broker's own exit receipt
+	// for THIS leg (its -sl/-tp order, keyed by the plan's signal id and wire
+	// leg) landed — the leg is gone at NT8. When every leg of a plan carries
+	// it, the plan is FINISHED and leaves the exit drive at once
+	// (mentorFinishPlanOnReceipt), instead of lingering until two flat reads
+	// of its SIDE — the window in which a new same-side position was adopted.
+	ReceiptClosed bool
+	// ReceiptQtySL / ReceiptQtyTP (AUDIT-FIX R3 F7): the largest CUMULATIVE
+	// filled quantity a receipt reported for this leg's own stop / TP order
+	// (the AddOn sends NT8's OrderEventArgs.Filled, cumulative per order). The
+	// leg is ReceiptClosed only when SL + TP cover its Qty — a 1-of-3 partial
+	// TP fill used to finish the plan with 2 contracts still open at NT8.
+	ReceiptQtySL int
+	ReceiptQtyTP int
+	// ReceiptLegFilled (AUDIT-FIX R4 G5): the largest leg_filled_qty a receipt
+	// reported — the leg's cumulative exit fills across ALL its own orders at
+	// NT8 (a part-filled TP whose remainder the stop's fill cancelled never sends
+	// a receipt, so SL + TP receipts alone can leave a fully exited leg open).
+	ReceiptLegFilled int
+	// TPExitSentAt / TPExitLimit (P1-B review P2-2, 2026-12-08): the bot SENT a
+	// through-the-market re-price of this leg's own TP (modify_bracket is
+	// fire-and-forget; the AddOn refuses it with no placedBrackets after a
+	// restart). The leg is PENDING, not Exited: the drive skips it until its
+	// receipt lands, or a fresh book shows the TP NOT re-priced — then
+	// TPExitRefused is set, the pending clears and the leg is driven again
+	// (no second re-price; its broker stop stays the protection).
+	TPExitSentAt  time.Time
+	TPExitLimit   float64
+	TPExitRefused bool
 }
 
 type mentorLivePos struct {
@@ -43,7 +72,7 @@ type mentorLivePos struct {
 	Legs          [3]mentorLeg   // single bracket: [0] = the whole position; 2-pair split: [0] = leg 1, [1] = the runner; 3-pair (release #31): [0] = leg 1, [1] = the runner partial, [2] = the runner
 	FillBarOpen   int64          // the fill candle's OpenTime
 	FillBarClose  float64        // the fill candle's close (ISB leg-1 TP)
-	BarsSinceFill int            // closed 1m candles since the fill
+	BarsSinceFill int            // closed 1m candles since the fill (the fill candle is bar 1)
 	FlatReads     int            // consecutive closed candles the account read flat on this side
 	RunnerTarget  float64        // #360 item 5: the level beyond the old high (resonance runner target); 0 = none
 	SpentDay      bool           // §7 spent day → mode D (runner ≤ 2)
@@ -71,6 +100,32 @@ type mentorLivePos struct {
 	// limit does not re-render CONFIRMED (and re-count it) every candle. A new
 	// modify (a new want) resets it to 0.
 	TPModConfirmedWant float64
+	// ConfTPTries (C52 W1 A2) counts the sends of the confluence leg-1 TP move
+	// (mentorLeg1TPToC) so a broker that keeps refusing it is tried a bounded
+	// number of times, not once a candle forever. Guarded by mentorExitMu.
+	ConfTPTries int
+	// FramesAfterFill / frameFillSeen (c52 W2 B18): the closed ENTRY-FRAME
+	// candles (TrailTFMin 2 or 5) that closed AFTER the candle the fill landed
+	// in — the resonance window counts in the frame the entry was read on
+	// ("nếu mình trade khung nào thì mình gồng theo khung đó" [X8 @18:02–18:14];
+	// "trong vòng 3 cây nến sau đó. Đếm 1, 2, 3" [D2.4 p1 @01:44–01:56]). The
+	// first closed frame candle seen IS the fill's candle (not counted). A 1m
+	// entry counts BarsSinceFill-1 instead (candlesAfterFill). Written by the
+	// exit drive goroutine only.
+	FramesAfterFill int
+	frameFillSeen   bool
+	// ResonanceSpent (release #53, m437b) — the position was REBUILT from the
+	// broker book after a restart, so its fill age is unknown: BarsSinceFill /
+	// FramesAfterFill restart at 0 and would re-open the 3-candle resonance
+	// window on the 2nd–4th candle after the boot, flipping a mature PHL/PLH
+	// runner to mode A (and uncapping its TP). Same shape as ISBPartialDone:
+	// a rebuild never re-runs a fill-relative window. candlesAfterFill reports
+	// "past the window" while set.
+	ResonanceSpent bool
+	// UncapTries (c52 W2 A3) counts the sends of the mode-A runner "no cap"
+	// take-profit move (mentorResonanceRunnerUncap): bounded, never once a
+	// candle forever. Drive goroutine only.
+	UncapTries int
 	// BEWaitLogged — the "close not past break-even, BE waits" line fired once.
 	BEWaitLogged bool
 	// ModeSource / ModeWhy (P2-2 rel22) say WHERE Pos.Mode came from — the
@@ -81,17 +136,84 @@ type mentorLivePos struct {
 	ModeWhy    string
 	// TrailTFMin is the frame the ENTRY was read on, and so the frame the
 	// runner trails on: "nếu như mình trade khung nào thì mình gồng theo khung
-	// đó, theo cây nến của khung đó" [X8 @18:02–18:14]. 2 = the X5-10 exec-2m
-	// schedule read the setup — the ISB pair or PHL/PLH — on closed 2m candles
-	// (carried from the intent's ExecTFMin via mentorExecFrames); 0 = the 1m
-	// (every other setup, and every named setup when exec_2m_after_30m is
-	// explicitly OFF).
+	// đó, theo cây nến của khung đó" [X8 @18:02–18:14]. 1 = a 1m entry, 2 = a
+	// 2m entry, 5 = a 5m entry (carried from the intent's ExecTFMin via
+	// mentorExecFrames; m417 stamps the frame at every kernel authoring site and
+	// on the box's drawn frame). 0 = unknown (an ORB entry, an old
+	// position, a restart rebuild) → the X8 trap-dodge keeps the 2m. Every
+	// `TrailTFMin > 1` trail check treats 1 exactly like 0 (both trail the 1m).
 	TrailTFMin int
+	// X8Exited (m262 one-shot latch): the X8 trap-dodge market close was
+	// SENT for this position — never send a second close while the fill is in
+	// flight (never rely on NT8 idempotence). Set before the send; reset on a
+	// failed send so the next candle may retry. Guarded by mentorExitMu.
+	X8Exited bool
+	// X8LimitAt / X8MarketFallback (B1, m329): X8 exits with a marketable
+	// limit (so it does not Flatten away other resting arms); X8LimitAt is when
+	// it was sent, X8MarketFallback latches the single market follow-up if the
+	// position is still open after the grace window. Guarded by mentorExitMu.
+	X8LimitAt        time.Time
+	X8MarketFallback bool
 	// trailBar / trailBarOK: the closed TrailTFMin candle THIS drive pass
 	// trails on, set by mentorExitDrive for a 2m position (ok=false while the
 	// 2m candle is still forming — the trail waits for it to close).
 	trailBar   market.Kline
 	trailBarOK bool
+	// RegisteredAt (P1-B) is when the plan entered the exit drive (the mentor
+	// clock). The own-orders gate never judges a plan "orphaned" on a book
+	// received before RegisteredAt + mentorOwnOrdersGrace — the bracket of a
+	// just-filled entry may not be in the book yet.
+	RegisteredAt time.Time
+	// OrphanReads / OrphanLogged (P1-B): consecutive closed candles on which a
+	// FRESH broker book held none of the plan's own orders (-sl/-sl2/-sl3/
+	// -tp/-tp2/-tp3 of its signal). The plan acts on nothing while orphaned
+	// and is dropped on the second read. Drive goroutine only.
+	OrphanReads  int
+	OrphanLogged bool
+	// Finished (P1-B) — every leg's own exit receipt landed
+	// (mentorFinishPlanOnReceipt): the plan's trade is OVER at NT8. The exit
+	// drive takes NO action for it from that instant, and drops it on the first
+	// fresh book without its orders (or the flat reads). It stays readable
+	// until then for the protection reconciler's driver-stop lookup (REL17-F4,
+	// the look-twice rules), which must still see the stop of a residual the
+	// receipts did not cover. Guarded by mentorExitMu.
+	Finished bool
+}
+
+// noteEntryFrameCandle counts one closed entry-frame candle for a 2m/5m entry
+// (c52 W2 B18). Called once per drive pass AFTER trailBar was set: trailBarOK is
+// true only on the 1m bar that closes a frame candle. The first one is the
+// candle the fill landed in (not counted); every later one is "a candle after
+// the fill". A 1m entry (TrailTFMin 0 or 1) is counted from BarsSinceFill.
+func (p *mentorLivePos) noteEntryFrameCandle() {
+	if p == nil || p.TrailTFMin <= 1 || !p.trailBarOK {
+		return
+	}
+	if !p.frameFillSeen {
+		p.frameFillSeen = true
+		return
+	}
+	p.FramesAfterFill++
+}
+
+// candlesAfterFill is the resonance window's clock (c52 W2 B18): how many
+// candles of the ENTRY frame closed AFTER the candle the fill landed in —
+// "đếm 1, 2, 3" after the fill [D2.4 p1 @01:44–01:56, @04:44–04:53]. 1m entry:
+// BarsSinceFill counts the fill candle as bar 1, so it is BarsSinceFill-1.
+func (p *mentorLivePos) candlesAfterFill() int {
+	if p == nil {
+		return 0
+	}
+	if p.ResonanceSpent {
+		return mentorResonanceMaxCandles + 1 // m437b: rebuilt — the window is long spent
+	}
+	if p.TrailTFMin > 1 {
+		return p.FramesAfterFill
+	}
+	if p.BarsSinceFill > 1 {
+		return p.BarsSinceFill - 1
+	}
+	return 0
 }
 
 // mentorRunnerLeg returns the RUNNER leg (Final=true) of a live position, or
@@ -121,7 +243,10 @@ func (at *AutoTrader) mentorExitedLegs(p *mentorLivePos) [3]bool {
 	at.mentorExitMu.Lock()
 	defer at.mentorExitMu.Unlock()
 	for i := range p.Legs {
-		ex[i] = p.Legs[i].Exited
+		// P1-B: a leg whose own exit receipt landed is gone at NT8 too.
+		// P1-B review P2-2: a SENT TP re-price is pending — not re-driven until
+		// its receipt, or until a fresh book proves it was refused.
+		ex[i] = p.Legs[i].Exited || p.Legs[i].ReceiptClosed || !p.Legs[i].TPExitSentAt.IsZero()
 	}
 	return ex
 }
@@ -186,7 +311,7 @@ func mentorResonanceOpenLegs(p *mentorLivePos, exited [3]bool) []*mentorLeg {
 //     between authoring and fill;
 //  3. the setup's own rule: SWING4H holds by the 4h → "swing";
 //  4. the COURSE default, B "normal" — trail every closed candle
-//     [00-METHOD §6 "Mode B — normal", D2.4 p1 @ 07:01]. No strategy-level
+//     [00-METHOD section 6 "Mode B — normal", D2.4 p1 @ 07:01]. No strategy-level
 //     exit-mode default exists to read first (no such knob).
 //
 // class is the counter suffix (exit_mode_<class>); why is the log text.
@@ -301,7 +426,7 @@ func (at *AutoTrader) mentorBuildLivePos(r store.ArmedOrderDB, u ntwire.OrderUpd
 	}
 	// X8 @18:02–18:14: the runner trails on the frame the entry was read on —
 	// carried from the intent's ExecTFMin, keyed trader+scenario like the
-	// runner target. Absent → the 1m (TrailTFMin 0).
+	// runner target. Absent → unknown (TrailTFMin 0 → the X8 reads the 2m).
 	if v, ok := mentorExecFrames.Load(mentorRunnerTargetKey(at.id, r.Scenario)); ok {
 		lp.TrailTFMin, _ = v.(int)
 	}
@@ -370,6 +495,9 @@ func (at *AutoTrader) mentorRegisterLivePos(key string, p *mentorLivePos) {
 	if at.mentorLivePos == nil {
 		at.mentorLivePos = map[string]*mentorLivePos{}
 	}
+	if p.RegisteredAt.IsZero() {
+		p.RegisteredAt = mentorClockNow()
+	}
 	at.mentorLivePos[key] = p
 }
 
@@ -390,6 +518,9 @@ func (at *AutoTrader) mentorRegisterLivePosIfAbsent(key string, p *mentorLivePos
 	}
 	if _, exists := at.mentorLivePos[key]; exists {
 		return false
+	}
+	if p.RegisteredAt.IsZero() {
+		p.RegisteredAt = mentorClockNow()
 	}
 	at.mentorLivePos[key] = p
 	return true
@@ -569,6 +700,42 @@ func (at *AutoTrader) mentorMarkLeg1Scaled(p ntwire.PositionClosePayload) {
 	if at == nil || p.SignalID == "" {
 		return
 	}
+	// #47: a broker exit that FLATTENS the signal closes its Limits.openTrade —
+	// the ORIGINAL stop ("sl") is the only exit that counts as a loss; a
+	// break-even, trailed stop, partial, manual, news or EOD flat drops it.
+	switch {
+	case p.ExitReason == "sl":
+		// #47 P1: the AddOn derives exit_reason from the ORDER NAME suffix, and
+		// a MOVED stop (break-even or trail) keeps "-sl" — so the fill PRICE,
+		// not the reason, decides. m308 P2(a): a loss is simply "the fill is on
+		// the losing side of ENTRY by more than one tick" — a tightened 1:1 stop
+		// still on the loss side IS a loss, BE and profitable trails are not.
+		// Q3 ruling (CTO): the mentor counts a TRADE, not a leg — a leg-1 stop
+		// with the runner still live is UNDECIDED and the defer is INTENDED:
+		// neither drop nor book, the runner's own receipt decides the one trade.
+		if p.Leg == 1 && at.mentorRunnerStillOpen(p.SignalID) {
+			break
+		}
+		entryPx := at.mentorLedgerEntry(p.SignalID)
+		tick := market.FuturesTickSize(p.Symbol)
+		at.mentorEnqueueExit(p.SignalID, mentorStopFillIsLoss(p.PositionSide, p.ExitPrice, entryPx, tick))
+	case p.ExitReason == "manual":
+		at.mentorEnqueueExit(p.SignalID, false)
+	case p.ExitReason == "tp" && p.Leg == 2:
+		at.mentorEnqueueExit(p.SignalID, false) // the runner scaled — the position is flat
+	case p.ExitReason == "tp" && (p.Leg == 0 || p.Leg == 3) && at.mentorLegTPExitPending(p.SignalID, p.Leg):
+		// P1-B review P2-1: the bot's own through-the-market exit re-priced this
+		// leg's TP; its fill is the plan's BE exit, not the target — drop the
+		// Limits trade (a later candle through the ORIGINAL stop must not book a
+		// phantom stop-out). A real target fill (no pending) is untouched.
+		at.mentorEnqueueExit(p.SignalID, false)
+		at.mentorCount("bot_tp_exit_realexit_enqueued")
+	}
+	// P1-B (audit 2026-12-07): the receipt is the plan's OWN exit evidence —
+	// finish the plan on its final leg's receipt. Deferred so the booking
+	// above (mentorRunnerStillOpen reads the live plan) and the Scaled latch
+	// below both see the plan as it was when the receipt arrived.
+	defer at.mentorFinishPlanOnReceipt(p)
 	if p.Leg == 1 && p.ExitReason == "tp" {
 		if at.mentorLatchLeg1Scaled(p.SignalID, mentorCloseReceiptMs(p)) {
 			at.mentorCount("leg1_at_target")
@@ -582,6 +749,78 @@ func (at *AutoTrader) mentorMarkLeg1Scaled(p ntwire.PositionClosePayload) {
 			at.logInfof("🧑‍🏫 mentor leg 2 (runner partial) closed on the broker TP receipt: %s (%s)", p.SignalID, p.PositionSide)
 		}
 	}
+}
+
+// mentorStopFillIsLoss (#47 P1, m308 P2(a)) decides whether a broker "sl" exit
+// is a real stop-out loss. The AddOn derives exit_reason from the ORDER NAME
+// suffix (VLTraderTCPClient.cs): a stop MOVED to break-even, trailed, or
+// tightened to 1:1 keeps "-sl", so the fill PRICE — not the reason — decides.
+// The rule is simply: a loss = the fill is on the losing side of ENTRY by more
+// than one tick (long: fill < entry − tick; short: fill > entry + tick). A
+// break-even fill (≈ entry) or a trailed stop in profit is NOT a loss; a slipped
+// or tightened stop still on the loss side IS. A missing fill/entry price fails
+// CLOSED to loss=true (the pre-#47 reading of a named stop exit).
+func mentorStopFillIsLoss(side string, fillPx, entryPx, tick float64) bool {
+	if fillPx <= 0 || entryPx <= 0 {
+		return true
+	}
+	if tick <= 0 {
+		tick = 0.25
+	}
+	switch strings.ToLower(strings.TrimSpace(side)) {
+	case "long":
+		return fillPx < entryPx-tick
+	case "short":
+		return fillPx > entryPx+tick
+	default:
+		return true // unknown side — fail closed
+	}
+}
+
+// mentorLedgerEntry reads a signal's FILL entry from the armed-orders ledger
+// (FillPrice, falling back to the authored EntryPx). The live position's entry
+// is the same value but may be gone by the time a whole-position close receipt
+// arrives; the ledger survives. Returns 0 when unreadable — the caller fails
+// closed to loss=true.
+func (at *AutoTrader) mentorLedgerEntry(signalID string) float64 {
+	if at == nil || at.store == nil || signalID == "" {
+		return 0
+	}
+	ledger := at.store.ArmedOrders()
+	if ledger == nil {
+		return 0
+	}
+	var r store.ArmedOrderDB
+	if err := ledger.DB().Where("signal_id = ?", signalID).First(&r).Error; err != nil {
+		return 0
+	}
+	if r.FillPrice > 0 {
+		return r.FillPrice
+	}
+	return r.EntryPx
+}
+
+// mentorRunnerStillOpen reports whether a leg-1 stop exit leaves a runner
+// (wire leg 2/3) still live — the trade is undecided and the runner's own
+// receipt decides loss vs drop (#47 P3). A live position that is missing (a
+// restart without the split record) reads false: the receipt is judged on its
+// own fill price.
+func (at *AutoTrader) mentorRunnerStillOpen(signalID string) bool {
+	if at == nil || signalID == "" {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	lp, ok := at.mentorLivePos[signalID]
+	if !ok || lp == nil {
+		return false
+	}
+	for i := 1; i < len(lp.Legs); i++ {
+		if lp.Legs[i].SignalID != "" && lp.Legs[i].Qty > 0 && !lp.Legs[i].Exited {
+			return true
+		}
+	}
+	return false
 }
 
 // mentorMarkLeg2Exited marks a live position's wire-2 leg (the runner partial)
@@ -602,6 +841,117 @@ func (at *AutoTrader) mentorMarkLeg2Exited(key string) bool {
 	}
 	lp.Legs[1].Exited = true
 	return true
+}
+
+// mentorFinishPlanOnReceipt (P1-B, audit 2026-12-07) marks the leg a broker
+// exit receipt names as ReceiptClosed and, once EVERY leg of the plan carries
+// it, FINISHES the plan — keyed by the plan's OWN signal id, never by side: the
+// exit drive acts on it no more (no I7 latch, no move, no exit) and drops it on
+// the next fresh book without its orders. Before this, a plan left the drive only after two flat reads
+// of its side, so a stop-out followed by a same-side entry inside a minute
+// (12-06 19:45:03 BOX short 3 stopped out → 19:46:20 PLH short 1 filled) kept
+// the dead plan alive: it latched the new lot as its runner (I7, 19:47) and
+// closed it at market (19:52, −$34 on rows 1900/1901).
+//
+// Only "sl"/"tp" receipts name a plan leg: the AddOn derives them from the
+// plan's own -sl/-tp(2/3) order names. A "manual"/"limit" receipt (a Flatten's
+// "Close" order, an "-lx" limit exit) carries no plan leg and is left to the
+// own-orders gate and the flat reads. A wire-0 (single bracket) plan finishes
+// on a leg-0 receipt; a receipt for a leg the plan does not hold is ignored.
+func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
+	if at == nil || strings.TrimSpace(p.SignalID) == "" {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ExitReason)) {
+	case "sl", "tp":
+	default:
+		return
+	}
+	at.mentorExitMu.Lock()
+	lp, ok := at.mentorLivePos[p.SignalID]
+	if !ok || lp == nil {
+		at.mentorExitMu.Unlock()
+		return
+	}
+	matched, partial := false, false
+	for i := range lp.Legs {
+		leg := &lp.Legs[i]
+		if leg.SignalID != p.SignalID || leg.Qty <= 0 || leg.Wire != p.Leg {
+			continue
+		}
+		matched = true
+		// AUDIT-FIX R3 F7: only a receipt whose cumulative quantity covers the
+		// leg closes it. NT8 reports the order's CUMULATIVE filled count, so the
+		// largest seen per order is the leg's exit so far; a stop and a TP of the
+		// same leg (OCO reduces the sibling on a part fill) add up. A receipt
+		// with no quantity proves nothing and closes nothing.
+		if p.Quantity > 0 {
+			if strings.EqualFold(strings.TrimSpace(p.ExitReason), "tp") {
+				if p.Quantity > leg.ReceiptQtyTP {
+					leg.ReceiptQtyTP = p.Quantity
+				}
+			} else if p.Quantity > leg.ReceiptQtySL {
+				leg.ReceiptQtySL = p.Quantity
+			}
+		}
+		// AUDIT-FIX R4 G5: the AddOn's leg-wide cumulative fill (every one of the
+		// leg's own orders, partials and OCO-cancelled remainders included) covers
+		// what the per-order receipts cannot see. Absent (older AddOn): R3 F7.
+		if p.LegFilledQty > leg.ReceiptLegFilled {
+			leg.ReceiptLegFilled = p.LegFilledQty
+		}
+		if leg.ReceiptQtyTP+leg.ReceiptQtySL >= leg.Qty || leg.ReceiptLegFilled >= leg.Qty {
+			leg.ReceiptClosed = true
+		} else {
+			partial = true
+		}
+	}
+	finished := matched
+	if matched {
+		for i := range lp.Legs {
+			leg := &lp.Legs[i]
+			if leg.SignalID != "" && leg.Qty > 0 && !leg.ReceiptClosed {
+				finished = false
+			}
+		}
+	}
+	already := lp.Finished
+	if finished {
+		lp.Finished = true
+	}
+	side := lp.Pos.Side
+	at.mentorExitMu.Unlock()
+	if !matched {
+		at.mentorCount("exit_receipt_leg_not_in_plan")
+		return
+	}
+	if partial {
+		at.mentorCount("exit_receipt_leg_partial")
+		at.logInfof("🧑‍🏫 mentor exit receipt %s leg %d %s: %d contract(s) filled (leg exits at NT8 so far: %s) — the leg is NOT closed until its exits cover it (audit-fix R3 F7 / R4 G5)",
+			p.SignalID, p.Leg, p.ExitReason, p.Quantity, legFilledText(p.LegFilledQty))
+		return
+	}
+	if !finished {
+		at.mentorCount("exit_receipt_leg_closed")
+		return
+	}
+	if already {
+		return // a replayed final receipt: finished once
+	}
+	at.mentorCount("exit_drive_final_receipt_finished")
+	at.logInfof("🧑‍🏫 mentor exit plan %s (%s) FINISHED on its own final exit receipt (leg %d %s @ %.2f) — the exit drive takes no further action for it; a later position on the same side is never driven by it [P1-B]",
+		p.SignalID, side, p.Leg, p.ExitReason, p.ExitPrice)
+}
+
+// mentorPlanFinished reads the Finished flag under mentorExitMu (the receipt
+// writes it from the close-sync goroutine).
+func (at *AutoTrader) mentorPlanFinished(p *mentorLivePos) bool {
+	if at == nil || p == nil {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	return p.Finished
 }
 
 // mentorRegisterPartialFillIfAbsent (B1 + I4) registers a partially filled
@@ -659,8 +1009,8 @@ var mentorRunnerTargets sync.Map
 // mentorExecFrames carries an intent's ExecTFMin (the frame its entry was READ
 // on — 2 under the X5-10 exec-2m schedule) from the authoring
 // (mentorArmIntent, keyed trader+scenario) to the fill-time live position, the
-// same way as mentorRunnerTargets: no schema change. Only a 2m entry is stored;
-// a 1m entry leaves no key (absent = the 1m).
+// same way as mentorRunnerTargets: no schema change. m409: a 1m entry stores 1,
+// a 2m/5m entry its frame; absent = unknown (the X8 trap-dodge keeps the 2m).
 var mentorExecFrames sync.Map
 
 // ── REL17-F2 RESTART REBUILD ────────────────────────────────────────────────
@@ -828,14 +1178,14 @@ func isMentorExec2mSetup(cond string) bool {
 }
 
 // mentorExec2mKnobOn reads the X5-10 exec_2m_after_30m knob as stored (nil →
-// ON, the release #31 DefaultConfig value) without the tuning resolver's side
+// OFF, the m472 A1 DefaultConfig value; was ON from release #31) without the tuning resolver's side
 // effects. It must agree with the kernel DefaultConfig (ONE canonicalizer per
 // identifier): a restart rebuild on a strategy with no mentor_tuning (the live
-// MNQ trader) reads the knob ON, matching the frame the entry was actually read
+// MNQ trader) reads the knob OFF, matching the frame the entry was actually read
 // on.
 func mentorExec2mKnobOn(rc *store.RiskControlConfig) bool {
 	if rc == nil || rc.MentorTuning == nil || rc.MentorTuning.Exec2mAfter30m == nil {
-		return true // nil → ON (release #31 default)
+		return false // nil → OFF (m472 A1 default: the 1m all day [Oct D4.2 @ 22:56-23:46])
 	}
 	return *rc.MentorTuning.Exec2mAfter30m
 }
@@ -1127,7 +1477,7 @@ func (at *AutoTrader) mentorBuildLivePosFromBook(r store.ArmedOrderDB, pos *stor
 	}
 	// Release #22: the fill candle is unknown after a restart — never resolve
 	// the ISB candle-3 partial off a later candle (it is now a REAL modify).
-	lp := &mentorLivePos{Pos: pos2, ISBPartialDone: true}
+	lp := &mentorLivePos{Pos: pos2, ISBPartialDone: true, ResonanceSpent: true}
 	if splitLive {
 		lp.Legs[0] = mentorLeg{SignalID: r.SignalID, Qty: leg1Qty, TP: leg1TP, Stop: leg1Stop, Final: false, Wire: 1}
 		if leg3Live {
@@ -1151,4 +1501,33 @@ func mentorSetIfZero(dst *float64, v float64) {
 	if *dst <= 0 && v > 0 {
 		*dst = v
 	}
+}
+
+// mentorLegTPExitPending reports whether the plan's leg on wire `wire` has a
+// bot-sent TP re-price pending (P1-B review P2-1), under mentorExitMu.
+func (at *AutoTrader) mentorLegTPExitPending(signalID string, wire int) bool {
+	if at == nil || signalID == "" {
+		return false
+	}
+	at.mentorExitMu.Lock()
+	defer at.mentorExitMu.Unlock()
+	lp, ok := at.mentorLivePos[signalID]
+	if !ok || lp == nil {
+		return false
+	}
+	for i := range lp.Legs {
+		if lp.Legs[i].SignalID != "" && lp.Legs[i].Wire == wire && !lp.Legs[i].TPExitSentAt.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// legFilledText renders a receipt's leg_filled_qty for the log: n/a when the
+// AddOn did not send it (an older AddOn, or its order read failed).
+func legFilledText(n int) string {
+	if n <= 0 {
+		return "n/a (older AddOn)"
+	}
+	return fmt.Sprintf("%d", n)
 }

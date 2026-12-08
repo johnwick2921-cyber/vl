@@ -30,6 +30,12 @@ func TestRealBuildProof(t *testing.T) {
 
 	srcDir := filepath.Join("..", "..", "ninjascript")
 	workDir := filepath.Join("/mnt/c/Users", winUser, "AppData", "Local", "Temp", "vl-addon-build", "proof")
+	// ADDONBUILD_REAL_PROOF_WORKDIR (contract roll 2026-12-07): a lane proving its
+	// own source builds into its OWN mktemp dir (a WSL path under the Windows
+	// %TEMP%), never the shared proof dir another lane may be using.
+	if d := os.Getenv("ADDONBUILD_REAL_PROOF_WORKDIR"); d != "" {
+		workDir = d
+	}
 
 	cfg := Config{
 		DocsDir:   docsDir,

@@ -11,6 +11,7 @@ import (
 	"vl/discipline"
 	"vl/logger"
 	"vl/market"
+	ntwire "vl/provider/ninjatrader"
 	"vl/safe"
 	"vl/store"
 	"vl/telemetry"
@@ -26,6 +27,9 @@ import (
 //	(b) ENTRY TRUTH  — for a row NT8 still holds, replaces a stale entry_price
 //	    with the NT8 position average (Position.AveragePrice). close-sync's
 //	    realized-PnL formula is unchanged; it simply consumes a correct entry.
+//	    ONLY before any contract has exited and while NT8 holds exactly the
+//	    row's count (entryAnchorable, P2-D 2026-12-07): after a partial exit
+//	    NT8's average is the FIFO average of the contracts left, not the entry.
 //	ORPHAN CLEAR     — for an OPEN row NT8 reports FLAT, marks it closed so the
 //	    phantom clears and GetPositions / the risk gate agree with NT8.
 //
@@ -66,6 +70,74 @@ const (
 	// AddOn drop) — it must never linger as a would-be position.
 	entryConfirmGraceMs = 45_000
 )
+
+// ReconcileSettleMs is the reconcile's own settle window, exported so the
+// data-truth broker-agreement check (trader/broker_agreement.go) uses the SAME
+// number instead of a copy: a fill frame can be momentarily in flight, so a
+// divergence must persist this long (3 reconcile passes) before it is real. It
+// is also exactly 2 x the AddOn's order-snapshot period (30 s), the bound after
+// which a broker book is called stale (trader.OrderSnapshotInterval).
+const ReconcileSettleMs = reconcileDivergenceGraceMs
+
+// OrphanGraceMs / UntrackedGraceMs-style exports for the same reason: a row
+// younger than this has not had its positions frame yet.
+const OrphanGraceMs = orphanGraceMs
+
+// HeldBook turns a broker positions snapshot into the reconcile's two maps,
+// keyed "SYMBOL|SIDE" (canonical symbol, upper-case side): average price and
+// quantity. It is the ONE definition of "what NT8 holds" - reconcilePositions
+// and the data-truth broker-agreement check both call it.
+func HeldBook(snap []ntwire.OpenPosition) (avg, qty map[string]float64) {
+	avg = make(map[string]float64, len(snap))
+	qty = make(map[string]float64, len(snap))
+	for _, p := range snap {
+		if p.Quantity == 0 {
+			continue
+		}
+		side := "LONG"
+		if strings.EqualFold(p.Side, "short") {
+			side = "SHORT"
+		}
+		key := market.Normalize(p.Symbol) + "|" + side
+		avg[key] = p.AvgPrice
+		qty[key] = float64(p.Quantity)
+	}
+	return avg, qty
+}
+
+// SetReconcileObserver installs fn to run after every reconcile pass (including
+// a pass that returned early because NT8 reported no positions). One observer;
+// nil removes it. fn must not block: it runs on the reconcile goroutine.
+func (t *TCPTrader) SetReconcileObserver(fn func()) {
+	if fn == nil {
+		t.reconcileObs.Store(nil)
+		return
+	}
+	t.reconcileObs.Store(&fn)
+}
+
+// ReconcilePassForTest runs one reconcile pass synchronously (TEST SEAM: the
+// production loop is a 20 s ticker). It is the same reconcilePositions.
+func (t *TCPTrader) ReconcilePassForTest(traderID, exchangeID, exchangeType string, st *store.Store) {
+	t.reconcilePositions(traderID, exchangeID, exchangeType, st)
+}
+
+func (t *TCPTrader) notifyReconcilePass() {
+	p := t.reconcileObs.Load()
+	if p == nil || *p == nil {
+		return
+	}
+	// The observer is data-truth SAMPLING, not protection. It runs on the
+	// safe.GoNet reconcile goroutine, whose recover freezes the trader and ends
+	// the loop: a bug in a check must never cost the protective reconcile
+	// (m447 review defect 3).
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Errorf("🚨 reconcile observer PANICKED (data-truth sampling; the reconcile loop continues): %v", r)
+		}
+	}()
+	(*p)()
+}
 
 // StartPositionReconcile launches the periodic reconcile goroutine (idempotent
 // via reconcileOnce). Wired next to StartCloseSync for the ninjatrader exchange.
@@ -116,8 +188,61 @@ func (t *TCPTrader) StartPositionReconcile(traderID, exchangeID, exchangeType st
 	})
 }
 
+// entryAnchorable reports whether NT8's position average may replace this OPEN
+// row's entry price (P2-D, live audit 2026-12-07). Both conditions ask whether
+// NT8's average is an average over exactly this row's entry:
+//
+//   - no contract of the row has exited yet (entry_quantity == quantity on an
+//     OPEN row; a legacy row with entry_quantity 0 has recorded no exit). Once
+//     one has, NT8 reports the FIFO average of what is still held, while the
+//     legs already booked used the whole entry's average — from then on the
+//     row's entry is the fill receipt and never moves again;
+//   - NT8 holds exactly the row's contracts. A different count means a frame
+//     is in flight (an exit NT8 has filled whose receipt has not landed, or an
+//     entry fill not yet grown onto the row) or a foreign position netted in;
+//     either way the average is not this row's.
+//
+// Review P2 (2026-12-08): entry_quantity != quantity alone is NOT the exit
+// signal — growMaterializedEntry (the rest of an entry filling after a partial
+// exit, live rows 1773/1774) resets entry_quantity to the residual through
+// SetPositionQuantityAndPrice. The exit evidence that write never resets is
+// used as well: an exit price or a realized P&L on the row, or an applied
+// exit receipt attributed to it (appliedExits, read by the caller).
+func entryAnchorable(row *store.TraderPosition, nt8Qty float64, appliedExits int64) (bool, string) {
+	if row.EntryQuantity > 0 && row.EntryQuantity != row.Quantity {
+		return false, fmt.Sprintf("%.0f of %.0f contracts already exited", row.EntryQuantity-row.Quantity, row.EntryQuantity)
+	}
+	if row.ExitPrice > 0 || row.RealizedPnL != 0 || appliedExits > 0 {
+		return false, fmt.Sprintf("contracts already exited (exit price %.2f, realized %.2f, %d applied exit receipt(s)) — the entry grew after a partial exit", row.ExitPrice, row.RealizedPnL, appliedExits)
+	}
+	if nt8Qty != row.Quantity {
+		return false, fmt.Sprintf("NT8 holds %.0f, the row %.0f", nt8Qty, row.Quantity)
+	}
+	return true, ""
+}
+
+// noteEntryKept logs, once per row and reason, that reconcile KEPT the row's
+// entry although NT8's average differs — the 20 s pass would otherwise repeat
+// it for the life of the runner. Reconcile goroutine only.
+func (t *TCPTrader) noteEntryKept(row *store.TraderPosition, avg float64, why string) {
+	if t.entryKept == nil {
+		t.entryKept = make(map[int64]string)
+	}
+	if t.entryKept[row.ID] == why {
+		return
+	}
+	t.entryKept[row.ID] = why
+	logger.Infof("🔧 reconcile: %s %s row %d entry %.4f KEPT — NT8 avg %.4f is not this row's entry average (%s)",
+		row.Symbol, row.Side, row.ID, row.EntryPrice, avg, why)
+}
+
 // reconcilePositions runs one reconcile pass. See file header for semantics.
 func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string, st *store.Store) {
+	// m447: the data-truth broker-agreement check samples on THIS cadence (the
+	// reconcile loop runs every reconcileInterval whether or not anything tries
+	// to enter), so a disagreement's first-seen time is the reconcile's, not the
+	// first entry attempt's. Deferred so it also runs on the early returns.
+	defer t.notifyReconcilePass()
 	// Reconcile against THIS trader's OWN bound account, not the shared connection
 	// CurrentAccount() (display-switchable). Otherwise viewing another account would
 	// make reconcile read the WRONG account's positions and mis-clear this trader's
@@ -145,27 +270,14 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 	t.sweepUnconfirmedEntries(traderID, st, time.Now())
 
 	// NT8-held positions keyed "SYMBOL|SIDE" → average price (canonical form).
-	held := make(map[string]float64, len(snap))
-	heldQty := make(map[string]float64, len(snap))
-	for _, p := range snap {
-		if p.Quantity == 0 {
-			continue
-		}
-		side := "LONG"
-		if strings.EqualFold(p.Side, "short") {
-			side = "SHORT"
-		}
-		key := market.Normalize(p.Symbol) + "|" + side
-		held[key] = p.AvgPrice
-		heldQty[key] = float64(p.Quantity)
-	}
+	held, heldQty := HeldBook(snap)
 
 	rows, err := st.Position().GetOpenPositions(traderID)
 	if err != nil {
 		logger.Warnf("ninjatrader/tcp: reconcile list open positions failed: %v", err)
 		return
 	}
-	nowMs := time.Now().UTC().UnixMilli()
+	nowMs := t.server.ReceiptNow().UTC().UnixMilli() // same clock as the positions frame read above
 	if t.flatSince == nil {
 		t.flatSince = make(map[int64]int64)
 	}
@@ -178,8 +290,17 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 		}
 		key := row.Symbol + "|" + row.Side
 		if avg, isHeld := held[key]; isHeld {
-			// (b) Entry truth — anchor a stale entry to the NT8 average.
-			if avg > 0 && row.EntryPrice != avg {
+			// (b) Entry truth — anchor a stale entry to the NT8 average, ONLY
+			// while NT8's average is the average of THIS row's whole entry.
+			// P2-D (live audit 2026-12-07): after a partial exit NT8's
+			// Position.AveragePrice is the FIFO average of the contracts STILL
+			// HELD, not of the entry; rewriting the row with it made every
+			// later leg book against a price the first leg never used (17
+			// rows, e.g. 1923 +$233.40 vs NT8 +$233.00). See entryAnchorable.
+			anchorable, why := entryAnchorable(row, heldQty[key], st.Position().AppliedExitReceiptCount(row.ID))
+			if !anchorable && avg > 0 && row.EntryPrice != avg {
+				t.noteEntryKept(row, avg, why)
+			} else if anchorable && avg > 0 && row.EntryPrice != avg {
 				if err := st.Position().UpdateEntryPrice(row.ID, avg); err != nil {
 					logger.Warnf("ninjatrader/tcp: reconcile entry update failed (row %d): %v", row.ID, err)
 				} else {
@@ -334,6 +455,18 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 	for id := range t.flatSince {
 		if !seenFlat[id] {
 			delete(t.flatSince, id)
+		}
+	}
+	// P2-D: the kept-entry log memory follows the open rows.
+	if len(t.entryKept) > 0 {
+		open := make(map[int64]bool, len(rows))
+		for _, r := range rows {
+			open[r.ID] = true
+		}
+		for id := range t.entryKept {
+			if !open[id] {
+				delete(t.entryKept, id)
+			}
 		}
 	}
 
@@ -497,7 +630,9 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 			}
 		}
 		if manualVerdict {
-			flagAdoptedManual(st, traderID, row.ID, sym, side, qty)
+			if why := t.flagManualUnlessOwnReverse(st, traderID, row.ID, sym, side, qty, avg, firstSeen); why != "" {
+				origin = "UNATTRIBUTED entry kept BOT (" + why + ")" // look-twice C
+			}
 		}
 		logger.Warnf("🧩 reconcile: MATERIALIZED untracked NT8 position %s %s qty=%.0f @ %.2f (acct=%s) — %s now tracked; its close will record real P&L", sym, side, qty, avg, acct, origin)
 		delete(t.untrackedSince, key)
@@ -715,6 +850,12 @@ func unassignedOpenForTrader(st *store.Store, traderID, symbol, side string) (*s
 		}
 	}
 	return newest, nil
+}
+
+// UnassignedOpenForTrader is unassignedOpenForTrader for the data-truth
+// broker-agreement check: the reconcile's own second owner lookup, not a copy.
+func UnassignedOpenForTrader(st *store.Store, traderID, symbol, side string) (*store.TraderPosition, error) {
+	return unassignedOpenForTrader(st, traderID, symbol, side)
 }
 
 // flagAdoptedManual (R22 PNL-TRUTH, owner ruling R1) marks an adopted NT8

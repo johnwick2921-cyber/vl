@@ -47,7 +47,10 @@ and in the NT8 log (`Documents\NinjaTrader 8\log\log.<date>.en.txt`):
 - `resolved MNQ -> MNQ ##-## => MNQ MM-yy (rolling->MNQ MM-yy)`
 
 If the NT8 log says `(date-rule-fallback)` or the three do not agree: **no
-entries** until they do.
+entries** until they do. (AddOn 2026-12-08-b: on the fallback a reconnect or a
+bot restart keeps the bars on the contract they already name and the line reads
+`(kept-named(date-rule-fallback))` — the bars move only when NT8's own rollover
+table names the new month.)
 
 ## The procedure when NT8 rolls
 
@@ -58,10 +61,13 @@ reconnect rebuilds the BarsRequests. To make it happen deliberately:
 1. **Go flat.** An old-contract position does not migrate.
 2. **Restart NT8** (full close + reopen, data connected). The AddOn
    re-resolves; the `subscribed` ACK names the new contract.
-3. **Watch Go, no restart needed:** `🚨 P0 — CONTRACT ROLLED MNQ 09-26 →
+3. **Watch Go, then restart it flat:** `🚨 P0 — CONTRACT ROLLED MNQ 09-26 →
    MNQ 12-26` — the ring is purged and reseeded for the new contract only.
-   A Go restart is fine but not required; the store keeps both contracts
-   under their own labels and the readers filter to the current one.
+   Since the 2026-12-08 audit-fix rounds every roll the running bot sees holds
+   new entries (`post_roll`, whatever named the new contract) until the bot is
+   restarted — the mentor's seeded state was built on the old contract. The
+   store keeps both contracts under their own labels and the readers filter to
+   the current one.
 4. **Confirm** the three lines above agree with the Control Center.
 5. Repoint your manual NT8 charts (for your eyes; the bot does not need it).
 

@@ -3,7 +3,9 @@ package trader
 // P0 stop-move-wrong-side (2026-10-21, c6cdfdc3): a stop move THROUGH the
 // market (short: newStop <= price; long: newStop >= price) must CLOSE the leg
 // at market instead of sending a move_stop NT8 would refuse or that would
-// trigger immediately. Pins at the production call site mentorMoveLegStop plus
+// trigger immediately. P1-B (2026-12-07): only the leg's OWN size — the side
+// close here is allowed because the side holds exactly the leg (see the
+// harness); mentor_stale_plan_p1b_test.go pins the other cases. Pins at the production call site mentorMoveLegStop plus
 // the auto-breakeven path.
 
 import (
@@ -33,6 +35,16 @@ func newWrongSideAT(t *testing.T, price float64, fresh bool) (*AutoTrader, func(
 	oldPrice := mentorLatestPriceSeam
 	mentorLatestPriceSeam = func(_ *AutoTrader) (float64, bool) { return price, fresh }
 	t.Cleanup(func() { mentorLatestPriceSeam = oldPrice })
+
+	// P1-B (audit 2026-12-07): the close at market may only be the leg's OWN
+	// size. These pins have no book (no own TP to re-price), so the side close
+	// is allowed only because the broker's side holds exactly the leg — short 2
+	// / long 3, the qty each pin's leg carries.
+	oldQty := mentorDriveOpenQty
+	mentorDriveOpenQty = func(*AutoTrader) (map[string]float64, bool) {
+		return map[string]float64{"short": 2, "long": 3}, true
+	}
+	t.Cleanup(func() { mentorDriveOpenQty = oldQty })
 
 	var mu sync.Mutex
 	var moves []driveMove
