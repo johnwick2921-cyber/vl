@@ -21,10 +21,13 @@ import (
 //
 //  1. The expiry was read on the WALL CLOCK. The evaluator ticks the candle
 //     whose close IS the expiry the moment NT8's FINAL frame lands, and the
-//     placement pass right behind it asks "now >= expiry_ms?" — but this box's
-//     clock runs up to ~1 s BEHIND NT8's (382 backward steps on /api/health;
-//     the 01:59 tick of 12-07 was stamped 01:59:59 for a bar that closed at
-//     02:00:00). now < expiry, so the pass kept the order.
+//     placement pass right behind it asks "now >= expiry_ms?" — but the FINAL
+//     can land up to ~0.1 s before the candle's close on this PC's clock
+//     (measured: arrival − close from −81 ms to +675 ms over 408 "mentor eval
+//     latency" lines, vl_2026-12-06.log; the 01:59:59 stamp of the 12-07 tick
+//     only LOOKS 1 s early because the log truncates to whole seconds; 382
+//     backward clock steps on /api/health are context). now < expiry by tens
+//     of ms, so the pass kept the order.
 //  2. Nothing came back for it. The 5 s cadence (mentorPlacementDue) wakes
 //     only for an UNPLACED arm; a WORKING one waited for the next FINAL bar
 //     (60 s) or the 2-minute scan. Hence 19-61 s.
@@ -65,8 +68,13 @@ import (
 const mentorExpiryWallGrace = 2 * time.Second
 
 // mentorBarClockMaxLead bounds how far ahead of the wall clock a ticked bar's
-// close may be and still count as the expiry clock.
-const mentorBarClockMaxLead = time.Minute
+// close may be and still count as the expiry clock. Review P3 (2026-12-08): it
+// was a minute, which did NOT catch the one failure it exists for — a bar clock
+// ONE bar ahead (a forming bar treated as closed) leads by ~59.98 s at
+// production timing and expired every one-candle arm the tick authored. The
+// measured live lead is ≤ 81 ms (408 eval-latency lines, 12-06/07); 5 s is
+// ~60x that and still an order of magnitude under one bar.
+const mentorBarClockMaxLead = 5 * time.Second
 
 // mentorExpirySweepCadence is the event loop's expiry-sweep tick (a package var
 // so the event-loop pin can shorten it; production leaves it at 1 s).
@@ -156,7 +164,23 @@ func (at *AutoTrader) mentorExpirySweepPassAt(now time.Time) bool {
 	if nt == nil {
 		return false
 	}
-	at.armedPassMu.Lock()
+	// Review P3 (2026-12-08): NEVER wait. (1) An evaluator tick in flight (the
+	// 2-minute scan goroutine's mentorEvalOnce) may be about to KEEP this row
+	// (ExtendArm writes the ledger outside armedPassMu) — the keep gets the
+	// first word (release #22 P1-1). (2) This runs on the event-loop goroutine:
+	// blocking behind another armed pass (an EOD synchronous cancel holds
+	// armedPassMu up to ~4 s) would delay the FINAL kick and the exit drive.
+	// Either way the sweep is skipped, counted, and retried on the next 1 s tick.
+	// Lock order matches the evaluator's (mentorEvalMu, then armedPassMu).
+	if !at.mentorEvalMu.TryLock() {
+		at.mentorCount("expiry_sweep_skipped_busy")
+		return false
+	}
+	defer at.mentorEvalMu.Unlock()
+	if !at.armedPassMu.TryLock() {
+		at.mentorCount("expiry_sweep_skipped_busy")
+		return false
+	}
 	defer at.armedPassMu.Unlock()
 	defer armedPassEntered(at.id)()
 	// THE RACE, FILL FIRST: a fill already queued is applied before the ledger
