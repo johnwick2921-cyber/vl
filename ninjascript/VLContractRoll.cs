@@ -300,6 +300,19 @@ namespace NinjaTrader.NinjaScript.AddOns
         }
     }
 
+    /// <summary>One of a leg's own exit orders as the receipt's leg-fill count reads it
+    /// (audit-fix R4 G5): its name and NT8's cumulative Filled.</summary>
+    public sealed class VLLegFill
+    {
+        public string Name;
+        public int    Filled;
+        public VLLegFill(string name, int filled)
+        {
+            Name = name;
+            Filled = filled;
+        }
+    }
+
     /// <summary>
     /// VLBracketRecovery (audit-fix R3 F2, AddOn 2026-12-08-a) — modify_bracket after an
     /// AddOn/NT8 restart. The in-memory placedBrackets map is empty after a restart while
@@ -347,6 +360,51 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (slIdx.Count == 0 && tpIdx.Count == 0)
                 return "no live order of " + signalId + " leg " + leg + " in the account's book";
             return null;
+        }
+
+        /// <summary>IsVLExitOrderName (audit-fix R4 G2): an order the AddOn placed as a
+        /// bracket exit — "&lt;signal&gt;-sl", "-sl2", "-sl3", "-tp", "-tp2", "-tp3" — the
+        /// names OnOrderUpdate turns into a position_close receipt. An account holding a
+        /// live one must have OnOrderUpdate hooked after a restart.</summary>
+        public static bool IsVLExitOrderName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            foreach (var suf in new[] { "-sl", "-sl2", "-sl3", "-tp", "-tp2", "-tp3" })
+                if (name.Length > suf.Length && name.EndsWith(suf, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        /// <summary>LegFilledQty (audit-fix R4 G5): the CUMULATIVE exit fills of the leg
+        /// the filled order belongs to — every row named like it or its OCO partner
+        /// ("&lt;sig&gt;-slN" / "&lt;sig&gt;-tpN"), partial and cancelled ones included. 0 when the
+        /// name is not a bracket exit (the receipt then omits the field).</summary>
+        public static int LegFilledQty(IList<VLLegFill> rows, string filledOrderName)
+        {
+            if (rows == null || string.IsNullOrEmpty(filledOrderName)) return 0;
+            string sig = null, n = null;
+            foreach (var suf in new[] { "3", "2", "" })
+            {
+                foreach (var kind in new[] { "-sl", "-tp" })
+                {
+                    string full = kind + suf;
+                    if (filledOrderName.Length > full.Length && filledOrderName.EndsWith(full, StringComparison.Ordinal))
+                    {
+                        sig = filledOrderName.Substring(0, filledOrderName.Length - full.Length);
+                        n = suf;
+                        break;
+                    }
+                }
+                if (sig != null) break;
+            }
+            if (sig == null) return 0;
+            string sl = sig + "-sl" + n, tp = sig + "-tp" + n;
+            int sum = 0;
+            foreach (var r in rows)
+            {
+                if (r == null || r.Filled <= 0) continue;
+                if (string.Equals(r.Name, sl, StringComparison.Ordinal) || string.Equals(r.Name, tp, StringComparison.Ordinal)) sum += r.Filled;
+            }
+            return sum;
         }
 
         static string FindLive(IList<VLOrderRow> rows, string name, out int idx)

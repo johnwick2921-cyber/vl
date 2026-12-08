@@ -50,6 +50,11 @@ type mentorLeg struct {
 	// TP fill used to finish the plan with 2 contracts still open at NT8.
 	ReceiptQtySL int
 	ReceiptQtyTP int
+	// ReceiptLegFilled (AUDIT-FIX R4 G5): the largest leg_filled_qty a receipt
+	// reported — the leg's cumulative exit fills across ALL its own orders at
+	// NT8 (a part-filled TP whose remainder the stop's fill cancelled never sends
+	// a receipt, so SL + TP receipts alone can leave a fully exited leg open).
+	ReceiptLegFilled int
 	// TPExitSentAt / TPExitLimit (P1-B review P2-2, 2026-12-08): the bot SENT a
 	// through-the-market re-price of this leg's own TP (modify_bracket is
 	// fire-and-forget; the AddOn refuses it with no placedBrackets after a
@@ -889,7 +894,13 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 				leg.ReceiptQtySL = p.Quantity
 			}
 		}
-		if leg.ReceiptQtyTP+leg.ReceiptQtySL >= leg.Qty {
+		// AUDIT-FIX R4 G5: the AddOn's leg-wide cumulative fill (every one of the
+		// leg's own orders, partials and OCO-cancelled remainders included) covers
+		// what the per-order receipts cannot see. Absent (older AddOn): R3 F7.
+		if p.LegFilledQty > leg.ReceiptLegFilled {
+			leg.ReceiptLegFilled = p.LegFilledQty
+		}
+		if leg.ReceiptQtyTP+leg.ReceiptQtySL >= leg.Qty || leg.ReceiptLegFilled >= leg.Qty {
 			leg.ReceiptClosed = true
 		} else {
 			partial = true
@@ -916,8 +927,8 @@ func (at *AutoTrader) mentorFinishPlanOnReceipt(p ntwire.PositionClosePayload) {
 	}
 	if partial {
 		at.mentorCount("exit_receipt_leg_partial")
-		at.logInfof("🧑‍🏫 mentor exit receipt %s leg %d %s: %d contract(s) filled — the leg is NOT closed until its receipts cover it (audit-fix R3 F7)",
-			p.SignalID, p.Leg, p.ExitReason, p.Quantity)
+		at.logInfof("🧑‍🏫 mentor exit receipt %s leg %d %s: %d contract(s) filled (leg exits at NT8 so far: %s) — the leg is NOT closed until its exits cover it (audit-fix R3 F7 / R4 G5)",
+			p.SignalID, p.Leg, p.ExitReason, p.Quantity, legFilledText(p.LegFilledQty))
 		return
 	}
 	if !finished {
@@ -1510,4 +1521,13 @@ func (at *AutoTrader) mentorLegTPExitPending(signalID string, wire int) bool {
 		}
 	}
 	return false
+}
+
+// legFilledText renders a receipt's leg_filled_qty for the log: n/a when the
+// AddOn did not send it (an older AddOn, or its order read failed).
+func legFilledText(n int) string {
+	if n <= 0 {
+		return "n/a (older AddOn)"
+	}
+	return fmt.Sprintf("%d", n)
 }

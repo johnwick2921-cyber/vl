@@ -675,6 +675,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 if (account != null)
                 {
                     SubscribeOrderUpdate(account);   // PHASE 3: dedup'd OrderUpdate subscription
+                    // audit-fix R4 G2: and every account holding a live VL-named exit
+                    // order NT8 restored (GTC -sl/-tp on a non-active account).
+                    SubscribeOrderUpdatesForLiveVLOrders();
                     // Plan 4.11 — emit the real account balance on cash/PnL
                     // changes so the dashboard reflects the live SIM account.
                     account.AccountItemUpdate += OnAccountItemUpdate;
@@ -959,6 +962,48 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             if (added) LogInfo("VLTraderTCPClient: subscribed OrderUpdate on account '" + a.Name + "'");
         }
+        // audit-fix R4 G2 (AddOn 2026-12-08-b) — after an AddOn or NT8 restart NT8
+        // restores the GTC -slN/-tpN orders on EVERY account, but only the ACTIVE
+        // account was hooked (State.Active) — a restored TP/stop that filled on another
+        // account raised no OnOrderUpdate here, so Go got no position_close receipt.
+        // Hook every account holding a LIVE VL-named exit order (idempotent: the
+        // dedup'd SubscribeOrderUpdate). Called at start and on every Go connect.
+        private void SubscribeOrderUpdatesForLiveVLOrders()
+        {
+            var hook = new List<Account>();
+            try
+            {
+                lock (Account.All)
+                {
+                    foreach (var a in Account.All)
+                    {
+                        if (a == null) continue;
+                        bool any = false;
+                        try
+                        {
+                            lock (a.Orders)
+                            {
+                                foreach (Order o in a.Orders)
+                                {
+                                    if (o != null && IsLiveAtExchange(o.OrderState) && VLBracketRecovery.IsVLExitOrderName(o.Name)) { any = true; break; }
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            LogWarn("VLTraderTCPClient: order read on account '" + a.Name + "' failed while hooking restored VL orders: " + ex.Message);
+                        }
+                        if (any) hook.Add(a);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogWarn("VLTraderTCPClient: hooking accounts with restored VL orders failed: " + ex.Message);
+            }
+            foreach (var a in hook) SubscribeOrderUpdate(a);
+        }
+
         private void UnsubscribeOrderUpdate(Account a)
         {
             if (a == null) return;
@@ -1099,6 +1144,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                     // active account's (companion to the Phase 0 reconnect fix + the
                     // BUG A all-account positions fix).
                     SendAllOpenPositions();
+                    // audit-fix R4 G2 (AddOn 2026-12-08-b): hook every account that holds
+                    // a live VL-named exit order (restored after an AddOn/NT8 restart).
+                    SubscribeOrderUpdatesForLiveVLOrders();
                     // REL19-ADDON — snapshot EVERY SIM account's working orders on
                     // (re)connect, not just the active account's (companion to the
                     // all-account positions/balances fixes). A trader bound to a
@@ -2481,8 +2529,38 @@ namespace NinjaTrader.NinjaScript.AddOns
                         }
                         closeLeg = wasSplit ? 1 : 0;
                     }
+                    // audit-fix R4 G5 (AddOn 2026-12-08-b): the receipt carries the order's
+                    // own quantity and the leg's CUMULATIVE exit fills across all its own
+                    // -slN/-tpN orders. A TP that part-fills and is then cancelled by the
+                    // stop's fill (OCO) never reaches Filled, so it sends no receipt: the
+                    // stop's receipt alone (2 of a 3-lot leg) left a fully exited leg open.
+                    int legFilled = 0;
+                    try
+                    {
+                        Account la = e.Order.Account;
+                        if (la != null)
+                        {
+                            var legRows = new List<VLLegFill>();
+                            lock (la.Orders)
+                            {
+                                foreach (Order o in la.Orders)
+                                {
+                                    if (o == null || ReferenceEquals(o, e.Order) || string.IsNullOrEmpty(o.Name)) continue;
+                                    if (o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)) legRows.Add(new VLLegFill(o.Name, o.Filled));
+                                }
+                            }
+                            legRows.Add(new VLLegFill(orderName, e.Filled));
+                            legFilled = VLBracketRecovery.LegFilledQty(legRows, orderName);
+                        }
+                    }
+                    catch (Exception lx)
+                    {
+                        legFilled = 0; // absent: Go keeps the per-receipt rule
+                        LogWarn("VLTraderTCPClient: leg fill read for " + orderName + " failed: " + lx.Message + " — receipt sent without leg_filled_qty");
+                    }
                     SendPositionCloseFrame(signalId, rootSymbol, positionSide,
-                                           e.AverageFillPrice, e.Filled, exitReason ?? "manual", exitAcct, closeLeg);
+                                           e.AverageFillPrice, e.Filled, exitReason ?? "manual", exitAcct, closeLeg,
+                                           e.Order.Quantity, legFilled);
                     // P1-1: clear ONLY the filled leg's references; drop the record
                     // and the A2 identity only when NO live leg remains. A leg-1 TP
                     // fill must not untrack the runner (leg 2/3) — its BE/trail
@@ -3568,6 +3646,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             var all = new List<Order>();
             foreach (int i in slIdx) { orders[i].StopPriceChanged = newSl; all.Add(orders[i]); }
             foreach (int i in tpIdx) { orders[i].LimitPriceChanged = newTp; all.Add(orders[i]); }
+            // audit-fix R4 G2 (AddOn 2026-12-08-b): after a restart only the ACTIVE
+            // account is hooked — hook THIS account before the Change, so the restored
+            // TP/stop's fill reaches OnOrderUpdate and Go gets its position_close.
+            SubscribeOrderUpdate(ba);
             ba.Change(all.ToArray());
             LogInfo("VLTraderTCPClient: modify_bracket → SL=" + newSl + " TP=" + newTp + " leg=" + leg + " for " + signalId
                     + " on its RESTORED orders (no in-memory bracket after a restart; " + all.Count + " order(s) on account "
@@ -4017,7 +4099,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void SendPositionCloseFrame(string signalId, string symbol,
                                             string positionSide, double exitPrice,
                                             int qty, string exitReason,
-                                            string acctName = "", int leg = 0)
+                                            string acctName = "", int leg = 0,
+                                            int orderQty = 0, int legFilledQty = 0)
         {
             var payload = new Dictionary<string, object>
             {
@@ -4035,6 +4118,9 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ["leg"]           = leg,
                 ["exit_time"]     = DateTime.UtcNow.ToString("o")
             };
+            // audit-fix R4 G5 (AddOn 2026-12-08-b): additive — an older Go ignores them.
+            if (orderQty > 0) payload["order_qty"] = orderQty;
+            if (legFilledQty > 0) payload["leg_filled_qty"] = legFilledQty;
             StampIdentity(payload, signalId); // A2 (G1) — echo trader_id + seq (entry identity)
             WriteEnvelope("position_close", payload);
         }

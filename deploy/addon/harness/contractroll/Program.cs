@@ -133,6 +133,59 @@ static class Program
         Eq("B7 only the TP", "1|", string.Join(",", btp) + "|" + string.Join(",", bsl));
         bsl.Clear(); btp.Clear();
         Has("B8 another signal's orders never match", "no live order", VLBracketRecovery.SelectRestoredLegOrders(book, "16a2f7d8x", 1, true, true, bsl, btp));
+        // B9/B10 — audit-fix R4 G7 (reviewer mutant O4, leg 0 visiting only leg 1, survived
+        // B1-B8): leg 0 = EVERY leg. A 3-pair book restored after a restart, each pair in
+        // its own OCO group; a new stop for leg 0 moves all three stops.
+        var three = new List<VLOrderRow>
+        {
+            new VLOrderRow(bsig + "-sl",  bsig + "-exit",  true), // 0
+            new VLOrderRow(bsig + "-tp",  bsig + "-exit",  true), // 1
+            new VLOrderRow(bsig + "-sl2", bsig + "-exit2", true), // 2
+            new VLOrderRow(bsig + "-tp2", bsig + "-exit2", true), // 3
+            new VLOrderRow(bsig + "-sl3", bsig + "-exit3", true), // 4
+            new VLOrderRow(bsig + "-tp3", bsig + "-exit3", true), // 5
+        };
+        bsl.Clear(); btp.Clear();
+        Eq("B9 leg 0 new stop over three restored pairs: allowed", null, VLBracketRecovery.SelectRestoredLegOrders(three, bsig, 0, true, false, bsl, btp));
+        Eq("B9 all three stops selected (-sl, -sl2, -sl3), no TP", "|0,2,4", string.Join(",", btp) + "|" + string.Join(",", bsl));
+        // B10: leg 0 TP re-price with leg 2's stop MISSING (filled/cancelled): refused —
+        // leg 2's TP would stand without its OCO partner.
+        var noSl2 = new List<VLOrderRow>
+        {
+            new VLOrderRow(bsig + "-sl",  bsig + "-exit",  true),
+            new VLOrderRow(bsig + "-tp",  bsig + "-exit",  true),
+            new VLOrderRow(bsig + "-sl2", bsig + "-exit2", false),
+            new VLOrderRow(bsig + "-tp2", bsig + "-exit2", true),
+            new VLOrderRow(bsig + "-sl3", bsig + "-exit3", true),
+            new VLOrderRow(bsig + "-tp3", bsig + "-exit3", true),
+        };
+        bsl.Clear(); btp.Clear();
+        Has("B10 leg 0 TP re-price, leg 2's stop missing: refused", "leg 2 of " + bsig, VLBracketRecovery.SelectRestoredLegOrders(noSl2, bsig, 0, false, true, bsl, btp));
+
+        // ---- H: audit-fix R4 G2 — which orders make an account worth hooking after a restart ----
+        Eq("H1 -sl", true, VLBracketRecovery.IsVLExitOrderName("ab0a0471-sl"));
+        Eq("H2 -tp3", true, VLBracketRecovery.IsVLExitOrderName("ab0a0471-tp3"));
+        Eq("H3 -sl2", true, VLBracketRecovery.IsVLExitOrderName("ab0a0471-sl2"));
+        Eq("H4 an entry (no suffix) is not an exit", false, VLBracketRecovery.IsVLExitOrderName("ab0a0471"));
+        Eq("H5 a Flatten's Close is not a bracket exit", false, VLBracketRecovery.IsVLExitOrderName("Close"));
+        Eq("H6 a bare suffix names nothing", false, VLBracketRecovery.IsVLExitOrderName("-sl"));
+        Eq("H7 null", false, VLBracketRecovery.IsVLExitOrderName(null));
+        Eq("H8 a limit exit (-lx) is not a bracket order", false, VLBracketRecovery.IsVLExitOrderName("ab0a0471-lx"));
+
+        // ---- F: audit-fix R4 G5 — the receipt's leg-wide cumulative exit fills ----
+        var legBook = new List<VLLegFill>
+        {
+            new VLLegFill(bsig + "-tp", 1),   // TP part-filled 1, then cancelled by the stop's fill (OCO)
+            new VLLegFill(bsig + "-sl", 2),   // the stop, cut to 2 by OCO, Filled 2 (this event)
+            new VLLegFill(bsig + "-sl2", 1),  // another leg: never counted
+            new VLLegFill("16a2f7d8-tp", 3),  // another signal: never counted
+        };
+        Eq("F1 TP part 1 + stop Filled 2: the leg's exits are 3", 3, VLBracketRecovery.LegFilledQty(legBook, bsig + "-sl"));
+        Eq("F2 the same from the TP's side", 3, VLBracketRecovery.LegFilledQty(legBook, bsig + "-tp"));
+        Eq("F3 leg 2's own orders only", 1, VLBracketRecovery.LegFilledQty(legBook, bsig + "-sl2"));
+        Eq("F4 TP Filled 1 of 3, stop live with nothing filled: 1", 1, VLBracketRecovery.LegFilledQty(
+            new List<VLLegFill> { new VLLegFill(bsig + "-tp3", 1), new VLLegFill(bsig + "-sl3", 0) }, bsig + "-tp3"));
+        Eq("F5 not a bracket exit (a Flatten's Close): 0 — the receipt omits the field", 0, VLBracketRecovery.LegFilledQty(legBook, "Close"));
 
         // ---- R: audit-fix R4 G1 — a (re)subscribe keeps the ALREADY-named contract unless
         // NT8's own table named the new one (the date-rule fallback never moves the bars) ----

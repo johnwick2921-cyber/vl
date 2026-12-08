@@ -73,3 +73,37 @@ func TestR4G3SubscribedAckPrecedesTheRequests(t *testing.T) {
 		t.Fatal("G3: SendSubscribedAck must not run inside the subsLock block (frames are never sent under the lock)")
 	}
 }
+
+// G2: after an AddOn/NT8 restart only the ACTIVE account had OnOrderUpdate
+// hooked, so a restored TP/stop that filled on another account sent no
+// position_close receipt. ModifyRestoredBracket hooks the account it changes
+// BEFORE the Change, and every connect (and the AddOn's start) hooks every
+// account holding a live VL-named exit order (VLBracketRecovery.IsVLExitOrderName,
+// harness F rows).
+func TestR4G2RestoredBracketAccountsAreHooked(t *testing.T) {
+	rb := csHandlerBody(t, "private void ModifyRestoredBracket(Dictionary<string, object> p, string signalId, int leg, double newSl, double newTp)", "\n        }\n\n")
+	inOrder(t, "ModifyRestoredBracket", rb, "VLBracketRecovery.SelectRestoredLegOrders(", "SubscribeOrderUpdate(ba);", "ba.Change(all.ToArray());")
+	hk := csHandlerBody(t, "private void SubscribeOrderUpdatesForLiveVLOrders()", "\n        }\n\n")
+	inOrder(t, "SubscribeOrderUpdatesForLiveVLOrders", hk, "lock (Account.All)", "foreach (var a in Account.All)", "lock (a.Orders)",
+		"IsLiveAtExchange(o.OrderState) && VLBracketRecovery.IsVLExitOrderName(o.Name)", "foreach (var a in hook) SubscribeOrderUpdate(a);")
+	src := readSplitAddonSource(t)
+	// on every Go connect, beside the all-account snapshots ...
+	inOrder(t, "connect", src, "SendAllOpenPositions();\n                    // audit-fix R4 G2", "SubscribeOrderUpdatesForLiveVLOrders();", `SendAllOrderSnapshots("connect");`, "RunReadLoop(ct);")
+	// ... and at the AddOn's start, after the active account's hook
+	inOrder(t, "State.Active", src, "SubscribeOrderUpdate(account);   // PHASE 3: dedup'd OrderUpdate subscription", "SubscribeOrderUpdatesForLiveVLOrders();", "barsManager = new VLBarsSubscriptionManager(")
+}
+
+// G5: every bracket-exit receipt carries the order's own quantity and the leg's
+// cumulative exit fills across ALL its own -slN/-tpN orders (the pure
+// VLBracketRecovery.LegFilledQty, harness F rows), read from the account's book
+// at the Filled event; a failed read omits the field (Go keeps the per-receipt rule).
+func TestR4G5ReceiptCarriesTheLegsCumulativeFills(t *testing.T) {
+	src := readSplitAddonSource(t)
+	inOrder(t, "OnOrderUpdate exit receipt", src, "if (e.OrderState == OrderState.Filled)", `string positionSide = (action == OrderAction.BuyToCover) ? "short" : "long";`,
+		"Account la = e.Order.Account;", "lock (la.Orders)", `o.Name.StartsWith(signalId + "-", StringComparison.Ordinal)`,
+		"legRows.Add(new VLLegFill(orderName, e.Filled));", "legFilled = VLBracketRecovery.LegFilledQty(legRows, orderName);",
+		"legFilled = 0; // absent", "e.Order.Quantity, legFilled);")
+	pc := csHandlerBody(t, "private void SendPositionCloseFrame(string signalId, string symbol,", "\n        }\n")
+	inOrder(t, "SendPositionCloseFrame", pc, "int orderQty = 0, int legFilledQty = 0)", `if (orderQty > 0) payload["order_qty"] = orderQty;`,
+		`if (legFilledQty > 0) payload["leg_filled_qty"] = legFilledQty;`, `WriteEnvelope("position_close", payload);`)
+}

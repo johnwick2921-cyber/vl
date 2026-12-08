@@ -642,6 +642,14 @@ type PositionClosePayload struct {
 	// 2 = leg 2, 0/absent = whole position (single bracket / manual). Included
 	// in the receipt identity so two same-ms stop exits (2+2) both apply.
 	Leg int `json:"leg,omitempty"`
+	// OrderQty / LegFilledQty (audit-fix R4 G5, AddOn 2026-12-08-b): the filled
+	// order's own quantity, and the CUMULATIVE exit fills across ALL of the leg's
+	// own -slN/-tpN orders on the account (partial and cancelled ones included —
+	// NT8's OCO cuts a stop after its TP part-fills, and a part-filled TP that the
+	// stop's fill cancels never reaches Filled, so it never sends a receipt of its
+	// own). 0/absent = an older AddOn, or the account's orders could not be read.
+	OrderQty     int `json:"order_qty,omitempty"`
+	LegFilledQty int `json:"leg_filled_qty,omitempty"`
 	// Account: the NT8 sub-account this close is on. The C# AddOn already SENDS it
 	// (SendPositionCloseFrame ["account"]); Go simply wasn't parsing it. Used by
 	// close-sync owner-routing to match the close to the trader that OWNS the row.
