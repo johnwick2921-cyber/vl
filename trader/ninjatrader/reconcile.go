@@ -201,9 +201,19 @@ func (t *TCPTrader) StartPositionReconcile(traderID, exchangeID, exchangeType st
 //     is in flight (an exit NT8 has filled whose receipt has not landed, or an
 //     entry fill not yet grown onto the row) or a foreign position netted in;
 //     either way the average is not this row's.
-func entryAnchorable(row *store.TraderPosition, nt8Qty float64) (bool, string) {
+//
+// Review P2 (2026-12-08): entry_quantity != quantity alone is NOT the exit
+// signal — growMaterializedEntry (the rest of an entry filling after a partial
+// exit, live rows 1773/1774) resets entry_quantity to the residual through
+// SetPositionQuantityAndPrice. The exit evidence that write never resets is
+// used as well: an exit price or a realized P&L on the row, or an applied
+// exit receipt attributed to it (appliedExits, read by the caller).
+func entryAnchorable(row *store.TraderPosition, nt8Qty float64, appliedExits int64) (bool, string) {
 	if row.EntryQuantity > 0 && row.EntryQuantity != row.Quantity {
 		return false, fmt.Sprintf("%.0f of %.0f contracts already exited", row.EntryQuantity-row.Quantity, row.EntryQuantity)
+	}
+	if row.ExitPrice > 0 || row.RealizedPnL != 0 || appliedExits > 0 {
+		return false, fmt.Sprintf("contracts already exited (exit price %.2f, realized %.2f, %d applied exit receipt(s)) — the entry grew after a partial exit", row.ExitPrice, row.RealizedPnL, appliedExits)
 	}
 	if nt8Qty != row.Quantity {
 		return false, fmt.Sprintf("NT8 holds %.0f, the row %.0f", nt8Qty, row.Quantity)
@@ -287,7 +297,7 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 			// HELD, not of the entry; rewriting the row with it made every
 			// later leg book against a price the first leg never used (17
 			// rows, e.g. 1923 +$233.40 vs NT8 +$233.00). See entryAnchorable.
-			anchorable, why := entryAnchorable(row, heldQty[key])
+			anchorable, why := entryAnchorable(row, heldQty[key], st.Position().AppliedExitReceiptCount(row.ID))
 			if !anchorable && avg > 0 && row.EntryPrice != avg {
 				t.noteEntryKept(row, avg, why)
 			} else if anchorable && avg > 0 && row.EntryPrice != avg {

@@ -44,16 +44,25 @@ command -v sqlite3 >/dev/null || { echo "p2d-backfill: sqlite3 CLI required" >&2
 ro() { sqlite3 -readonly -header -column "file:$DB?mode=ro" "$@"; }
 
 pending() {
-  # rows the backfill would change: still on the pre-fix note and off by ≥ $0.005
+  # rows the backfill WILL change — the EXACT candidate set of the .sql (its
+  # `cand` CTE: the 17 ids, CLOSED, the pre-fix note, receipts covering the
+  # whole entry, ONE ledger row whose fill covers it, one point value, off by
+  # >= $0.005). Review P3 (2026-12-08): a looser count here took a new backup
+  # on every run and ended rc 1 for a row the .sql never touches.
   sqlite3 -readonly "file:$DB?mode=ro" "
-    WITH ex AS (SELECT position_id pid, SUM(quantity) q, SUM(price*quantity) pq, MAX(point_value) pv
+    WITH ex AS (SELECT position_id AS pid, SUM(quantity) AS q, SUM(price * quantity) AS pq,
+                       MAX(point_value) AS pv, MIN(point_value) AS pv_min
                 FROM nt8_exit_receipts WHERE applied = 1 AND position_id > 0 GROUP BY position_id),
-         arm AS (SELECT signal_id, trader_id, MAX(fill_price) fp FROM armed_orders WHERE signal_id <> '' GROUP BY signal_id, trader_id)
+         arm AS (SELECT signal_id, trader_id, MAX(fill_price) AS fill_price, MAX(fill_quantity) AS fill_quantity, COUNT(*) AS n
+                 FROM armed_orders WHERE signal_id <> '' GROUP BY signal_id, trader_id)
     SELECT COUNT(*) FROM trader_positions p JOIN ex ON ex.pid = p.id
       JOIN arm a ON a.signal_id = p.entry_order_id AND a.trader_id = p.trader_id
     WHERE p.id IN (1922,1923,1928,1929,1992,1993,1994,2004,2005,2012,2013,2024,2025,2030,2031,2038,2039)
       AND p.status = 'CLOSED' AND p.pnl_correction_note LIKE 'NT8 execution receipts: sum(price delta%'
-      AND ABS(p.pnl_corrected - ROUND(CASE WHEN p.side = 'LONG' THEN (ex.pq - a.fp*ex.q)*ex.pv ELSE (a.fp*ex.q - ex.pq)*ex.pv END, 2)) >= 0.005;"
+      AND ex.q = p.entry_quantity
+      AND a.n = 1 AND a.fill_quantity = p.entry_quantity AND a.fill_price > 0
+      AND ex.pv = ex.pv_min
+      AND ABS(p.pnl_corrected - ROUND(CASE WHEN p.side = 'LONG' THEN (ex.pq - a.fill_price*ex.q)*ex.pv ELSE (a.fill_price*ex.q - ex.pq)*ex.pv END, 2)) >= 0.005;"
 }
 
 echo "p2d-backfill: database $DB — the 17 rows as they stand (read-only):"
