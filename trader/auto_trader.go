@@ -681,6 +681,11 @@ type AutoTrader struct {
 	// mutates the evaluator's maps — N11 (DS-104). One mutex, both callers.
 	mentorEvalMu       sync.Mutex
 	mentorFinalArrival atomic.Int64 // ms — when the FINAL frame hit the sink
+	// mentorBarClockMs (P2-C 2026-12-07) is the close instant (BarCloseInstant)
+	// of the newest 1m bar the mentor evaluator has ticked — the bar half of
+	// the EXPIRY CLOCK (mentor_expiry_sweep.go). Monotonic; written in
+	// mentorEvalOnce AFTER the tick's keep/cancel dispatch, read by the passes.
+	mentorBarClockMs atomic.Int64
 	// MENTOR B20 — the chosen exit branch per open position (keyed by side:
 	// "long"/"short"), set at placement from the entry-time fork (A/B/C/swing)
 	// and switched to C by a confluence upgrade. The P1 exit loop drives the
