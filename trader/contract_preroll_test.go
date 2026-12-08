@@ -330,59 +330,17 @@ func TestMonitorTickRunsTheContractMismatchCheck(t *testing.T) {
 	}
 }
 
-// ── AUDIT-FIX ROUND 3 — F3 (P3, false roll) ───────────────────────────────────
+// ── AUDIT-FIX ROUND 3 — F3 (P3, false roll) — Go side SUPERSEDED by R4 G1 ────
 //
-// Between Thu 12-10 (MNQ 12-26 expiry 12-18 minus 8 days) and NT8's real switch
-// (Mon 12-14 per NT8's table), the AddOn's DATE-RULE fallback
-// (VLInstrumentLookup.Resolve when NT8 refuses its rolling name) names MNQ 03-27.
-// An ACK naming 03-27 from that fallback is NOT NT8 rolling: Go must not latch
-// post_roll (which holds every entry until a restart) on it. RED before the
-// fix: post_roll on Thu 12-10.
-func TestR3F3DateRuleFallbackACKNeverLatchesPostRoll(t *testing.T) {
-	thu := rollCT(t, "2026-12-10 09:00")
-	marFact := ntwire.OrderContractFact{Symbol: "MNQ", FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27",
-		NextContract: "MNQ 06-27", NextRollAt: nt8RollJun27, NextRollDate: "2027-03-09", Source: "heartbeat", ReceivedAt: thu.Add(-time.Minute)}
-	fb := preRollFacts{Now: thu, Symbol: "MNQ", BarsContract: "MNQ 03-27", HaveOrder: true, Order: marFact,
-		FarSideBuild: ntwire.MinAddonBuildContractRoll, RolledFrom: "MNQ 12-26", RolledAt: thu.Add(-10 * time.Minute), RollSource: "date-rule-fallback"}
-	if v := preRollVerdictAt(fb); v.State == "post_roll" {
-		t.Fatalf("F3: a roll named by the DATE-RULE fallback latched post_roll on Thu 12-10 (entries held until a restart): %+v", v)
-	}
-	// NT8's own table named it: the latch stands (review P1, unchanged).
-	nt8 := fb
-	nt8.RollSource = "rolling->MNQ 03-27"
-	if v := preRollVerdictAt(nt8); v.State != "post_roll" || !v.Blocked {
-		t.Fatalf("a roll NT8's own table named must latch post_roll: %+v", v)
-	}
-	// An older AddOn cannot say: fail closed (latch), as before.
-	old := fb
-	old.RollSource = ""
-	if v := preRollVerdictAt(old); v.State != "post_roll" {
-		t.Fatalf("an ACK with no front_source (older AddOn) keeps the fail-closed latch: %+v", v)
-	}
-}
-
-// The same through REAL frames: ACK 12-26 (NT8's table), then an ACK naming
-// 03-27 whose front_source is the date-rule fallback — the health/gate the
-// admission reads is not post_roll.
-func TestR3F3FallbackACKOnTheWireIsNotARollLatch(t *testing.T) {
-	at, w := rollTrader(t, "roll-r3f3")
-	ack := func(c, src string) {
-		p := ntwire.SubscribedPayload{Symbol: "MNQ", ResolvedContract: c, FrontMonth: c, FrontSource: src}
-		if err := ntwire.WriteFrame(w.conn, ntwire.FrameSubscribed, p); err != nil {
-			t.Fatal(err)
-		}
-		parityWaitFor(t, "ACK "+c, func() bool { return w.nt.BarsSubscriptionStates()["MNQ"].Contract == c })
-	}
-	ack("MNQ 12-26", "rolling->MNQ 12-26")
-	ack("MNQ 03-27", "date-rule-fallback")
-	f, ok := w.srv.CurrentContract("MNQ")
-	if !ok || f.Previous != "MNQ 12-26" || f.RollSource != "date-rule-fallback" {
-		t.Fatalf("the roll record must carry the ACK's front_source: %+v ok=%v", f, ok)
-	}
-	if h, _ := at.HealthContract(time.Now()); h.Gate == "post_roll" {
-		t.Fatalf("F3: a date-rule-fallback ACK latched post_roll: %+v", h)
-	}
-}
+// Round 3 pinned "a fallback-named ACK never latches post_roll"
+// (TestR3F3DateRuleFallbackACKNeverLatchesPostRoll /
+// TestR3F3FallbackACKOnTheWireIsNotARollLatch). Round 4 G1 reverses that on the
+// Go side: the roll record sticks, so the fallback-named change let entries
+// resume after NT8's real switch without a restart. Every in-process contract
+// change now latches (contract_roll_r4_test.go); the F3 protection is the
+// AddOn's — it never moves the bars on its fallback (harness K7: the watchdog;
+// K8: a reconnect / re-subscribe re-opens the already-named contract), pinned
+// by TestR3F3WatchdogRollsOnlyOnNT8Table and TestR4G1ReconnectKeepsTheNamedContractOnTheFallback.
 
 // ── AUDIT-FIX ROUND 3 — F4 (P3, alerts) ──────────────────────────────────────
 //

@@ -80,7 +80,8 @@ type preRollFacts struct {
 	RolledFrom string
 	RolledAt   time.Time
 	// RollSource (audit-fix R3 F3): how the AddOn resolved the contract it rolled
-	// TO (ntwire.ContractFact.RollSource).
+	// TO (ntwire.ContractFact.RollSource). Since R4 G1 it only words the
+	// post_roll reason — every in-process roll latches, whatever its source.
 	RollSource string
 }
 
@@ -107,14 +108,23 @@ func preRollVerdictAt(f preRollFacts) preRollVerdict {
 	// only on depth missing at seed time). A restart re-derives all of it on the
 	// new contract, and its first ACK is not a roll (no previous value). Before this
 	// round the gate reopened by itself the moment bars and orders both named March.
-	// AUDIT-FIX R3 F3: only a roll NT8's OWN table named latches. The AddOn's
-	// date-rule fallback (expiry minus 8 days) names the next month from Thu
-	// 12-10 while NT8's switch is Mon 12-14; a fallback-named ACK is not NT8
-	// rolling and must not hold every entry until a restart. An older AddOn's
-	// ACK (no front_source) cannot tell and keeps the fail-closed latch.
-	if strings.TrimSpace(f.RolledFrom) != "" && !f.RolledAt.IsZero() && ntwire.RollFromNT8Table(f.RollSource) {
-		return preRollVerdict{true, "post_roll", fmt.Sprintf("the bars rolled %s → %s in this process (%s CT); the ring and the mentor state were seeded on %s — new entries are held until the bot is restarted (the restart re-seeds on %s)",
-			f.RolledFrom, nonEmptyStr(f.BarsContract, "n/a"), f.RolledAt.In(kernel.CTLocation()).Format("Mon 01-02 15:04:05"), f.RolledFrom, nonEmptyStr(f.BarsContract, "the new contract"))}
+	// AUDIT-FIX R4 G1: EVERY in-process contract change latches, whatever named
+	// it. Round 3 F3 latched only a roll NT8's own table named — but the roll
+	// record sticks (a later ACK naming the same contract returns early), so a
+	// change first named by the AddOn's date-rule fallback (Thu 12-10) left the
+	// fallback source on the record and entries resumed after NT8's real switch
+	// (Mon 12-14) WITHOUT a restart, on a ring purged and refilled and a mentor
+	// state still seeded on the old contract. The F3 protection lives in the
+	// AddOn instead: it never moves its bars on the fallback (the watchdog's
+	// RollTrigger; a reconnect or re-subscribe re-opens the already-named
+	// contract when Resolve is not NT8's table — harness K7/K8).
+	if strings.TrimSpace(f.RolledFrom) != "" && !f.RolledAt.IsZero() {
+		named := ""
+		if !ntwire.RollFromNT8Table(f.RollSource) {
+			named = " (named by the AddOn's " + strings.TrimSpace(f.RollSource) + ", not NT8's rollover table)"
+		}
+		return preRollVerdict{true, "post_roll", fmt.Sprintf("the bars rolled %s → %s in this process (%s CT)%s; the ring and the mentor state were seeded on %s — new entries are held until the bot is restarted (the restart re-seeds on %s)",
+			f.RolledFrom, nonEmptyStr(f.BarsContract, "n/a"), f.RolledAt.In(kernel.CTLocation()).Format("Mon 01-02 15:04:05"), named, f.RolledFrom, nonEmptyStr(f.BarsContract, "the new contract"))}
 	}
 	if !ntwire.FarSideProven(f.FarSideBuild, ntwire.MinAddonBuildContractRoll) {
 		build := f.FarSideBuild
