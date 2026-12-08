@@ -10993,7 +10993,7 @@ Reference: trader/veto_snapshot.go (armVetoSnapshot / lazyArmVetoSnapshot), trad
 - **Symptom:** `VLInstrumentLookup.Resolve` falls back to the expiry-minus-8 date rule when NT8 refuses its rolling name; from Thu 12-10 that names MNQ 03-27 while NT8's table switches Mon 12-14. `CheckFrontMonthRoll` treated any different name as a front-month move and rebuilt the bars; Go then latched post_roll and held every entry until a restart on a normal day.
 - **Fix rule:** an answer carries its source (`how` → the ACK's `front_source`); an action that exists for the primary source's event (a roll) acts only on that source's answer (`VLContractRoll.RollTrigger`, `ntwire.RollFromNT8Table`); a fallback answer is said once and never acted on. An older producer that cannot name its source keeps the fail-closed behaviour.
 - **Audit probe:** for every function with a fallback branch, list its callers and ask whether each would act differently if it knew the answer came from the fallback.
-- **Pin:** harness K7 (VLBarsSubscriptionManager), contractroll F5-F8, `TestR3F3DateRuleFallbackACKNeverLatchesPostRoll`, `TestR3F3FallbackACKOnTheWireIsNotARollLatch`, `TestR3F3WatchdogRollsOnlyOnNT8Table`.
+- **Pin:** harness K7 (VLBarsSubscriptionManager), contractroll F5-F8, `TestR3F3WatchdogRollsOnlyOnNT8Table`. (Round 4 G1 reversed the Go half — see the next class: the two R3F3 Go pins that asserted "a fallback-named ACK never latches" are superseded by `TestR4G1FallbackSourcedRollThenNT8SwitchStaysPostRoll`.)
 
 ## CLASS NN (assigned at merge) — a failed read returned as an empty answer (audit-fix round 3, F6)
 
@@ -11019,3 +11019,41 @@ Reference: trader/veto_snapshot.go (armVetoSnapshot / lazyArmVetoSnapshot), trad
 
 - **F4 symptom:** pre_roll started silently on Sun 12-13 00:00 CT and held every entry until NT8 switches (Mon ~10:30 CT); unknown and fallback_window held entries with no push; the post_roll push claimed exits were "not affected". **Fix rule:** every state that holds entries pushes once at its START (a state a boot passes through, after a grace), with what the owner must do and what is open; a message never claims an effect it cannot know. **Pin:** `TestR3F4PreRollStartPushesOnceWithTheBook`, `TestR3F4PostRollWordingAndUnknownFallbackPush`.
 - **F5 symptom:** `mentorPlanOrphaned` wrote OrphanReads/OrphanLogged with no lock while `mentorPlanDeadForStopRead` read OrphanReads under mentorExitMu on the reconciler goroutine. **Fix rule:** a field one goroutine reads under a lock is written under the same lock. **Audit probe:** for every field read under a mutex, grep every write. **Pin:** `TestR3F5OrphanCountersAreWrittenUnderTheExitLock` (-race).
+
+## CLASS NN (assigned at merge) — a relaxation keyed on a field of a record that STICKS: the first writer's source outlives the event that should have re-judged it (audit-fix round 4, G1, release/audit-fix-1207, 2026-12-08)
+
+- **Symptom:** R3 F3 let post_roll latch only when the roll ACK's `front_source` named NT8's table. The roll record is written once per contract change; a later ACK naming the SAME contract returns early. A change first named by the date-rule fallback (a reconnect on Thu 12-10 re-resolved through `Resolve`) left `date-rule-fallback` on the record, so on Mon 12-14 — NT8's real switch, orders = bars = 03-27 — entries resumed WITHOUT a restart, on a ring purged and a mentor state seeded on 12-26.
+- **Fix rule:** a protective latch keys on the EVENT (an in-process change happened), never on a property of the first message that reported it; keep the false-positive protection where the event is produced (the AddOn never moves the bars on the fallback: `RollTrigger`, and `ResolveForSubscribe` re-opens the already-named contract on every reconnect / re-subscribe).
+- **Audit probe:** for every condition that relaxes a latch on a field of a stored record, ask which later messages are dropped as duplicates before they could rewrite that field.
+- **Pin:** `TestR4G1FallbackSourcedRollThenNT8SwitchStaysPostRoll` (the reviewer's rv-r3 probe), `TestR4G1FallbackACKThenNT8SwitchOnTheWireHoldsUntilRestart`, harness K8 + contractroll R1-R4, `TestR4G1ReconnectKeepsTheNamedContractOnTheFallback`. REDs: `audit-fix-1207/round4/red/G1-go.red.log`, `G1-G3-cs-bars-K8-K9.red.log`.
+
+## CLASS NN (assigned at merge) — an announcement sent AFTER the work it announces starts on another thread (audit-fix round 4, G3)
+
+- **Symptom:** the `subscribed` ACK naming the contract went out after every `Subscribe`, while NT8 runs the historical callbacks on its own threads — a March replay could reach Go before the March ACK; the drain judged it against December and dropped it, then the ACK purged the ring.
+- **Fix rule:** announce the identity BEFORE starting work that emits data under it; on the receiving side, tell a RETIRED identity (drop) from one not yet announced (hold until its announcement, bounded).
+- **Audit probe:** for every "ack after loop" whose loop starts asynchronous producers, ask whether a producer's first frame can overtake the ack.
+- **Pin:** harness K9, `TestR4G3NewContractReplayQueuedBeforeItsACKReachesTheRingAfterTheACK`, `TestR4G3NewContractFrameInThePendingWindowIsHeldNotPurged`, `TestR4G3SubscribedAckPrecedesTheRequests`. RED: `round4/red/G3-G4-go.red.2.log`.
+
+## CLASS NN (assigned at merge) — a lock with no concurrent test: a mutex whose removal no test notices (audit-fix round 4, G4)
+
+- **Symptom:** R3 F1's `ringRollMu` was exercised only sequentially; reviewer mutant O2 (observeContract without it) survived. The concurrent test written for it then found a real race in the first G3 draft (the m446 note read a held frame's bars after the unlock while the releasing ACK stamped them).
+- **Fix rule:** every lock added for a race ships with a test that runs the two sides concurrently in a loop under -race and asserts the invariant the lock protects, and its removal mutant is shown RED.
+- **Pin:** `TestR4G4RollAndDrainConcurrentlyKeepTheRingOnOneContract` (1500 iterations; mutants: no ringRollMu in observeContract; naming and purge not atomic).
+
+## CLASS NN (assigned at merge) — a far-side event subscription made only for the "active" object, while the far side restores state for all of them (audit-fix round 4, G2)
+
+- **Symptom:** after an AddOn/NT8 restart only the active account had `OrderUpdate` hooked; a restored -sl/-tp filling on another account sent no position_close receipt.
+- **Fix rule:** subscribe to every object that holds state you act on (accounts with live VL-named orders, at start and on every connect), and hook the object a handler acts on before acting.
+- **Pin:** contractroll H1-H8, `TestR4G2RestoredBracketAccountsAreHooked`. RED: `round4/red/G2-cs-pin.red.log`.
+
+## CLASS NN (assigned at merge) — a completion signal that only fires on ONE of several ways to complete (audit-fix round 4, G5)
+
+- **Symptom:** a receipt is sent only on a FULL Filled; TP part-fills 1 of 3 (no receipt), OCO cuts the stop to 2, the stop fills 2, NT8 cancels the TP remainder — receipts total 2 of 3 and R3 F7 left a fully exited leg open.
+- **Fix rule:** the far side reports the aggregate it can see (the leg's cumulative exits across all its own orders, partial and cancelled ones included) on the signal that does fire; the near side uses it when present and its old rule when absent.
+- **Pin:** `TestR4G5TPPartThenStopFilledClosesTheLeg`, `TestR4G5TPFilledOneOfThreeWithStopLiveKeepsTheLegOpen`, `TestR4G5LegFilledQtyIsPerLeg`, contractroll F1-F5, `TestR4G5ReceiptCarriesTheLegsCumulativeFills`. RED: `round4/red/G5-go.red.log`.
+
+## CLASS NN (assigned at merge) — a box-level alert keyed by a per-trader clock (audit-fix round 4, G6) / harness rows that never exercise a branch (G7)
+
+- **G6 symptom:** the "Contract unknown" push key carried each trader's own first-seen beat; N traders, N pushes per episode. **Fix rule:** a box-level alert's key is box-level facts plus ONE episode start shared at the server. **Pin:** `TestR4G6TwoTradersOneSustainedUnknownPushOnce`. RED: `round4/red/G6-go.red.log`.
+- **G7 symptom:** reviewer mutant O4 (leg 0 visits only leg 1 in `SelectRestoredLegOrders`) survived B1-B8 — no row selected more than one leg. **Fix rule:** every "all" branch has a row whose answer differs from its first element's. **Pin:** contractroll B9 (all three stops), B10 (refused on leg 2's missing stop).
+

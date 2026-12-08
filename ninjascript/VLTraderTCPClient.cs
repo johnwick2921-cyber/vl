@@ -131,7 +131,21 @@ namespace NinjaTrader.NinjaScript.AddOns
         //   F6 a FAILED positions read refuses the close / protective stop (Go
         //      retries) instead of reading as "nothing held" and acting on the
         //      front month.
-        private const string  VL_BUILD_ID             = "2026-12-08-a";
+        // 2026-12-08-b (release/audit-fix-1207, final review round 4):
+        //   G1 a (re)subscribe — the Go bars_subscribe AND the rebuild behind a data
+        //      reconnect, the stall watchdog and the fast guard — re-opens the
+        //      ALREADY-named contract when Resolve's answer is the date-rule
+        //      fallback (VLContractRoll.KeepNamedContract; only NT8's own table
+        //      moves the bars);
+        //   G2 ModifyRestoredBracket hooks the account it changes, and every
+        //      account holding a live VL-named exit order is hooked at start and
+        //      on every Go connect (a restored TP/stop fill on a non-active
+        //      account sent no position_close);
+        //   G3 each symbol's subscribed ACK goes out BEFORE its Subscribe/Request
+        //      calls (bars_subscribe and the rebuild);
+        //   G5 every bracket-exit receipt carries order_qty and leg_filled_qty
+        //      (the leg's cumulative exit fills across all its own orders).
+        private const string  VL_BUILD_ID             = "2026-12-08-b";
         // m400 anchor: the id also travels as a folded user string "VL_BUILD_ID=<id>"
         // (referenced in the CONNECTED log) so internal/addonbuild.BuildIDFromDLL can
         // anchor to the constant instead of any id-shaped value in a comment or

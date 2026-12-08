@@ -11,8 +11,8 @@
   "deploy/vl.service": "4ae36a9c97e7d5f4dc0f054690dbe087a70081609531b036749f9746b0c0f95e",
   "go.mod": "2b9fea8aaa2ff1b1180005c6a8c4cc77f95a12005319c27eef826cb4316edfb3",
   "logger/logger.go": "e9d8460de0e3d439500a830196f2ee93be393cdd7ed7fd21a01fab36caa1d636",
-  "ninjascript/VLTraderTCPClient.cs": "39e8d1030f822affce0c13c4063d06a4d56d560dceb2af3e4b9c7d25153fae95",
-  "provider/ninjatrader/tcp_framing.go": "8554b027dc459acd408d6bf157f2724a16f875f4bb815719f335c7b38def90e3",
-  "provider/ninjatrader/tcp_server.go": "0e5c6ce473731016326b0e3de792d9ad7fa233c02249cee25a4ee4ded0c05bb9",
+  "ninjascript/VLTraderTCPClient.cs": "2465f250910516edadb155944089502479e14e257afea272a5f29ebc7830c9cc",
+  "provider/ninjatrader/tcp_framing.go": "6cf147b6dae68620f51579c0c0b822dec7e8ad1350a43fb94f36b820262319fb",
+  "provider/ninjatrader/tcp_server.go": "35183530935775bb6032aa4ca4c43927e5e2c3587318733a20b2bb9a0fbbf1d5",
   "web/src/lib/agentChatStorage.ts": "d9cf46bcdb732c2b49e8d23b15e1de3316158a25101ee9056ff089b63d13a1eb"
 }

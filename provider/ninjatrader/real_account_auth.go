@@ -69,7 +69,10 @@ const (
 // refuses a close/stop instead of acting on the front month; modify_bracket acts
 // on a restored leg's own orders after a restart; the roll watchdog ignores the
 // date-rule fallback. The minimum follows (one AddOn on the box).
-const MinAddonBuildRealAccount = "2026-12-08-a"
+// 2026-12-08-b (round 4): a reconnect never moves the bars on the date-rule
+// fallback; restored brackets' accounts are hooked (their fills send a
+// receipt); receipts carry the leg's cumulative fills. The minimum follows.
+const MinAddonBuildRealAccount = "2026-12-08-b"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

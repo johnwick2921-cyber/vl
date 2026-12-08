@@ -1138,3 +1138,55 @@ after it is dropped, counted `StaleContractFramesDropped`), stamps it on every
 bar (`Bar.Contract`, Go-side, `json:"-"`) and the ring and the store keep that
 stamp; the persist worker no longer stamps the contract current at FLUSH time.
 `ringRollMu` orders the roll's purge against the drain's check + ring write.
+
+## Audit-fix round 4 (2026-12-08) — build `2026-12-08-b` (release/audit-fix-1207)
+
+No frame is removed and `PROTOCOL_VERSION` is unchanged. Two additive receipt
+fields; the rest is AddOn behaviour and frame ORDER behind existing frames.
+
+### `subscribed` — sent BEFORE the symbol's requests; the fallback never moves the bars
+
+- `HandleBarsSubscribe` and the rebuild (`OnConnectionReconnected`: a data
+  reconnect, the stall watchdog, the fast guard, a front-month move) send each
+  symbol's `subscribed` ACK BEFORE its `Subscribe`/`BarsRequest.Request` calls
+  (NT8 runs the historical callbacks on its own threads; an ACK sent after them
+  let the new contract's `bars_historical` reach Go first). The rebuild is two
+  phases: under `subsLock` dispose and resolve each symbol once; then, outside
+  the lock, per symbol: the ACK, then its timeframes' requests. Harness K9.
+- Both paths resolve through `ResolveForSubscribe`: when `Resolve`'s answer is
+  NOT NT8's own table (`front_source` not `rolling…`) and the symbol's bars
+  already name a contract, that contract is re-opened (`ResolveNamed`,
+  `VLContractRoll.KeepNamedContract`) and the ACK's `front_source` reads
+  `kept-named(<how>)`. Only `RollTrigger` (NT8's own front month) moves the
+  bars. Harness K8, R1-R4.
+- Go: EVERY in-process contract change latches `post_roll`, whatever its
+  `front_source` (the roll record sticks, so a fallback-named change let entries
+  resume after NT8's real switch without a restart). A bar frame on a RETIRED
+  contract (one an ACK named before) is dropped at drain; a frame naming a
+  contract NO ACK has named yet is HELD (256 per symbol) and written into the
+  purged ring right after the ACK that names it (`HeldContractFrames`).
+
+### `position_close.order_qty` / `position_close.leg_filled_qty` (AddOn → Go, additive)
+
+| field | type | meaning |
+|---|---|---|
+| `order_qty` | int | the filled exit order's own `Quantity` at the Filled event (NT8's OCO may have cut it). |
+| `leg_filled_qty` | int | the leg's CUMULATIVE exit fills across ALL its own orders on that account — `<sig>-slN` and `<sig>-tpN` of the leg, partial and cancelled ones included (`VLBracketRecovery.LegFilledQty`). Omitted when the order is not a bracket exit or the account's orders could not be read. |
+
+A receipt is sent only on a FULL Filled, so a TP that part-filled 1 of 3 and was
+cancelled by the stop's fill (OCO cut the stop to 2) sends no receipt of its own;
+Go closes the mentor leg when `leg_filled_qty` covers it (absent: R3 F7's
+per-receipt rule). Harness F1-F5.
+
+### Restored brackets' accounts are hooked (AddOn side, no wire change)
+
+After an AddOn or NT8 restart only the ACTIVE account had `OrderUpdate` hooked,
+so a restored `-slN`/`-tpN` filling on another account sent no `position_close`.
+`ModifyRestoredBracket` hooks the account before its `Change`, and every account
+holding a live VL-named exit order (`VLBracketRecovery.IsVLExitOrderName`) is
+hooked at the AddOn's start and on every Go connect. Harness H1-H8.
+
+### Go: the "Contract unknown" push is box-level (no wire change)
+
+Its key is `unknown|symbol|bars|front` plus ONE episode start recorded on the
+TCP server (`TCPServer.ContractEpisodeStart`), so N traders push once.
