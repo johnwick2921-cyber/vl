@@ -386,6 +386,46 @@ class Program
         m5.DisposeAll();
         VLInstrumentLookup.NextRollKnownForTest = true;
         VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+
+        // K6 — audit-fix review P1 (2026-12-08): a roll rebuild must NOT carry the
+        // December dedup cursor onto the March request. The Go roll listener purges the
+        // ring on the ACK and counts on "the AddOn's post-subscribe replay" to refill it;
+        // a carried cursor dropped every March bar older than the last December bar
+        // (reviewer: Dec seed 120, March replay 121 -> EMITTED 3). A same-contract
+        // rebuild keeps the cursor (no duplicates to Go).
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        var f6 = new List<(string, Dictionary<string, object>)>();
+        var m6 = new VLBarsSubscriptionManager((t, p) => f6.Add((t, p)), s => { }, s => { });
+        SubscribeTfs(m6, "MNQ", 500, "1m");
+        long t0 = fakeNow - 200 * 60_000L;
+        long[] dec = new long[120]; for (int i = 0; i < 120; i++) dec[i] = t0 + i * 60_000L;
+        var rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        rq.Bars = MakeBars(dec); rq.FireRequest();
+        Func<int> lastHistCount = () => { var h = f6.LastOrDefault(f => f.Item1 == "bars_historical"); return h.Item2 == null ? 0 : ((List<object>)h.Item2["bars"]).Count; };
+        Check(lastHistCount() == 120, "K6 December seed: 120 bars emitted");
+        // same-contract rebuild: the cursor is kept — a replay of the same 120 + 1 new emits ONE
+        m6.OnConnectionReconnected();
+        long[] dec2 = new long[121]; for (int i = 0; i < 121; i++) dec2[i] = t0 + i * 60_000L;
+        rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        int h6 = f6.Count(f => f.Item1 == "bars_historical");
+        rq.Bars = MakeBars(dec2); rq.FireRequest();
+        Check(f6.Count(f => f.Item1 == "bars_historical") == h6 + 1 && lastHistCount() == 1,
+              "K6 same-contract rebuild keeps the dedup cursor: replay of 120 seen + 1 new emits ONE");
+        // roll: NT8's front month is March; the watchdog rebuilds; the March replay overlaps
+        // the December times and EVERY offered March bar must reach Go.
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        Advance(61_000);
+        m6.TickForTest();
+        Check(m6.SubscribedContract("MNQ") == "MNQ 03-27", "K6 roll rebuild: the bars are on MNQ 03-27");
+        long[] mar = new long[121]; for (int i = 0; i < 121; i++) mar[i] = t0 + (i + 2) * 60_000L;
+        rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        rq.Bars = MakeBars(mar); rq.FireRequest();
+        var h6m = f6.LastOrDefault(f => f.Item1 == "bars_historical");
+        Check(h6m.Item2 != null && S(h6m.Item2, "contract") == "MNQ 03-27" && lastHistCount() == 121,
+              "K6 roll rebuild: every offered March bar is emitted (121 of 121; the December cursor is NOT carried)");
+        m6.DisposeAll();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
     }
 
     static int Main()

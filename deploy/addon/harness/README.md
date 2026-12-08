@@ -31,7 +31,7 @@ false = production unchanged).
   NT8 rollover table, wire parse). `dotnet.exe run --project <win path>\contractroll\ContractRollHarness.csproj -c Release`.
   `-p:RollSrc=<file>` compiles the same pins against a stand-in (the RED run used one
   that encodes the 2026-12-05-b behaviour: front month for everything).
-- This harness (`Program.cs` `RollPins`, K1-K5): every rebuild sends the
+- This harness (`Program.cs` `RollPins`, K1-K6; K6 = a roll rebuild emits the new contract's full replay, the dedup cursor is not carried): every rebuild sends the
   `subscribed` ACK, the watchdog rebuilds when NT8's front month moves, and the ACK
   carries `front_month` / `next_*` (omitted when NT8 cannot name them).
   `VLStubs.cs` gains `FrontMonthSuffixForTest` / `NextRollKnownForTest` / `NextRoll`.

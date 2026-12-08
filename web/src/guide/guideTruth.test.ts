@@ -432,3 +432,21 @@ describe("JOB 2.4 — hidden-knob cards state the code default and 'No Studio co
     )
   })
 })
+
+// CONTRACT ROLL audit-fix review (2026-12-08): the guide's contract_preroll row
+// says what the code does after a roll the running bot saw (post_roll, held
+// until a restart), the corrected September window, and the 12 h overdue push.
+describe('CONTRACT ROLL — post_roll holds entries until a restart', () => {
+  const gate = repo('trader/contract_preroll.go')
+  it('the gate has the post_roll state and the overdue lead the guide names', () => {
+    expect(gate).toContain('"post_roll"')
+    expect(gate).toMatch(/const preRollOverdue = 12 \* time\.Hour/)
+    const g = sectionText('guards')
+    expect(g).toContain('post_roll')
+    expect(g).toContain('until the bot is restarted')
+    expect(g).toContain('between 10:26:46 and 10:42:36 CT')
+    expect(g).toContain('12 hours after its own rollover date')
+    expect(g).not.toContain('so only the Sunday-evening session waits')
+    expect(g).not.toContain('then entries resume by themselves')
+  })
+})

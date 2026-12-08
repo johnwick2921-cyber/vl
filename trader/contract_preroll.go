@@ -16,17 +16,23 @@ import (
 // bars stay on the contract their subscription was opened on until a rebuild.
 // NT8's own rollover table (MasterInstrument.RolloverCollection, read from
 // NinjaTrader.sqlite 2026-12-07) makes MNQ 03-27 the front month on 2026-12-14;
-// on 2026-09-14 the same switch landed for MNQ between 10:26:46 and 13:14:29 CT
-// (bot ACK log), not at midnight, and ES had switched before MNQ — the exact
-// instant is NT8's, not a date rule's. So the gate keys on what NT8 REPORTS:
+// on 2026-09-14 the same switch landed for MNQ between 10:26:46 CT (an ACK still
+// naming 09-26) and 10:42:36 CT (the in-process roll: nofx_2026-09-13.log.gz line
+// 8164234 "CONTRACT ROLLED MNQ 09-26 → MNQ 12-26 at 2026-09-14 10:42:36 CDT";
+// 13:14:29 was only a fresh boot's ACK), not at midnight, and ES had switched
+// before MNQ — the exact instant is NT8's, not a date rule's. So the gate keys
+// on what NT8 REPORTS:
 //
 //   - the AddOn (>= MinAddonBuildContractRoll) reports, per symbol, its front
 //     month (the order contract), its bars contract and NT8's next rollover, on
 //     the subscribed ACK and every 30 s heartbeat;
 //   - NEW entries are refused from preRollLead before NT8's rollover date until
 //     the bars (the subscribed ACK) and the orders (the AddOn's front month) both
-//     name the NEW contract — then the AddOn's next rollover is the following
-//     quarter and the gate opens by itself;
+//     name the NEW contract;
+//   - a roll observed IN THIS PROCESS then holds new entries (post_roll) until a
+//     restart re-seeds the ring and the mentor state on the new contract (review
+//     P1, 2026-12-08) — the gate does NOT reopen by itself after an in-process
+//     roll; a process whose first ACK names the new contract opens normally;
 //   - at ANY time, bars and orders naming different contracts, or a report that is
 //     missing or stale, refuses NEW entries (fail closed).
 //
@@ -42,8 +48,9 @@ import (
 // and the earliest the switch can come (the table date's 00:00 local, or the
 // 17:00 CT session open the evening before), so no bot position is meant to
 // straddle the switch. (3) It costs at most one trading day per quarter; for
-// 2026-12-14 (a Monday) it starts Sun 2026-12-13 00:00 CT, i.e. it blocks only
-// the Sunday-evening session until NT8 has switched and the bars followed.
+// 2026-12-14 (a Monday) it starts Sun 2026-12-13 00:00 CT and lasts until NT8
+// actually switches — in September that came mid-morning on the table date, so
+// Monday's RTH open is expected to be blocked too (then post_roll until restart).
 const preRollLead = 24 * time.Hour
 
 // orderFactMaxAge: three missed 30 s heartbeats (plus slack) and the report no
@@ -65,10 +72,14 @@ type preRollFacts struct {
 	HaveOrder    bool
 	Order        ntwire.OrderContractFact
 	FarSideBuild string // the AddOn's build id ("" = unknown)
+	// RolledFrom / RolledAt: the bars contract this PROCESS observed a roll from
+	// (ntwire.ContractFact.Previous/RolledAt; "" / zero = no roll this process).
+	RolledFrom string
+	RolledAt   time.Time
 }
 
 // preRollVerdict is the gate's answer. State is one word for /api/health and
-// the boot line: open | pre_roll | mismatch | unknown | fallback_window.
+// the boot line: open | pre_roll | mismatch | unknown | fallback_window | post_roll.
 type preRollVerdict struct {
 	Blocked bool
 	State   string
@@ -81,6 +92,19 @@ func sameContract(a, b string) bool {
 
 // preRollVerdictAt is the PURE decision (no wire, no clock).
 func preRollVerdictAt(f preRollFacts) preRollVerdict {
+	// POST-ROLL (audit-fix review P1, 2026-12-08). A roll observed IN THIS PROCESS
+	// holds new entries until a restart, whatever the AddOn reports: the ring was
+	// purged and is refilled only by the new contract's replay, and the mentor's
+	// seeded state (1m EMAs, trigger lines, the stitched key levels) was built on
+	// the retired contract — about 250-290 pts off — and nothing re-seeds it on a
+	// roll (the re-seed follows the refill generation; the evaluator fails closed
+	// only on depth missing at seed time). A restart re-derives all of it on the
+	// new contract, and its first ACK is not a roll (no previous value). Before this
+	// round the gate reopened by itself the moment bars and orders both named March.
+	if strings.TrimSpace(f.RolledFrom) != "" && !f.RolledAt.IsZero() {
+		return preRollVerdict{true, "post_roll", fmt.Sprintf("the bars rolled %s → %s in this process (%s CT); the ring and the mentor state were seeded on %s — new entries are held until the bot is restarted (the restart re-seeds on %s)",
+			f.RolledFrom, nonEmptyStr(f.BarsContract, "n/a"), f.RolledAt.In(kernel.CTLocation()).Format("Mon 01-02 15:04:05"), f.RolledFrom, nonEmptyStr(f.BarsContract, "the new contract"))}
+	}
 	if !ntwire.FarSideProven(f.FarSideBuild, ntwire.MinAddonBuildContractRoll) {
 		build := f.FarSideBuild
 		if build == "" {
@@ -154,6 +178,7 @@ var contractFactsFn = func(at *AutoTrader) (preRollFacts, bool) {
 	f := preRollFacts{Symbol: sym, HaveOrder: haveOrder, Order: order, FarSideBuild: build}
 	if haveBars {
 		f.BarsContract = bars.Contract
+		f.RolledFrom, f.RolledAt = bars.Previous, bars.RolledAt
 	}
 	return f, true
 }
@@ -229,9 +254,19 @@ const alertKindContractMismatch = "contract_mismatch"
 // that outlives this is news.
 const contractMismatchGrace = 2 * time.Minute
 
+// preRollOverdue: NT8's table date passed this long ago and NT8 still names the
+// old front month (a later table edit, or NT8 not refreshing its front month
+// until it restarts). The gate keeps refusing — correctly — but that is a silent
+// no-trade day without a push (m469 "the bot cannot trade" class). Review P3,
+// 2026-12-08: in September NT8 switched ~10.5 h into its table date.
+const preRollOverdue = 12 * time.Hour
+
 // checkContractMismatch is the monitorTick leg: one P0 + owner push per
 // (symbol, bars, orders) episode that outlives the grace. Entries are already
 // refused by the gate from the first beat; the push is so the owner looks.
+// It also tells the owner ONCE (same box-level kind, its own event id) when an
+// in-process roll holds entries until a restart (post_roll), and when a
+// pre_roll has outlived NT8's table date by preRollOverdue.
 func (at *AutoTrader) checkContractMismatch(now time.Time) {
 	f, ok := contractFactsFn(at)
 	if !ok {
@@ -239,7 +274,26 @@ func (at *AutoTrader) checkContractMismatch(now time.Time) {
 	}
 	f.Now = now
 	v := preRollVerdictAt(f)
-	if v.State != "mismatch" {
+	switch v.State {
+	case "post_roll":
+		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
+		at.emitAlert("P0", alertKindContractMismatch, "post_roll|"+f.Symbol+"|"+f.RolledFrom+"|"+f.BarsContract,
+			"Contract rolled — new entries held until the bot is restarted",
+			fmt.Sprintf("%s: %s. Exits, stops and closes are not affected. Restart the bot (flat, no working orders) to resume entries on %s.",
+				f.Symbol, v.Reason, nonEmptyStr(f.BarsContract, "the new contract")))
+		return
+	case "pre_roll":
+		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
+		if f.HaveOrder && !f.Order.NextRollAt.IsZero() && now.Sub(f.Order.NextRollAt) >= preRollOverdue {
+			at.emitAlert("P0", alertKindContractMismatch, "pre_roll_overdue|"+f.Symbol+"|"+f.Order.FrontMonth+"|"+f.Order.NextContract+"|"+f.Order.NextRollAt.UTC().Format(time.RFC3339),
+				"Contract roll overdue — NT8 has not switched, new entries held",
+				fmt.Sprintf("%s: NT8's rollover table made %s the front month on %s (%s ago) but NT8 still names %s, so new entries are held. Check NT8's front month (restarting NT8 refreshes it); exits, stops and closes are not affected.",
+					f.Symbol, f.Order.NextContract, nonEmptyStr(f.Order.NextRollDate, f.Order.NextRollAt.In(kernel.CTLocation()).Format("2006-01-02")),
+					now.Sub(f.Order.NextRollAt).Round(time.Minute), f.Order.FrontMonth))
+		}
+		return
+	case "mismatch":
+	default:
 		at.contractMismatchKey, at.contractMismatchSince = "", time.Time{}
 		return
 	}

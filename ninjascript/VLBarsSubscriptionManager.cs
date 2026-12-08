@@ -798,24 +798,31 @@ namespace NinjaTrader.NinjaScript.AddOns
                                 + entry.Symbol + " (resolved to " + contract + ") not found");
                         continue;
                     }
-                    // Preserve LastEmittedTimeUtcMs on the new entry so the
-                    // freshly-fired historical load can dedup against what
-                    // the Go side already received.
+                    string was = entry.Contract ?? "";
+                    string now = VLInstrumentLookup.ContractName(instrument);
+                    bool rolled = VLContractRoll.FrontMonthMoved(was, now);
+                    // Same contract: preserve LastEmittedTimeUtcMs on the new entry so
+                    // the freshly-fired historical load can dedup against what the Go
+                    // side already received.
+                    // ROLL (audit-fix 2026-12-08, review P1): the cursor is NOT carried.
+                    // It names the OLD contract's newest bar; Go purges its ring on the
+                    // ACK and refills from this replay, so every bar of the new contract
+                    // must land (a carried cursor emitted only the bars newer than the
+                    // last December bar — 3 of 121 in the reviewer's run). Harness K6.
                     Subscribe(entry.Symbol, entry.Timeframe, DEFAULT_BARS_BACK, instrument);
                     BarsRequestEntry fresh;
-                    if (active.TryGetValue(entry.Key, out fresh))
+                    if (!rolled && active.TryGetValue(entry.Key, out fresh))
                     {
                         fresh.LastEmittedTimeUtcMs = entry.LastEmittedTimeUtcMs;
                     }
                     bool seen = false;
                     foreach (var a in acks) if (string.Equals(a.Key, entry.Symbol, StringComparison.OrdinalIgnoreCase)) { seen = true; break; }
                     if (!seen) acks.Add(new KeyValuePair<string, Instrument>(entry.Symbol, instrument));
-                    string was = entry.Contract ?? "";
-                    string now = VLInstrumentLookup.ContractName(instrument);
-                    if (VLContractRoll.FrontMonthMoved(was, now))
+                    if (rolled)
                     {
                         logWarn("VLBarsSubscriptionManager: reconnect — " + entry.Key + " moved " + was + " -> " + now
-                                + " (CONTRACT ROLL: the subscribed ACK tells Go)");
+                                + " (CONTRACT ROLL: the subscribed ACK tells Go; dedup cursor reset so the full "
+                                + now + " replay reaches Go)");
                     }
                 }
             }

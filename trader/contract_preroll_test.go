@@ -54,7 +54,7 @@ func TestPreRollVerdictAcrossTheDecemberRoll(t *testing.T) {
 		{"Sat 12-12 23:59: 1 min before the 24h lead", preRollFacts{Now: rollCT(t, "2026-12-12 23:59"), BarsContract: "MNQ 12-26", HaveOrder: true, Order: decFact(rollCT(t, "2026-12-12 23:58")), FarSideBuild: newBuild}, false, "open", ""},
 		{"Sun 12-13 00:00: 24h before NT8's switch", preRollFacts{Now: rollCT(t, "2026-12-13 00:00"), BarsContract: "MNQ 12-26", HaveOrder: true, Order: decFact(rollCT(t, "2026-12-12 23:59")), FarSideBuild: newBuild}, true, "pre_roll", "MNQ 03-27"},
 		{"Sun 12-13 17:05 reopen: still before the switch", preRollFacts{Now: rollCT(t, "2026-12-13 17:05"), BarsContract: "MNQ 12-26", HaveOrder: true, Order: decFact(rollCT(t, "2026-12-13 17:04")), FarSideBuild: newBuild}, true, "pre_roll", "2026-12-14"},
-		{"Mon 12-14 10:30: table date passed, NT8 NOT switched yet (Sep: 10:26-13:14)", preRollFacts{Now: rollCT(t, "2026-12-14 10:30"), BarsContract: "MNQ 12-26", HaveOrder: true, Order: decFact(rollCT(t, "2026-12-14 10:29")), FarSideBuild: newBuild}, true, "pre_roll", ""},
+		{"Mon 12-14 10:30: table date passed, NT8 NOT switched yet (Sep: 10:26:46-10:42:36)", preRollFacts{Now: rollCT(t, "2026-12-14 10:30"), BarsContract: "MNQ 12-26", HaveOrder: true, Order: decFact(rollCT(t, "2026-12-14 10:29")), FarSideBuild: newBuild}, true, "pre_roll", ""},
 		{"NT8 switched, the bars not yet: mismatch", preRollFacts{Now: rollCT(t, "2026-12-14 11:00"), BarsContract: "MNQ 12-26", HaveOrder: true,
 			Order: ntwire.OrderContractFact{FrontMonth: "MNQ 03-27", BarsContract: "MNQ 12-26", NextContract: "MNQ 06-27", NextRollAt: nt8RollJun27, ReceivedAt: rollCT(t, "2026-12-14 10:59")}, FarSideBuild: newBuild}, true, "mismatch", "orders resolve to MNQ 03-27"},
 		{"AddOn rebuilt to Mar, the bot's ACK not seen yet: mismatch", preRollFacts{Now: rollCT(t, "2026-12-14 11:01"), BarsContract: "MNQ 12-26", HaveOrder: true,
@@ -70,6 +70,9 @@ func TestPreRollVerdictAcrossTheDecemberRoll(t *testing.T) {
 		{"older AddOn, 12-10 00:00 (expiry 12-18 − 8d): fallback", preRollFacts{Now: rollCT(t, "2026-12-10 00:00"), BarsContract: "MNQ 12-26", FarSideBuild: "2026-12-05-b"}, true, "fallback_window", "2026-12-05-b"},
 		{"older AddOn, after the expiry: open", preRollFacts{Now: rollCT(t, "2026-12-19 10:00"), BarsContract: "MNQ 12-26", FarSideBuild: "2026-12-05-b"}, false, "open", ""},
 		{"older AddOn, nothing named: nothing to judge", preRollFacts{Now: rollCT(t, "2026-12-14 10:00"), FarSideBuild: ""}, false, "open", ""},
+		{"in-process roll: HELD until a restart (review P1)", preRollFacts{Now: rollCT(t, "2026-12-14 11:02"), BarsContract: "MNQ 03-27", RolledFrom: "MNQ 12-26", RolledAt: rollCT(t, "2026-12-14 10:42"), HaveOrder: true,
+			Order: ntwire.OrderContractFact{FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27", NextContract: "MNQ 06-27", NextRollAt: nt8RollJun27, ReceivedAt: rollCT(t, "2026-12-14 11:01")}, FarSideBuild: newBuild}, true, "post_roll", "restart"},
+		{"in-process roll, older AddOn: HELD too", preRollFacts{Now: rollCT(t, "2026-12-20 10:00"), BarsContract: "MNQ 03-27", RolledFrom: "MNQ 12-26", RolledAt: rollCT(t, "2026-12-14 10:42"), FarSideBuild: "2026-12-05-b"}, true, "post_roll", "MNQ 12-26"},
 	}
 	for _, c := range cases {
 		v := preRollVerdictAt(c.f)
@@ -154,15 +157,87 @@ func TestPreRollGateRefusesNewEntriesAtAdmission(t *testing.T) {
 		t.Fatalf("inside NT8's pre-roll window: must be REFUSED (rec.Error=%q)", rec.Error)
 	}
 
-	// NT8 switched AND the rebuild's ACK named March: entries resume by themselves.
+	// NT8 switched AND the rebuild's ACK named March — IN THIS PROCESS. Audit-fix
+	// review P1 (2026-12-08): the ring was purged and the mentor's seeded state
+	// (1m EMAs, trigger lines, stitched key levels) was built on December; nothing
+	// re-seeds it on a roll. Entries stay HELD (post_roll) until a restart — they
+	// do NOT reopen by themselves. (Before this round they did: RED.)
 	writeAck(t, w, "MNQ 03-27")
 	writeReport(t, w, ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27", NextContract: "MNQ 06-27", NextRollAtMs: far})
-	if rec, err, past := runDecisionGate(at, "open_long", "contract_preroll:"); !past {
-		t.Fatalf("bars and orders both on March: entries must resume (err=%v rec.Error=%q)", err, rec.Error)
+	if rec, _, past := runDecisionGate(at, "open_long", "contract_preroll:"); past || !strings.Contains(rec.Error, "post_roll") ||
+		!strings.Contains(rec.Error, "MNQ 12-26") || !strings.Contains(rec.Error, "MNQ 03-27") || !strings.Contains(rec.Error, "restart") {
+		t.Fatalf("an in-process roll: entries must stay HELD until a restart, naming both contracts (rec.Error=%q)", rec.Error)
 	}
 	h, ok := at.HealthContract(time.Now())
-	if !ok || h.Bars != "MNQ 03-27" || h.Orders != "MNQ 03-27" || !h.Match || h.Gate != "open" || h.NextContract != "MNQ 06-27" || h.ReportSource != "heartbeat" {
+	if !ok || h.Bars != "MNQ 03-27" || h.Orders != "MNQ 03-27" || !h.Match || h.Gate != "post_roll" || !h.EntriesBlocked || h.NextContract != "MNQ 06-27" || h.ReportSource != "heartbeat" {
 		t.Fatalf("health contract = %+v", h)
+	}
+
+	// A RESTART: a fresh process whose FIRST ACK names March is not a roll (no
+	// previous contract this process; the boot seed reads March) — entries pass.
+	at2, w2 := rollTrader(t, "roll-gate-1b")
+	writeAck(t, w2, "MNQ 03-27")
+	writeReport(t, w2, ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27", NextContract: "MNQ 06-27", NextRollAtMs: far})
+	if rec, err, past := runDecisionGate(at2, "open_long", "contract_preroll:"); !past {
+		t.Fatalf("after a restart on March: entries resume (err=%v rec.Error=%q)", err, rec.Error)
+	}
+}
+
+// Audit-fix review P1 + P3 (2026-12-08): the owner is told (1) once when an
+// in-process roll holds entries until a restart, and (2) once when NT8 has NOT
+// switched 12 h after its own table date (a pre_roll with no end is a silent
+// no-trade day otherwise). Box-level: two traders, one message each.
+//
+// RED before this round: neither push existed (only `mismatch` raised a P0).
+func TestContractRollAndOverduePreRollPushTheOwnerOnce(t *testing.T) {
+	rec, flush := installPush(t)
+	at, w := rollTrader(t, "roll-push-3")
+	t0 := time.Now()
+	rollAt := t0.Add(-13 * time.Hour)
+	// NT8's table date passed 13 h ago and NT8 still names December: pre_roll, overdue.
+	writeAck(t, w, "MNQ 12-26")
+	writeReport(t, w, ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 12-26", BarsContract: "MNQ 12-26",
+		NextContract: "MNQ 03-27", NextRollAtMs: rollAt.UnixMilli(), NextRollDate: "2026-12-14"}) // a real heartbeat frame: the AddOn proves its build
+	// 11 h after the table date: no push yet.
+	at.checkContractMismatch(rollAt.Add(11 * time.Hour))
+	flush()
+	if n := countContaining(rec.all(), "has not switched"); n != 0 {
+		t.Fatalf("11 h past NT8's table date: no overdue push yet, got %d", n)
+	}
+	at.checkContractMismatch(t0)
+	at.checkContractMismatch(t0.Add(time.Second))
+	at2, _ := pauseTrader(t)
+	at2.id, at2.store, at2.trader = "roll-push-4", at.store, at.trader
+	at2.checkContractMismatch(t0)
+	flush()
+	msgs := rec.all()
+	if n := countContaining(msgs, "has not switched"); n != 1 {
+		t.Fatalf("ONE overdue pre-roll push, got %d: %q", n, msgs)
+	}
+	if !strings.Contains(strings.Join(msgs, "\n"), "MNQ 03-27") || !strings.Contains(strings.Join(msgs, "\n"), "held") {
+		t.Fatalf("the overdue push must name the next contract and say entries are held: %q", msgs)
+	}
+
+	// NT8 switches and the bars follow in THIS process: post_roll, one push saying restart.
+	writeAck(t, w, "MNQ 03-27")
+	w.srv.NoteOrderContractForTest(ntwire.ContractReport{Symbol: "MNQ", FrontMonth: "MNQ 03-27", BarsContract: "MNQ 03-27",
+		NextContract: "MNQ 06-27", NextRollAtMs: t0.Add(90 * 24 * time.Hour).UnixMilli()}, "heartbeat", t0)
+	at.checkContractMismatch(t0.Add(2 * time.Second))
+	at.checkContractMismatch(t0.Add(time.Minute))
+	at2.checkContractMismatch(t0.Add(time.Minute))
+	flush()
+	msgs = rec.all()
+	if n := countContaining(msgs, "Contract rolled"); n != 1 {
+		t.Fatalf("ONE post-roll push, got %d: %q", n, msgs)
+	}
+	var pr string
+	for _, m := range msgs {
+		if strings.Contains(m, "Contract rolled") {
+			pr = m
+		}
+	}
+	if !strings.Contains(pr, "MNQ 12-26") || !strings.Contains(pr, "MNQ 03-27") || !strings.Contains(pr, "restart") || !strings.Contains(pr, "held") {
+		t.Fatalf("the post-roll push must name both contracts and say entries are held until a restart: %q", pr)
 	}
 }
 

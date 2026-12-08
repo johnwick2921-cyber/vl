@@ -72,6 +72,12 @@ submits a LIMIT exit at that price instead — the Go side owns the timing and
 sends the market fallback as a later `close_position` frame WITHOUT
 `limit_price`, whose Flatten cancels the resting limit.
 
+**Contract (AddOn `2026-12-07-a`):** the close acts on every contract of the
+root the account HOLDS or WORKS (see "Exits act on the HELD contract" below),
+and that flatten is **side-agnostic**: with a December long and a March short
+both open, one `close_position` for either side flattens both. Be flat across
+NT8's rollover; no bot position is meant to straddle it.
+
 ```json
 {
   "type": "close_position",
@@ -1004,7 +1010,11 @@ position. `PROTOCOL_VERSION` stays 3; every change is ADDITIVE.
   named account holds a position on, then every contract it has working orders
   on; the front month only when it holds and works nothing
   (`VLContractRoll.CloseContracts`). A front month NT8 cannot resolve no longer
-  refuses a close by itself. A limit exit (`limit_price`) is placed only when ONE
+  refuses a close by itself. The flatten is SIDE-AGNOSTIC across those contracts:
+  a December LONG plus a March SHORT, closed by one `close_position`, flattens
+  BOTH (NT8's `Account.Flatten` takes instruments, not sides). Operational rule:
+  be flat across NT8's switch, so no bot position straddles it (0 of 1449 closed
+  positions since 2026-09-21 were held > 24 h; max 10.9 h). A limit exit (`limit_price`) is placed only when ONE
   contract is held; two held months take the market flatten of all of them.
 - `place_protective_stop`: on the contract held on the position's side (two
   months on that side: the one whose quantity equals the request, else the older
@@ -1022,6 +1032,10 @@ position. `PROTOCOL_VERSION` stays 3; every change is ADDITIVE.
   names the contract the subscriptions are on, it rebuilds (WARN `CONTRACT ROLL`),
   and that rebuild's ACK names the new contract (Go's roll wave then purges the
   ring and reseeds, as since 2026-09-10).
+- A rebuild that MOVES the contract does not carry the old contract's dedup
+  cursor (`LastEmittedTimeUtcMs`) onto the new request: the new contract's whole
+  historical replay is emitted (Go has just purged its ring). A same-contract
+  rebuild keeps the cursor (no duplicates). Harness K6 (audit-fix 2026-12-08).
 - Additive fields: `front_month` (the contract an order resolves to at that
   instant), `next_contract`, `next_roll_at_ms` (the NT8 PC's LOCAL midnight of the
   rollover date, UTC epoch ms — NT8 compares that date with `DateTime.Now`),
@@ -1043,8 +1057,15 @@ For an AddOn ≥ `MinAddonBuildContractRoll` (`2026-12-07-a`) NEW entries are
 refused (exits, stops, closes never ask): while no ACK has named the bars
 contract or no fresh report (≤ 95 s) has named the order contract; while they
 differ; and from **24 h** before NT8's next rollover until the bars and the orders
-both name the new contract — then NT8's next rollover is the following quarter
-and entries resume by themselves. Below that build (or when NT8 names no next
+both name the new contract. A roll the running Go process OBSERVED (an ACK naming
+a different contract than the previous one this process) then holds new entries
+in state `post_roll` until a restart (audit-fix review P1, 2026-12-08): the ring
+was purged and the mentor state was seeded on the old contract, and only a boot
+re-seeds it; a process whose first ACK names the new contract is not a roll and
+opens normally. One P0 `contract_mismatch` push (event `post_roll|…`) says
+"Contract rolled — new entries held until the bot is restarted"; a `pre_roll`
+still standing 12 h after NT8's table date pushes once (event
+`pre_roll_overdue|…`). Below that build (or when NT8 names no next
 rollover) a date window on the bars contract applies: third-Friday expiry − 8
 days through the expiry day. A mismatch that outlives 2 minutes raises the P0
 `contract_mismatch` (one owner push per episode, box-level). The boot line
