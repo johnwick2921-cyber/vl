@@ -426,6 +426,40 @@ class Program
               "K6 roll rebuild: every offered March bar is emitted (121 of 121; the December cursor is NOT carried)");
         m6.DisposeAll();
         VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+
+        // K7 — audit-fix R3 F3 (2026-12-08-a): Thu 12-10, NT8 refuses its rolling name
+        // and Resolve's DATE-RULE fallback names MNQ 03-27 while NT8's own front month
+        // is still December. That is NOT a roll: no rebuild, no ACK, the bars stay on
+        // December (one WARN). The ACK names its source so Go can tell.
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 12-26";
+        var f7 = new List<(string, Dictionary<string, object>)>();
+        var l7 = new List<string>();
+        var m7 = new VLBarsSubscriptionManager((t, p) => f7.Add((t, p)), s => l7.Add("I " + s), s => l7.Add("W " + s));
+        SubscribeTfs(m7, "MNQ", 500, "1m");
+        Func<int> acks7 = () => f7.Count(f => f.Item1 == "subscribed");
+        Check(acks7() == 1 && S(f7.First(f => f.Item1 == "subscribed").Item2, "front_source") == "rolling->MNQ 12-26",
+              "K7 the ACK carries front_source (NT8's own front month)");
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        VLInstrumentLookup.HowForTest = "date-rule-fallback";
+        Advance(61_000);
+        int created7 = NinjaTrader.Data.BarsRequest.Created.Count;
+        Check(!m7.CheckFrontMonthRoll(fakeNow), "K7 a DATE-RULE fallback naming MNQ 03-27 is not a roll: CheckFrontMonthRoll does not rebuild");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created7 && acks7() == 1 && m7.SubscribedContract("MNQ") == "MNQ 12-26",
+              "K7 no rebuild, no ACK, the bars stay on MNQ 12-26");
+        Check(l7.Count(l => l.StartsWith("W ") && l.Contains("DATE-RULE FALLBACK")) == 1, "K7 said once (WARN names the fallback)");
+        Advance(61_000);
+        Check(!m7.CheckFrontMonthRoll(fakeNow) && l7.Count(l => l.Contains("DATE-RULE FALLBACK")) == 1, "K7 a minute later: still no roll, not re-said");
+        // NT8's own table now names March (Mon 12-14 ~10:30 CT): the roll happens.
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 03-27";
+        Advance(61_000);
+        Check(m7.CheckFrontMonthRoll(fakeNow) && m7.SubscribedContract("MNQ") == "MNQ 03-27" && acks7() == 2
+              && S(f7.Last(f => f.Item1 == "subscribed").Item2, "front_source") == "rolling->MNQ 03-27",
+              "K7 NT8's own front month moves: rebuild, ACK names MNQ 03-27 with its source");
+        m7.DisposeAll();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->stub";
     }
 
     static int Main()

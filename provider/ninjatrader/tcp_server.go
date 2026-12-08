@@ -2760,12 +2760,12 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.logger.Warn("tcp_server: bad subscribed payload", "err", err)
 				continue
 			}
-			s.logger.Info("tcp_server: subscription ACK", "symbol", p.Symbol, "contract", p.ResolvedContract)
+			s.logger.Info("tcp_server: subscription ACK", "symbol", p.Symbol, "contract", p.ResolvedContract, "front_source", nonEmpty(p.FrontSource, "n/a"))
 			// ROLL WAVE — this ACK is the ONE frame that names the contract.
 			// observeContract records the subscription state AND detects a
 			// roll (a different name than last time → purge, record, notify).
 			ackAt := time.Now()
-			s.observeContract(p.Symbol, p.ResolvedContract, ackAt)
+			s.observeContractFrom(p.Symbol, p.ResolvedContract, p.FrontSource, ackAt)
 			// CONTRACT ROLL (2026-12-07-a): a new AddOn's ACK also reports the front
 			// month and NT8's next rollover (an older one sends neither: no fact).
 			if p.FrontMonth != "" {

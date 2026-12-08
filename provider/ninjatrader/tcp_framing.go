@@ -329,6 +329,13 @@ type SubscribedPayload struct {
 	NextContract string `json:"next_contract,omitempty"`
 	NextRollAtMs int64  `json:"next_roll_at_ms,omitempty"`
 	NextRollDate string `json:"next_roll_date,omitempty"`
+	// FrontSource (audit-fix R3 F3, AddOn 2026-12-08-a, additive): HOW the AddOn
+	// resolved ResolvedContract — "rolling->MNQ 03-27" = NT8's own front month
+	// (its rolling name + MasterInstrument rollover expiry), "date-rule-fallback"
+	// = NT8 refused that and the AddOn's expiry-minus-8 date rule named it.
+	// "" = an older AddOn (cannot tell). Go latches post_roll only on a roll
+	// whose ACK NT8's table named (trader/contract_preroll.go).
+	FrontSource string `json:"front_source,omitempty"`
 }
 
 // ContractReport is one row of the heartbeat's `contracts` list (CONTRACT ROLL,

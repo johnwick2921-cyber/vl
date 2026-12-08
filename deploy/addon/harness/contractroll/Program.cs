@@ -57,6 +57,11 @@ static class Program
         Eq("F2 same", false, VLContractRoll.FrontMonthMoved("MNQ 12-26", "MNQ 12-26"));
         Eq("F3 front unknown: no rebuild", false, VLContractRoll.FrontMonthMoved("MNQ 12-26", null));
         Eq("F4 nothing subscribed: no rebuild", false, VLContractRoll.FrontMonthMoved("", "MNQ 03-27"));
+        // audit-fix R3 F3: only NT8's OWN front month triggers the rebuild.
+        Eq("F5 NT8's table moved: roll", true, VLContractRoll.RollTrigger("MNQ 12-26", "MNQ 03-27", "rolling->MNQ 03-27"));
+        Eq("F6 date-rule fallback names March on Thu 12-10: NOT a roll", false, VLContractRoll.RollTrigger("MNQ 12-26", "MNQ 03-27", "date-rule-fallback"));
+        Eq("F7 unknown source: NOT a roll", false, VLContractRoll.RollTrigger("MNQ 12-26", "MNQ 03-27", null));
+        Eq("F8 bare 'rolling' is NT8's", true, VLContractRoll.FromNT8Table("rolling"));
 
         // ---- R: NT8's rollover table (MNQ rows from NinjaTrader.sqlite, 2026-12-07) ----
         var rows = new List<VLRolloverRow>

@@ -15,9 +15,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         // to (NT8 moves it on its rollover date) and its next-roll answer.
         public static string FrontMonthSuffixForTest = "12-26";
         public static bool NextRollKnownForTest = true;
+        // audit-fix R3 F3: how Resolve says it found the front month ("rolling->…" =
+        // NT8's own table; "date-rule-fallback" = the AddOn's date rule).
+        public static string HowForTest = "rolling->stub";
         public static Instrument Resolve(string symbol, Action<string> logWarn, out string how)
         {
-            how = "stub";
+            how = HowForTest;
             return new Instrument
             {
                 FullName = symbol + " " + FrontMonthSuffixForTest,

@@ -76,6 +76,9 @@ type preRollFacts struct {
 	// (ntwire.ContractFact.Previous/RolledAt; "" / zero = no roll this process).
 	RolledFrom string
 	RolledAt   time.Time
+	// RollSource (audit-fix R3 F3): how the AddOn resolved the contract it rolled
+	// TO (ntwire.ContractFact.RollSource).
+	RollSource string
 }
 
 // preRollVerdict is the gate's answer. State is one word for /api/health and
@@ -101,7 +104,12 @@ func preRollVerdictAt(f preRollFacts) preRollVerdict {
 	// only on depth missing at seed time). A restart re-derives all of it on the
 	// new contract, and its first ACK is not a roll (no previous value). Before this
 	// round the gate reopened by itself the moment bars and orders both named March.
-	if strings.TrimSpace(f.RolledFrom) != "" && !f.RolledAt.IsZero() {
+	// AUDIT-FIX R3 F3: only a roll NT8's OWN table named latches. The AddOn's
+	// date-rule fallback (expiry minus 8 days) names the next month from Thu
+	// 12-10 while NT8's switch is Mon 12-14; a fallback-named ACK is not NT8
+	// rolling and must not hold every entry until a restart. An older AddOn's
+	// ACK (no front_source) cannot tell and keeps the fail-closed latch.
+	if strings.TrimSpace(f.RolledFrom) != "" && !f.RolledAt.IsZero() && ntwire.RollFromNT8Table(f.RollSource) {
 		return preRollVerdict{true, "post_roll", fmt.Sprintf("the bars rolled %s → %s in this process (%s CT); the ring and the mentor state were seeded on %s — new entries are held until the bot is restarted (the restart re-seeds on %s)",
 			f.RolledFrom, nonEmptyStr(f.BarsContract, "n/a"), f.RolledAt.In(kernel.CTLocation()).Format("Mon 01-02 15:04:05"), f.RolledFrom, nonEmptyStr(f.BarsContract, "the new contract"))}
 	}
@@ -178,7 +186,7 @@ var contractFactsFn = func(at *AutoTrader) (preRollFacts, bool) {
 	f := preRollFacts{Symbol: sym, HaveOrder: haveOrder, Order: order, FarSideBuild: build}
 	if haveBars {
 		f.BarsContract = bars.Contract
-		f.RolledFrom, f.RolledAt = bars.Previous, bars.RolledAt
+		f.RolledFrom, f.RolledAt, f.RollSource = bars.Previous, bars.RolledAt, bars.RollSource
 	}
 	return f, true
 }

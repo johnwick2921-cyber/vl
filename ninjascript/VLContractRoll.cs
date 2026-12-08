@@ -179,6 +179,25 @@ namespace NinjaTrader.NinjaScript.AddOns
             return !Same(subscribed, front);
         }
 
+        /// <summary>FromNT8Table (audit-fix R3 F3, AddOn 2026-12-08-a): true when
+        /// VLInstrumentLookup.Resolve named the contract from NT8's OWN front month
+        /// (its rolling name + MasterInstrument rollover expiry: how = "rolling" or
+        /// "rolling->MNQ 03-27"); false for the date-rule fallback ("date-rule-fallback",
+        /// expiry minus 8 days) or anything else.</summary>
+        public static bool FromNT8Table(string how)
+        {
+            return !string.IsNullOrEmpty(how) && how.Trim().StartsWith("rolling", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>RollTrigger (audit-fix R3 F3): the watchdog rebuilds onto a new
+        /// front month ONLY when NT8's own table named it. The date-rule fallback names
+        /// MNQ 03-27 from Thu 12-10 while NT8 switches on Mon 12-14; acting on it moved
+        /// the bars early and Go held every entry until a restart.</summary>
+        public static bool RollTrigger(string subscribed, string front, string how)
+        {
+            return FromNT8Table(how) && FrontMonthMoved(subscribed, front);
+        }
+
         /// <summary>
         /// NextRollover: the row of NT8's rollover table for the FIRST contract month
         /// after the one NT8 trades now (<paramref name="frontContractMonth"/>) — the

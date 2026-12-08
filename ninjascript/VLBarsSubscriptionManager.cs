@@ -301,7 +301,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // symbol-level ack.
             // The ACK names the contract NT8 RESOLVED (from its expiry), never the
             // rolling literal — Go keys the roll detection on this name.
-            SendSubscribedAck(symbol, instrument);
+            SendSubscribedAck(symbol, instrument, how);
         }
 
         /// <summary>
@@ -315,7 +315,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         /// next_roll_date (NT8's own rollover table: when the NEXT contract becomes
         /// front). A next roll NT8 cannot name is omitted, never guessed.
         /// </summary>
-        private void SendSubscribedAck(string symbol, Instrument instrument)
+        private void SendSubscribedAck(string symbol, Instrument instrument, string how)
         {
             string name = VLInstrumentLookup.ContractName(instrument);
             var ack = new Dictionary<string, object>
@@ -323,6 +323,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 ["symbol"]            = symbol,
                 ["resolved_contract"] = name,
                 ["front_month"]       = name,
+                // audit-fix R3 F3 (2026-12-08-a): HOW the contract was resolved —
+                // "rolling->…" = NT8's own front month, "date-rule-fallback" = the
+                // AddOn's date rule. Go latches its post-roll hold only on NT8's.
+                ["front_source"]      = how ?? "",
             };
             try
             {
@@ -772,7 +776,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             // symbol, sent after the lock — the rebuild re-resolves the front month,
             // and before this wave it told Go nothing, so a rebuild that moved the
             // feed to the next contract was invisible to the bot.
-            var acks = new List<KeyValuePair<string, Instrument>>();
+            var acks = new List<KeyValuePair<string, KeyValuePair<Instrument, string>>>();
             lock (subsLock)
             {
                 var toRecreate = new List<BarsRequestEntry>(active.Values);
@@ -817,7 +821,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                     bool seen = false;
                     foreach (var a in acks) if (string.Equals(a.Key, entry.Symbol, StringComparison.OrdinalIgnoreCase)) { seen = true; break; }
-                    if (!seen) acks.Add(new KeyValuePair<string, Instrument>(entry.Symbol, instrument));
+                    if (!seen) acks.Add(new KeyValuePair<string, KeyValuePair<Instrument, string>>(entry.Symbol, new KeyValuePair<Instrument, string>(instrument, how)));
                     if (rolled)
                     {
                         logWarn("VLBarsSubscriptionManager: reconnect — " + entry.Key + " moved " + was + " -> " + now
@@ -826,7 +830,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     }
                 }
             }
-            foreach (var a in acks) SendSubscribedAck(a.Key, a.Value);
+            foreach (var a in acks) SendSubscribedAck(a.Key, a.Value.Key, a.Value.Value);
         }
 
         // ==============================================================
@@ -841,6 +845,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // and sends the subscribed ACK naming the new contract).
         private const long ROLL_CHECK_PERIOD_MS = 60000L;
         private long lastRollCheckUtcMs = 0;
+        private string lastFallbackRollWarn = null; // audit-fix R3 F3: one WARN per (symbol, fallback name)
 
         /// <summary>Returns true when it started a rebuild (the watchdog tick then
         /// ends; the rebuild's own results are observed on later ticks).</summary>
@@ -861,14 +866,28 @@ namespace NinjaTrader.NinjaScript.AddOns
             foreach (var kv in subscribed)
             {
                 string front = null;
+                string how = null;
                 try
                 {
-                    string how;
                     var ins = VLInstrumentLookup.Resolve(kv.Key, null, out how);
                     front = ins != null ? VLInstrumentLookup.ContractName(ins) : null;
                 }
                 catch { front = null; }
-                if (VLContractRoll.FrontMonthMoved(kv.Value, front))
+                // audit-fix R3 F3 (2026-12-08-a): only NT8's OWN front month moves the
+                // bars. The date-rule fallback (expiry minus 8) names the next month days
+                // before NT8 switches; it is said once per (symbol, name), never acted on.
+                if (VLContractRoll.FrontMonthMoved(kv.Value, front) && !VLContractRoll.FromNT8Table(how))
+                {
+                    string k = kv.Key + "|" + front;
+                    if (!string.Equals(lastFallbackRollWarn, k, StringComparison.Ordinal))
+                    {
+                        lastFallbackRollWarn = k;
+                        logWarn("VLBarsSubscriptionManager: front month for " + kv.Key + " reads " + front + " but from the DATE-RULE FALLBACK ("
+                                + (how ?? "n/a") + "), not NT8's own rollover table — NOT a roll; the bars stay on " + kv.Value);
+                    }
+                    continue;
+                }
+                if (VLContractRoll.RollTrigger(kv.Value, front, how))
                 {
                     logWarn("VLBarsSubscriptionManager: CONTRACT ROLL — NT8's front month for " + kv.Key + " is now " + front
                             + " but the bars are on " + kv.Value + "; rebuilding every subscription (the rebuild's subscribed ACK names "

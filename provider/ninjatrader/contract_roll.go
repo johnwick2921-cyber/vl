@@ -34,6 +34,10 @@ type ContractFact struct {
 	ReceivedAt time.Time // when that ACK arrived
 	Previous   string    // the contract before the last roll ("" if never rolled this process)
 	RolledAt   time.Time // zero if no roll observed this process
+	// RollSource (audit-fix R3 F3): the roll ACK's front_source — how the AddOn
+	// resolved the NEW contract ("rolling->…" = NT8's table, "date-rule-fallback",
+	// "" = an older AddOn that does not say). Empty when no roll was observed.
+	RollSource string
 }
 
 // CurrentContract returns the contract the AddOn most recently named for a
@@ -53,7 +57,7 @@ func (s *TCPServer) CurrentContract(symbol string) (ContractFact, bool) {
 	f := ContractFact{Contract: st.Contract, Source: "subscribed", ReceivedAt: st.UpdatedAt}
 	s.rollMu.RLock()
 	if r, ok := s.rolls[key]; ok {
-		f.Previous, f.RolledAt = r.from, r.at
+		f.Previous, f.RolledAt, f.RollSource = r.from, r.at, r.source
 	}
 	s.rollMu.RUnlock()
 	return f, true
@@ -64,6 +68,7 @@ func (s *TCPServer) CurrentContract(symbol string) (ContractFact, bool) {
 type rollEvent struct {
 	from, to string
 	at       time.Time
+	source   string // the roll ACK's front_source (audit-fix R3 F3)
 }
 
 // RollListener is called ONCE per observed roll, after the ring for that
@@ -104,6 +109,14 @@ func OnContractRoll(fn RollListener) {
 // nothing. The first ACK of a process is not a roll either: there is no
 // previous value to have rolled from.
 func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
+	s.observeContractFrom(symbol, contract, "", at)
+}
+
+// observeContractFrom is observeContract with the ACK's front_source (how the
+// AddOn resolved the contract — audit-fix R3 F3), recorded on the roll event so
+// the pre-roll gate can tell NT8's own rollover from the AddOn's date-rule
+// fallback. "" = an older AddOn that does not say.
+func (s *TCPServer) observeContractFrom(symbol, contract, source string, at time.Time) {
 	key := strings.ToUpper(strings.TrimSpace(symbol))
 	contract = strings.TrimSpace(contract)
 	if key == "" || contract == "" {
@@ -133,7 +146,7 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 		s.ringRollMu.Unlock()
 		return
 	}
-	s.rolls[key] = rollEvent{from: prev, to: contract, at: at}
+	s.rolls[key] = rollEvent{from: prev, to: contract, at: at, source: strings.TrimSpace(source)}
 	s.rollMu.Unlock()
 
 	purged := 0
@@ -145,7 +158,8 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 	histContracts.reset(key) // ... and so did the seed it was built from
 	// A9 — loud, with both symbols and the timestamp, every time.
 	s.logger.Warn("📜 CONTRACT ROLLED — ring purged; the retired contract's bars stay in the store as history and are filtered, never deleted",
-		"symbol", key, "from", prev, "to", contract, "at", at.Format(time.RFC3339), "ring_bars_purged", purged)
+		"symbol", key, "from", prev, "to", contract, "at", at.Format(time.RFC3339), "ring_bars_purged", purged,
+		"front_source", nonEmpty(source, "n/a (older AddOn)"))
 
 	rollListenersMu.RLock()
 	ls := append([]RollListener(nil), rollListeners...)
@@ -242,6 +256,16 @@ func (s *TCPServer) NoteOrderContractForTest(r ContractReport, source string, at
 // observeContract (fixtures in other packages).
 func (s *TCPServer) ObserveContractForTest(symbol, contract string, at time.Time) {
 	s.observeContract(symbol, contract, at)
+}
+
+// RollFromNT8Table reports whether a roll ACK's front_source names NT8's OWN
+// front month (the rolling name + MasterInstrument rollover expiry, "rolling…")
+// rather than the AddOn's date-rule fallback. "" (an older AddOn that does not
+// say) reads TRUE — fail closed: the post-roll hold stays as it was before the
+// field existed (audit-fix R3 F3).
+func RollFromNT8Table(source string) bool {
+	src := strings.ToLower(strings.TrimSpace(source))
+	return src == "" || strings.HasPrefix(src, "rolling")
 }
 
 // EnqueueBarUpdateForTest posts one bar_update through the PRODUCTION enqueue
