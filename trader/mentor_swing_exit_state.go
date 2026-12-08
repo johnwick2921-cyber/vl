@@ -218,11 +218,15 @@ func (at *AutoTrader) mentorSwingApplyBE(nt *ntTrader.TCPTrader, r store.ArmedOr
 	}
 	side := arm.Side
 	beStop := at.mentorSwingBEStop(arm) // m472 A5: arm.Entry + the be_offset_ticks knob (0 = arm.Entry)
+	exitedAny := false
 	for _, leg := range legs {
 		err := at.mentorMoveLegStop(nt, side, leg, beStop)
 		switch {
 		case errors.Is(err, errMentorStopThroughMarket):
-			return false, true
+			// P1-B: only THIS leg exited (its own size); a sibling leg is
+			// moved (or exited) on its own.
+			exitedAny = true
+			continue
 		case errors.Is(err, errMentorStopBrokerTighter):
 			applied = true // the broker is already past BE
 			continue
@@ -240,6 +244,9 @@ func (at *AutoTrader) mentorSwingApplyBE(nt *ntTrader.TCPTrader, r store.ArmedOr
 		lp.Pos.ArmedBE = true
 		lp.Pos.Stop = beStop
 		at.mentorExitMu.Unlock()
+	}
+	if exitedAny && !applied {
+		return false, true // every leg's BE was through the market: the BE exit happened
 	}
 	return applied, false
 }

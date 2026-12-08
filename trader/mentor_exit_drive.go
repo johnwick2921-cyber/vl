@@ -160,12 +160,23 @@ func (at *AutoTrader) mentorExitDrive(bars []market.Kline) {
 			continue
 		}
 		p.FlatReads = 0
+		// P1-B (audit 2026-12-07): a plan acts ONLY while its OWN orders stand
+		// at the broker. An open SIDE proves nothing about THIS plan — the
+		// 12-06 19:46:20 PLH short kept the side open for the stopped-out BOX
+		// plan, which then latched the new lot (I7) and flattened it (19:52).
+		own := at.mentorPlanOwnOrders(nt, p)
+		if at.mentorPlanOrphaned(p, own) {
+			continue
+		}
 		// I7 fail-safe: the broker's own snapshot shows the side reduced to the
 		// runner's qty (leg 1 gone) while leg 1's TP receipt never arrived — a
 		// parked/failed/no-owner close. Latch Scaled with the SAME next-candle
-		// rule; NEVER latch on a price guess alone.
+		// rule; NEVER latch on a price guess alone. P1-B: the side quantity is
+		// shared with every other position on the side, so the latch also needs
+		// THIS plan's own book evidence (leg 1's orders gone, the runner's stop
+		// standing).
 		if qtyOK {
-			at.mentorLatchLeg1GoneIfRunnerRemains(p, openQty[p.Pos.Side])
+			at.mentorLatchLeg1GoneIfRunnerRemains(p, openQty[p.Pos.Side], own)
 		}
 		// X8 @18:02–18:14: a position entered on the 2m trails on CLOSED 2m
 		// candles — the same buckets the exec-2m ISB read built.
@@ -445,17 +456,110 @@ func (at *AutoTrader) mentorOpenQtyForDrive() (map[string]float64, bool) {
 // receipt never arrived (a parked/failed/no-owner close). Only for a SPLIT with
 // a live runner; never latches on a price guess. Uses the same next-candle latch
 // (Leg1ExitedAtMs = now) as the receipt path.
-func (at *AutoTrader) mentorLatchLeg1GoneIfRunnerRemains(p *mentorLivePos, qty float64) {
+func (at *AutoTrader) mentorLatchLeg1GoneIfRunnerRemains(p *mentorLivePos, qty float64, own mentorOwnOrders) {
 	if p == nil || p.Legs[0].Wire != 1 || p.Pos.Leg2 <= 0 {
 		return // single bracket or no runner — nothing to latch
 	}
 	if qty <= 0 || qty > float64(p.Pos.Leg2) {
 		return // side flat (handled above) or leg 1 still present
 	}
+	// P1-B: the side qty can be ANOTHER position's (12-06 19:47: "qty 1 ≤
+	// runner 1" was the new PLH lot, not the BOX runner). Latch only on this
+	// plan's OWN evidence in a fresh book: leg 1's -sl/-tp gone AND the
+	// runner's own stop (-sl2/-sl3) still standing.
+	sig := p.Legs[0].SignalID
+	if !own.known || own.has(sig+"-sl") || own.has(sig+"-tp") || !(own.has(sig+"-sl2") || own.has(sig+"-sl3")) {
+		at.mentorCount("leg1_gone_latch_refused_no_own_evidence")
+		return
+	}
 	if at.mentorLatchLeg1Scaled(p.Legs[0].SignalID, mentorClockNow().UnixMilli()) {
 		at.mentorCount("leg1_at_target")
 		at.logInfof("🧑‍🏫 mentor leg 1 gone on the broker snapshot (qty %.0f ≤ runner %d) — Scaled latched [I7]", qty, p.Pos.Leg2)
 	}
+}
+
+// ── P1-B (audit 2026-12-07): THE PLAN'S OWN ORDERS ──────────────────────────
+
+// mentorOwnOrdersGrace: a book received sooner than this after the plan was
+// registered may predate the entry's bracket — it never proves "orphaned".
+const mentorOwnOrdersGrace = 5 * time.Second
+
+// mentorOwnOrders is one plan's own bracket orders as a FRESH broker book
+// shows them. known=false: no fresh book, or one too close to the plan's
+// registration to judge — never a confident "gone".
+type mentorOwnOrders struct {
+	known bool
+	live  map[string]bool // own order name (<signal>-sl … -tp3) → standing (not terminal)
+}
+
+func (o mentorOwnOrders) has(name string) bool { return o.live[name] }
+func (o mentorOwnOrders) any() bool         { return len(o.live) > 0 }
+
+// mentorOwnOrderSuffixes are the only names an entry bracket's orders carry at
+// the AddOn (-sl/-tp leg 1 or the single bracket, -sl2/-tp2, -sl3/-tp3).
+var mentorOwnOrderSuffixes = []string{"-sl", "-tp", "-sl2", "-tp2", "-sl3", "-tp3"}
+
+// mentorPlanOwnOrders reads the plan's own orders from the broker book (the
+// F1 book seam). Every order keyed by the plan's signal counts while it is not
+// terminal — a dying (cancel in flight) order still stands.
+func (at *AutoTrader) mentorPlanOwnOrders(nt *ntTrader.TCPTrader, p *mentorLivePos) mentorOwnOrders {
+	if at == nil || p == nil {
+		return mentorOwnOrders{}
+	}
+	sig := p.Legs[0].SignalID
+	if sig == "" {
+		return mentorOwnOrders{}
+	}
+	book, recvAt, ok := mentorStopBook(nt)
+	if !ok || recvAt.IsZero() || mentorClockNow().Sub(recvAt) > snapshotMaxAge() {
+		return mentorOwnOrders{}
+	}
+	if !p.RegisteredAt.IsZero() && !recvAt.After(p.RegisteredAt.Add(mentorOwnOrdersGrace)) {
+		return mentorOwnOrders{}
+	}
+	out := mentorOwnOrders{known: true, live: map[string]bool{}}
+	for _, o := range book.Orders {
+		for _, suf := range mentorOwnOrderSuffixes {
+			if o.Name == sig+suf {
+				if o.Liveness() != ntwire.LivenessTerminal {
+					out.live[o.Name] = true
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// mentorPlanOrphaned is the own-orders gate: true = the plan must take NO
+// action on this candle. A fresh book holding none of the plan's own orders
+// means the plan's position is gone at NT8 whatever the side shows (its stop
+// or target filled, or a flatten cancelled them); the plan is skipped, and
+// dropped from the drive on the second consecutive such read (one book can
+// race a re-bracket). An unknown book proves nothing: the per-action guards
+// (the broker-judged stop move, which refuses on a stale book) still apply.
+func (at *AutoTrader) mentorPlanOrphaned(p *mentorLivePos, own mentorOwnOrders) bool {
+	if p == nil {
+		return false
+	}
+	if !own.known || own.any() {
+		p.OrphanReads = 0
+		return false
+	}
+	p.OrphanReads++
+	at.mentorCount("exit_drive_plan_no_own_orders")
+	if !p.OrphanLogged {
+		p.OrphanLogged = true
+		at.logWarnf("🧑‍🏫 mentor exit plan %s (%s %s, %d contracts) has NO own orders at NT8 (fresh book) — it acts on nothing; the open %s side belongs to another position [P1-B]",
+			p.Legs[0].SignalID, p.Pos.Origin, p.Pos.Side, p.Pos.Contracts, p.Pos.Side)
+	}
+	if p.OrphanReads >= 2 {
+		at.mentorUnregisterLivePos(p.Legs[0].SignalID)
+		at.mentorCount("exit_drive_plan_orphan_dropped")
+		at.logInfof("🧑‍🏫 mentor exit plan %s (%s %s) dropped — no own orders at NT8 on two fresh books [P1-B]",
+			p.Legs[0].SignalID, p.Pos.Origin, p.Pos.Side)
+	}
+	return true
 }
 
 // mentorExitDrivePos drives ONE position on one closed candle (c/h/l).
@@ -699,12 +803,11 @@ func (at *AutoTrader) mentorExitDrivePos(nt *ntTrader.TCPTrader, p *mentorLivePo
 					continue
 				}
 				if errors.Is(err, errMentorStopThroughMarket) {
-					// m198 #43-B: the wrong-side BE closed the WHOLE symbol at
-					// market (the close wire is a full flatten) — the position
-					// is flat, so every remaining leg would be a redundant close
-					// on an already-flat position. Stop the pass.
+					// m198 #43-B, narrowed by P1-B: the wrong-side BE exited
+					// THIS leg only (its own size) — a sibling leg still has its
+					// own stop at the broker and is moved (or exited) on its own.
 					at.mentorCount("stop_move_skipped_leg_closed")
-					return
+					continue
 				}
 				if !mentorMoveApplied(err) {
 					if !mentorMoveErrAlreadyLogged(err) {
@@ -863,9 +966,11 @@ var mentorCloseLegAtMarketWire = func(at *AutoTrader, nt *ntTrader.TCPTrader, si
 	}
 	switch strings.ToLower(strings.TrimSpace(side)) {
 	case "long":
+		nt.NoteBotSideClose("long") // P1-B: the receipt is the bot's own exit, not 'manual'
 		_, err := nt.CloseLong(at.futuresSymbol(), float64(qty))
 		return err
 	case "short":
+		nt.NoteBotSideClose("short") // P1-B: the receipt is the bot's own exit, not 'manual'
 		_, err := nt.CloseShort(at.futuresSymbol(), float64(qty))
 		return err
 	}
@@ -894,32 +999,30 @@ func (at *AutoTrader) mentorMoveLegStop(nt *ntTrader.TCPTrader, side string, leg
 		at.mentorCount("widen_refused")
 		return fmt.Errorf("mentor leg stop move refused: %s", why)
 	}
-	// P0 stop-move-wrong-side (2026-10-21, c6cdfdc3): BEFORE any move_stop, read
+	// P1-B (audit 2026-12-07): the leg's OWN stop must stand at the broker in a
+	// fresh book BEFORE anything is sent for it — a move OR a through-the-
+	// market exit. The wrong-side close used to run FIRST, so a dead plan whose
+	// orders were long gone (12-06 19:52, signal ab0a0471 leg 2) closed the
+	// account's new position at market; the broker judge would have refused.
+	if err := at.mentorJudgeAgainstBroker(nt, side, leg, newStop); err != nil {
+		return err
+	}
+	// P0 stop-move-wrong-side (2026-10-21, c6cdfdc3): before any move_stop, read
 	// the freshest 1m close. A stop through the market (short: newStop <= price;
 	// long: newStop >= price) is refused by NT8 or triggers immediately — the
-	// exit has effectively happened, so CLOSE the leg at market (reduce-only)
-	// instead of sending. A stale price keeps today's behaviour (send), logged.
+	// exit has effectively happened, so EXIT THE LEG at market instead of
+	// sending. P1-B: only the leg's own size (mentorExitLegThroughMarket). A
+	// stale price keeps today's behaviour (send), logged.
 	if price, fresh := mentorLatestPriceSeam(at); fresh {
 		if mentorStopMoveWrongSide(side, newStop, price) {
 			at.mentorCount("stop_move_through_market_close")
-			at.logWarnf("🧑‍🏫 mentor stop move %s leg %d → %.2f is through the market (price %.2f) — closing the leg at market instead (= the BE exit)",
-				leg.SignalID, leg.Wire, newStop, price)
-			if err := mentorCloseLegAtMarketWire(at, nt, side, leg.Qty); err != nil {
-				at.mentorCount("close_failed")
-				return err
-			}
-			at.mentorCount("close_sent")
-			// m151 (5): the close wire is a FULL FLATTEN — mark the position's
-			// legs exited so the next candle does not close it again.
-			at.mentorMarkPosExitedAtMarket(leg.SignalID)
-			return errMentorStopThroughMarket
+			at.logWarnf("🧑‍🏫 mentor stop move %s leg %d → %.2f is through the market (price %.2f) — exiting THIS leg (%d contracts) at market instead (= the BE exit)",
+				leg.SignalID, leg.Wire, newStop, price, leg.Qty)
+			return at.mentorExitLegThroughMarket(nt, side, leg)
 		}
 	} else {
 		at.logInfof("🧑‍🏫 mentor stop move %s leg %d → %.2f: no fresh 1m price (stale) to judge wrong-side against — sending as before",
 			leg.SignalID, leg.Wire, newStop)
-	}
-	if err := at.mentorJudgeAgainstBroker(nt, side, leg, newStop); err != nil {
-		return err
 	}
 	if err := mentorMoveStopForSignalWire(nt, leg.SignalID, side, newStop, leg.Wire); err != nil {
 		at.mentorCount("move_stop_failed")
@@ -1603,12 +1706,10 @@ func (at *AutoTrader) mentorExitDriveResonance(nt *ntTrader.TCPTrader, p *mentor
 			// closed on its own TP — not a blocker.
 			at.mentorCount("stop_move_skipped_leg_closed")
 		case errors.Is(err, errMentorStopThroughMarket):
-			// m176 (Sonnet probe 8): the wrong-side BE closed the WHOLE symbol at
-			// market (the close wire is a full flatten) — the position is flat, so
-			// every remaining open leg would be a redundant close on an
-			// already-flat position. Stop the leg loop here.
+			// m176 (Sonnet probe 8), narrowed by P1-B: the wrong-side BE exited
+			// THIS leg only (its own size); a sibling leg is moved (or exited)
+			// on its own.
 			at.mentorCount("stop_move_skipped_leg_closed")
-			return
 		case !mentorMoveApplied(err):
 			allApplied = false
 			if err != nil && !mentorMoveErrAlreadyLogged(err) {
@@ -1641,11 +1742,12 @@ func legAtOrBeyondBE(side string, stop, be float64) bool {
 	return stop >= be
 }
 
-// mentorMarkPosExitedAtMarket marks every leg of a live position exited after a
-// successful wrong-side market close (m151 fix 5): the close wire is a FULL
-// FLATTEN of the symbol's position, so the exit drive must not retry the move
-// on the next candle (Sonnet saw 3 full-flatten closes on 3 candles).
-func (at *AutoTrader) mentorMarkPosExitedAtMarket(signalID string) {
+// mentorMarkLegExitedAtMarket marks ONE wire leg of a live position exited
+// after its through-the-market exit was SENT (m151 fix 5, narrowed by P1-B):
+// the exit drive must not re-send it on the next candle (Sonnet saw 3 closes on
+// 3 candles). Only that leg — a sibling leg is still at the broker with its own
+// stop and is driven (or exited) on its own.
+func (at *AutoTrader) mentorMarkLegExitedAtMarket(signalID string, wireLeg int) {
 	if at == nil || signalID == "" {
 		return
 	}
@@ -1656,8 +1758,99 @@ func (at *AutoTrader) mentorMarkPosExitedAtMarket(signalID string) {
 		return
 	}
 	for i := range p.Legs {
-		p.Legs[i].Exited = true
+		if p.Legs[i].SignalID == signalID && p.Legs[i].Wire == wireLeg {
+			p.Legs[i].Exited = true
+		}
 	}
+}
+
+// errMentorStopNotLegScoped is the sentinel mentorExitLegThroughMarket returns
+// when the leg's stop is through the market but NO exit could be confined to
+// the leg's own size: nothing was sent, the leg keeps its broker stop (already
+// logged + counted). Re-judged next candle.
+var errMentorStopNotLegScoped = errors.New("mentor stop move: through the market, but no exit confined to the leg's own size — nothing sent")
+
+// mentorLegOwnTPStanding reports whether the leg's OWN take-profit order stands
+// in a fresh broker book (wire 1 → <signal>-tp, 2 → -tp2, 3 → -tp3, 0 → any of
+// the signal's). A dying or terminal TP is not standing.
+func (at *AutoTrader) mentorLegOwnTPStanding(nt *ntTrader.TCPTrader, leg *mentorLeg) bool {
+	if leg == nil || leg.SignalID == "" {
+		return false
+	}
+	book, recvAt, ok := mentorStopBook(nt)
+	if !ok || recvAt.IsZero() || mentorClockNow().Sub(recvAt) > snapshotMaxAge() {
+		return false
+	}
+	var names []string
+	switch leg.Wire {
+	case 1:
+		names = []string{leg.SignalID + "-tp"}
+	case 2:
+		names = []string{leg.SignalID + "-tp2"}
+	case 3:
+		names = []string{leg.SignalID + "-tp3"}
+	default:
+		names = []string{leg.SignalID + "-tp", leg.SignalID + "-tp2", leg.SignalID + "-tp3"}
+	}
+	for _, o := range book.Orders {
+		for _, n := range names {
+			if o.Name == n && o.Liveness() != ntwire.LivenessTerminal && o.Liveness() != ntwire.LivenessDying {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mentorExitLegThroughMarket (P1-B, audit 2026-12-07) exits ONE leg whose new
+// stop is through the market — never the whole side. The caller already proved
+// the leg's own stop stands at the broker (mentorJudgeAgainstBroker).
+//
+//  1. The leg's own TP stands → re-price THAT TP through the market (the
+//     collared marketable limit X8 uses) on the leg-scoped modify_bracket
+//     frame: it fills the leg's own quantity, and the AddOn's OCO cancels the
+//     leg's own stop. Nothing else on the account is touched.
+//  2. No own TP, but the broker's side holds EXACTLY this leg's quantity →
+//     the side close at market IS the leg's own size (the old path).
+//  3. Otherwise nothing is sent (errMentorStopNotLegScoped): the leg keeps its
+//     broker stop. Before P1-B the close was an Account.Flatten of the whole
+//     side, whatever else was on it (rows 1900/1901, −$34 each).
+//
+// Either exit is recorded as the bot's own (NoteBotLegExit / the close wire's
+// NoteBotSideClose) so the row is booked bot_exit, not 'manual'.
+func (at *AutoTrader) mentorExitLegThroughMarket(nt *ntTrader.TCPTrader, side string, leg *mentorLeg) error {
+	if at.mentorLegOwnTPStanding(nt, leg) {
+		limit := at.mentorMarketableExitLimit(side)
+		if limit > 0 && modifyBracketWire != nil {
+			if nt != nil {
+				nt.NoteBotLegExit(leg.SignalID, leg.Wire)
+			}
+			if err := modifyBracketWire(nt, leg.SignalID, side, leg.Wire, limit); err != nil {
+				at.mentorCount("close_failed")
+				return err
+			}
+			at.mentorCount("close_sent")
+			at.mentorCount("through_market_leg_tp_exit")
+			at.logInfof("🧑‍🏫 mentor leg exit %s leg %d: its own TP re-priced through the market @ %.2f — exits ONLY this leg's %d contracts (its own stop is cancelled by the OCO) [P1-B]",
+				leg.SignalID, leg.Wire, limit, leg.Qty)
+			at.mentorMarkLegExitedAtMarket(leg.SignalID, leg.Wire)
+			return errMentorStopThroughMarket
+		}
+	}
+	if qty, ok := mentorDriveOpenQty(at); ok && leg.Qty > 0 && qty[strings.ToLower(strings.TrimSpace(side))] == float64(leg.Qty) {
+		if err := mentorCloseLegAtMarketWire(at, nt, side, leg.Qty); err != nil {
+			at.mentorCount("close_failed")
+			return err
+		}
+		at.mentorCount("close_sent")
+		at.mentorCount("through_market_side_close_is_leg")
+		at.mentorMarkLegExitedAtMarket(leg.SignalID, leg.Wire)
+		return errMentorStopThroughMarket
+	}
+	at.mentorCount("through_market_close_refused_not_leg_scoped")
+	at.logWarnf("🧑‍🏫 mentor leg exit %s leg %d NOT sent — no own TP to re-price and the %s side is not exactly this leg's %d contracts; a side close would flatten other positions. The leg keeps its broker stop [P1-B]",
+		leg.SignalID, leg.Wire, side, leg.Qty)
+	return errMentorStopNotLegScoped
 }
 
 // pokeMentorExitDrive wakes the per-trader event loop after a mentor fill so

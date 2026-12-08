@@ -37,6 +37,21 @@ type NT8ExitReceipt struct {
 	ReceivedMs   int64
 	PositionID   int64
 	Applied      bool `gorm:"index:idx_nt8_exit_pending,priority:2"`
+	// Cause (P1-B, audit 2026-12-07) is the STORED close cause when the wire
+	// adapter knows more than the broker's word — today only
+	// CloseReasonBotExit, for an exit the bot itself sent. "" = the broker's
+	// word decides (ExitCauseFromBroker(Reason)). Not persisted and not part
+	// of the receipt identity: a parked receipt retried later falls back to
+	// the broker's word, never to a guess.
+	Cause string `gorm:"-"`
+}
+
+// storedCause is the close_reason this receipt stamps on a closing row.
+func (in NT8ExitReceipt) storedCause() string {
+	if c := strings.TrimSpace(in.Cause); c != "" {
+		return c
+	}
+	return ExitCauseFromBroker(in.Reason)
 }
 
 func (NT8ExitReceipt) TableName() string { return "nt8_exit_receipts" }
@@ -141,7 +156,7 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 			updates["status"] = "CLOSED"
 			updates["exit_order_id"] = in.SignalID
 			updates["exit_time"] = in.ExitMs
-			updates["close_reason"] = ExitCauseFromBroker(in.Reason)
+			updates["close_reason"] = in.storedCause()
 			updates["pnl_corrected"] = totalPnL
 			updates["pnl_correction_note"] = "NT8 execution receipts: sum(price delta × actual contracts × futures point value)"
 		} else {
@@ -188,7 +203,7 @@ func (s *PositionStore) ApplyNT8Exit(in NT8ExitReceipt) (out NT8ExitResult, err 
 		}
 		s.emit(PositionEvent{Kind: kind, PositionID: out.Position.ID, TraderID: out.Position.TraderID,
 			Qty: out.Quantity, Price: in.Price, QtyAfter: after, LegPnL: pnlPtr(out.RealizedPnL),
-			BrokerReason: in.Reason, Writer: "ApplyNT8Exit", AtMs: in.ExitMs,
+			BrokerReason: in.Reason, Cause: strings.TrimSpace(in.Cause), Writer: "ApplyNT8Exit", AtMs: in.ExitMs,
 			// the transaction above reduced / closed the row AND stamped
 			// pnl_corrected on a close: nothing left to wait for.
 			Settled: true})

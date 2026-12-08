@@ -65,6 +65,10 @@ type PositionEvent struct {
 	// BrokerReason is the broker's own word for an exit ("sl", "tp", "exit"),
 	// "" when the writer had none.
 	BrokerReason string
+	// Cause (P1-B, audit 2026-12-07) is the stored cause the writer knew
+	// beyond the broker's word (store.CloseReasonBotExit for the bot's own
+	// exit); "" = read the cause from BrokerReason.
+	Cause string
 	// Settled: the writer committed every column the observer reads —
 	// pnl_corrected included — in the SAME transaction as this change, so the
 	// message may be composed at once. Only ApplyNT8Exit sets it. Every other
