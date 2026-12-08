@@ -64,6 +64,10 @@ func (s *Server) handleHealth(c *gin.Context) {
 		// and the current blocked episode. READ values; since_ms = 0 when not
 		// blocked; probes = consecutive failed reconcile probes in this episode.
 		DeadMan *deadManHealthInfo `json:"dead_man,omitempty"`
+		// CONTRACT ROLL (fix/contract-roll-1207): the contract the bars are on vs
+		// the one an order resolves to (NT8's front month), NT8's next rollover and
+		// the pre-roll gate's verdict. READ values; "n/a" = not received.
+		Contract *trader.ContractHealth `json:"contract,omitempty"`
 		// m420b/B6: feedStale is internal (surfaced as the top-level feed_stale).
 		feedStale bool
 		staleSecs int64
@@ -121,6 +125,9 @@ func (s *Server) handleHealth(c *gin.Context) {
 			}
 			if blocked, sinceMs, probes := at.HealthDeadMan(); blocked {
 				info.DeadMan = &deadManHealthInfo{Blocked: true, SinceMs: sinceMs, Probes: probes}
+			}
+			if ch, ok := at.HealthContract(now); ok {
+				info.Contract = &ch
 			}
 			nt8[id] = info
 		}

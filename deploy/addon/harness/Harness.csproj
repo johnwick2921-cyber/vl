@@ -9,10 +9,12 @@
   <ItemGroup>
     <!-- The sibling harnesses (realauth/, connectjson/) are their own projects with
          their own Program; the default glob must not pull them in here (CS0101). -->
-    <Compile Remove="realauth/**;connectjson/**;bin/**;obj/**" />
+    <Compile Remove="realauth/**;connectjson/**;contractroll/**;bin/**;obj/**" />
     <!-- Compile the ACTUAL production manager source against the stubs below. -->
     <Compile Include="..\..\..\ninjascript\VLBarsSubscriptionManager.cs" Link="VLBarsSubscriptionManager.cs" />
     <!-- CONNECTED GATE (AddOn 2026-12-05-a): the pure decision the manager asks. -->
     <Compile Include="..\..\..\ninjascript\VLBarsRequestGate.cs" Link="VLBarsRequestGate.cs" />
+    <!-- CONTRACT ROLL (AddOn 2026-12-07-a): the pure roll decisions the manager asks. -->
+    <Compile Include="..\..\..\ninjascript\VLContractRoll.cs" Link="VLContractRoll.cs" />
   </ItemGroup>
 </Project>

@@ -91,6 +91,16 @@ type SignalPayload struct {
 	// the field and would build StopMarket, which is why the knob is
 	// fail-closed below the floor.
 	StopLimit bool `json:"stop_limit,omitempty"`
+	// Contract (CONTRACT ROLL, AddOn 2026-12-07-a, additive): the contract the
+	// bot's BARS are on ("MNQ 12-26" — the subscribed ACK's name), stamped at the
+	// SendSignal chokepoint. The AddOn places the entry only when it equals NT8's
+	// front month AND the AddOn's own bars contract; otherwise it REFUSES (a
+	// rejected fill). omitempty: no contract known = the field is absent and an
+	// older AddOn ignores it either way (unknown keys are never read). EXIT frames
+	// (close_position, place_protective_stop) deliberately carry NO contract — the
+	// AddOn closes and protects the contract the account actually HOLDS, and a
+	// second name on the wire could only disagree with that.
+	Contract string `json:"contract,omitempty"`
 }
 
 // FillPayload is the C#-AddOn → Go-server fill frame per spec L4398-4406.
@@ -309,6 +319,29 @@ const (
 type SubscribedPayload struct {
 	Symbol           string `json:"symbol"`
 	ResolvedContract string `json:"resolved_contract"`
+	// CONTRACT ROLL (AddOn 2026-12-07-a, additive; an older AddOn sends none and
+	// an older Go ignores them): FrontMonth = the contract an ORDER resolves to at
+	// this instant (= ResolvedContract when the ACK is sent); NextContract /
+	// NextRollAtMs / NextRollDate = NT8's OWN rollover table — when the next
+	// contract becomes front (the NT8 PC's local midnight of that date, UTC ms).
+	// Absent = NT8 could not name it; never guessed.
+	FrontMonth   string `json:"front_month,omitempty"`
+	NextContract string `json:"next_contract,omitempty"`
+	NextRollAtMs int64  `json:"next_roll_at_ms,omitempty"`
+	NextRollDate string `json:"next_roll_date,omitempty"`
+}
+
+// ContractReport is one row of the heartbeat's `contracts` list (CONTRACT ROLL,
+// AddOn 2026-12-07-a): per subscribed symbol, the contract an ORDER resolves to
+// now (NT8's front month), the contract the AddOn's BARS are on, and NT8's next
+// rollover. A value NT8 could not give is absent (""/0), never guessed.
+type ContractReport struct {
+	Symbol       string `json:"symbol"`
+	FrontMonth   string `json:"front_month,omitempty"`
+	BarsContract string `json:"bars_contract,omitempty"`
+	NextContract string `json:"next_contract,omitempty"`
+	NextRollAtMs int64  `json:"next_roll_at_ms,omitempty"`
+	NextRollDate string `json:"next_roll_date,omitempty"`
 }
 
 // UnsubscribedPayload acks a bars_unsubscribe; Removed counts the disposed
@@ -343,6 +376,10 @@ type AckPayload struct {
 // FarSideBuildE7 / FarSideProven). Old AddOns send no build_id → "".
 type HeartbeatPayload struct {
 	BuildID string `json:"build_id,omitempty"`
+	// Contracts (CONTRACT ROLL, AddOn 2026-12-07-a, additive): the AddOn's
+	// order-vs-bars contract report, one row per subscribed symbol. nil from an
+	// older AddOn.
+	Contracts []ContractReport `json:"contracts,omitempty"`
 }
 
 // FarSideBuildE7 is the ORIGINAL stop-entry floor (2026-08-30). It proved the
@@ -467,6 +504,14 @@ var ErrFarSideNotProven = errors.New("far side not proven since reconnect")
 // FarSideProven reports whether the far-side build id satisfies a minimum
 // build requirement. Unknown ("") NEVER satisfies — capability is proven by
 // receipt, not assumed.
+// MinAddonBuildContractRoll (CONTRACT ROLL, fix/contract-roll-1207): the first
+// AddOn that refuses an entry whose contract is not its front month, closes and
+// protects the HELD contract, sends the subscribed ACK on every rebuild, follows
+// NT8's front month, and reports front month / bars contract / NT8's next
+// rollover. Below it Go's pre-roll gate cannot read NT8's rollover and falls back
+// to the date window (contract_preroll.go).
+const MinAddonBuildContractRoll = "2026-12-07-a"
+
 func FarSideProven(buildID, minBuild string) bool {
 	return buildID != "" && buildID >= minBuild
 }

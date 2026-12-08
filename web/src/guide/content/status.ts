@@ -518,7 +518,7 @@ export const status: GuideSection = {
     { kind: 'h', text: 'Gate-block labels — the full list' },
     {
       kind: 'code',
-      title: 'every human label the gate panel has (109)',
+      title: 'every human label the gate panel has (110)',
       lines: [
         'NT8 feed down',
         'Dead-man watchdog',
@@ -585,6 +585,7 @@ export const status: GuideSection = {
         'Dropped entry may have reached NT8',
         'Owner pause',
         'Contract roll unresolved',
+        'Contract roll — bars and orders disagree, or NT8’s rollover is near',
         'No-trade band',
         'Force-flat window (T1 lead / EOD flat)',
         'CME closed',

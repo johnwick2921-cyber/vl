@@ -153,6 +153,9 @@ var p0KindPrefixes = []string{
 	// NinjaTrader closed and started again, could not be started, open but not
 	// connected, and the recovery_needed Update that cleared itself.
 	"nt8-started", "nt8-start-failed", "nt8-not-connected", "nt8-recovered",
+	// fix/contract-roll-1207: bars and orders on different contracts (new entries
+	// refused) — held until delivered like every "the bot cannot trade" kind.
+	"contract_mismatch",
 }
 
 // IsP0Key reports whether an owner-push key is a P0 kind (see p0KindPrefixes).

@@ -66,6 +66,7 @@ func isOpsAlertKind(kind string) bool {
 	case "trader_down_no_evaluator", // the run-owner "trader is DOWN" P0
 		"feed-down",                // the NT8 link/feed down P0
 		alertKindNT8LinkDown,       // the NT8 TCP link down on a calendar-closed day (fix/nt8-link-down-alert-1129)
+		alertKindContractMismatch,  // contract roll: bars and orders on different contracts (fix/contract-roll-1207)
 		alertKindBarHoleUnfilled,   // m432: NT8 has no history for a bar hole — reload it
 		"dead_man_reconcile_stuck", // DS-102 #538: dead-man reconcile block with no upper bound
 		// m226: protection alerts are the only signal for a position whose stop is

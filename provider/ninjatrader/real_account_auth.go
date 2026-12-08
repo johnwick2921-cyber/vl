@@ -60,7 +60,12 @@ const (
 // unchanged; the minimum follows the build so the box runs ONE AddOn.
 // 2026-12-05-b (review round 2): the gate keys on the serving data connection
 // held Connected 30 s — real-account behaviour unchanged; the minimum follows.
-const MinAddonBuildRealAccount = "2026-12-05-b"
+// 2026-12-07-a (fix/contract-roll-1207): contract roll — entries refused unless
+// the frame's contract, NT8's front month and the bars agree; exits/stops on the
+// HELD contract (a real account's December position is closed on December after
+// NT8 rolls). The minimum follows: a real account never runs an AddOn that would
+// flatten the wrong month.
+const MinAddonBuildRealAccount = "2026-12-07-a"
 
 // RealAccountAuthEntry is one owner-confirmed real account.
 type RealAccountAuthEntry struct {

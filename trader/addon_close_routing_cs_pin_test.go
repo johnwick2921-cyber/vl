@@ -150,7 +150,10 @@ func TestAddonLimitExitSizedToTheWholePosition(t *testing.T) {
 		"int closeQty = heldQty;",
 		"var limitOrder = closeTarget.CreateOrder(",
 		"closeTarget.Submit(new[] { limitOrder });",
-		"closeTarget.Flatten(new[] { instrument });",
+		// CONTRACT ROLL (2026-12-07-a): the market close flattens every contract the
+		// account holds or works (closeInstruments), the limit only a single held one.
+		"closeTarget.Flatten(closeInstruments.ToArray());",
+		"Instrument limitInstrument = closeInstruments.Count == 1 ? closeInstruments[0] : null;",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the limit/market close lost its account-and-size shape: missing %q", want)

@@ -53,6 +53,10 @@ export const GATE_LABELS: Record<string, { en: string; icon: string }> = {
   // trader/w0b_guide_test.go).
   stop_until: { en: 'Owner pause', icon: '⏸' },
   contract_roll_resolved: { en: 'Contract roll unresolved', icon: '🔁' },
+  contract_preroll: {
+    en: 'Contract roll — bars and orders disagree, or NT8’s rollover is near',
+    icon: '📜',
+  },
   no_trade_band: { en: 'No-trade band', icon: '🚫' },
   force_flat_window: {
     en: 'Force-flat window (T1 lead / EOD flat)',

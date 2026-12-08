@@ -88,6 +88,7 @@ func ownerPushKind(level, kind string) bool {
 		alertKindCloseRejected,
 		alertKindStopMoveNotApplied,
 		alertKindNT8LinkDown, // NT8 TCP link down on a calendar-closed day the weekly schedule calls open
+		alertKindContractMismatch, // contract roll: bars and orders on different contracts (entries refused)
 		// m469: the 11-03..11-06 402 outage never reached the owner. The AI
 		// outage, the daily-loss trip, an untracked live position and a panic
 		// (the trader is frozen for new entries) are all "the bot cannot trade".
@@ -116,7 +117,7 @@ func ownerPushKind(level, kind string) bool {
 // the same episode, but the owner is told once. The rest are per-trader facts.
 func ownerPushKey(a *store.AlertDB) string {
 	switch a.Kind {
-	case "feed-down", alertKindBarHoleUnfilled, alertKindNT8LinkDown:
+	case "feed-down", alertKindBarHoleUnfilled, alertKindNT8LinkDown, alertKindContractMismatch:
 		return a.Kind + "|" + a.EventID
 	}
 	return a.Kind + "|" + a.TraderID + "|" + a.EventID
@@ -139,7 +140,7 @@ func (at *AutoTrader) maybeOwnerPush(a *store.AlertDB, now time.Time) {
 	if b := strings.TrimSpace(a.Body); b != "" {
 		text += "\n" + b
 	}
-	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.Kind != alertKindNT8LinkDown && a.TraderID != "" {
+	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.Kind != alertKindNT8LinkDown && a.Kind != alertKindContractMismatch && a.TraderID != "" {
 		text += "\n(trader " + at.ownerPushTraderLabel() + ")"
 	}
 	// m438: the trader ids on this box are 65-74 characters, which Scrub (rightly)

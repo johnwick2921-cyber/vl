@@ -2581,3 +2581,18 @@ func (t *TCPTrader) notifyReject(signalID, brokerReason string) {
 		}
 	}
 }
+
+// ContractFacts (CONTRACT ROLL, AddOn 2026-12-07-a) — the two sides of the
+// contract for a symbol, as this process last RECEIVED them: the bars contract
+// (the subscribed ACK) and the AddOn's order-contract report (front month, its
+// bars contract, NT8's next rollover). Plus the far-side build, so the pre-roll
+// gate can tell "an AddOn that cannot report" from "no report yet".
+func (t *TCPTrader) ContractFacts(symbol string) (bars ntwire.ContractFact, haveBars bool, order ntwire.OrderContractFact, haveOrder bool, farSideBuild string) {
+	if t == nil || t.server == nil {
+		return
+	}
+	bars, haveBars = t.server.CurrentContract(symbol)
+	order, haveOrder = t.server.OrderContract(symbol)
+	farSideBuild = t.server.FarSideBuildID()
+	return
+}

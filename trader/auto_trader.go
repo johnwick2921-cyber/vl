@@ -847,6 +847,10 @@ type AutoTrader struct {
 	pauseUntilMs           atomic.Int64 // P2 stop_until producer state (unix ms; 0 = not paused) — see auto_trader_pause.go
 	pauseStoreMu           sync.Mutex   // E7-v2: orders memory-vs-store pause writes (expiry CAS vs concurrent re-pause)
 	lastRollWarnContract   string       // P3 roll gate: dedupes the unresolved-contract WARN per contract-string change
+	// CONTRACT ROLL (fix/contract-roll-1207): the bars/orders mismatch episode the
+	// monitor beat is timing (key = symbol|bars|orders|addon-bars) and its start.
+	contractMismatchKey   string
+	contractMismatchSince time.Time
 	// onceMu guards the dedupe-once fields read and written through firstFor
 	// (lastRollWarnContract, lastCalFailClosedAlert, lastT1NoCurrencyWarn,
 	// lastClockWidenLog): W-EXEC-TRUTH W0 (Q15) — the admission gate reaches

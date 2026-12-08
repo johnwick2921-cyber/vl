@@ -235,6 +235,10 @@ type TCPServer struct {
 	rollMu    sync.RWMutex
 	lastNamed map[string]string
 	rolls     map[string]rollEvent
+	// CONTRACT ROLL (AddOn 2026-12-07-a) — the AddOn's latest order-contract report
+	// per symbol (front month, its bars contract, NT8's next rollover), from the
+	// subscribed ACK and every heartbeat. Guarded by rollMu.
+	orderFacts map[string]OrderContractFact
 	subStates map[string]SymbolSubState
 
 	// HISTORY IMPORT (wave 101) — request-id-keyed streams for the
@@ -1463,6 +1467,16 @@ func (s *TCPServer) SendSignal(payload SignalPayload) error {
 	if err := s.checkSignalAge(payload, time.Now()); err != nil {
 		return err
 	}
+	// CONTRACT ROLL (AddOn 2026-12-07-a) — every ENTRY names the contract the bot's
+	// bars are on (the subscribed ACK's name), stamped HERE, the one chokepoint all
+	// entry kinds pass. The AddOn refuses it unless NT8's front month and its own
+	// bars contract name the same. No ACK yet = no name (the pre-roll gate has
+	// already refused a proven AddOn's entry in that state).
+	if payload.Contract == "" {
+		if f, ok := s.CurrentContract(payload.Symbol); ok {
+			payload.Contract = f.Contract
+		}
+	}
 	// A2 (G1) — stamp the monotonic seq + register (trader_id, account, signal_id)
 	// so the AddOn's echo on the paired ack/fill/close can be verified.
 	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID)
@@ -2634,6 +2648,13 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 					s.logger.Info("tcp_server: far-side AddOn build_id=" + hb.BuildID)
 				}
 			}
+			// CONTRACT ROLL (2026-12-07-a): the AddOn's order-vs-bars contract report.
+			if len(hb.Contracts) > 0 {
+				now := time.Now()
+				for _, r := range hb.Contracts {
+					s.noteOrderContract(r, "heartbeat", now)
+				}
+			}
 			// Respond to peer heartbeat with an ack (spec L4410). Set our
 			// own write deadline — Go's net.Conn deadlines are PERSISTENT
 			// until reset, so without this the ack inherits whatever
@@ -2666,7 +2687,14 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			// ROLL WAVE — this ACK is the ONE frame that names the contract.
 			// observeContract records the subscription state AND detects a
 			// roll (a different name than last time → purge, record, notify).
-			s.observeContract(p.Symbol, p.ResolvedContract, time.Now())
+			ackAt := time.Now()
+			s.observeContract(p.Symbol, p.ResolvedContract, ackAt)
+			// CONTRACT ROLL (2026-12-07-a): a new AddOn's ACK also reports the front
+			// month and NT8's next rollover (an older one sends neither: no fact).
+			if p.FrontMonth != "" {
+				s.noteOrderContract(ContractReport{Symbol: p.Symbol, FrontMonth: p.FrontMonth, BarsContract: p.ResolvedContract,
+					NextContract: p.NextContract, NextRollAtMs: p.NextRollAtMs, NextRollDate: p.NextRollDate}, "subscribed", ackAt)
+			}
 
 		case FrameUnsubscribed:
 			var p UnsubscribedPayload

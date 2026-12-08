@@ -1,6 +1,7 @@
 package ninjatrader
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -143,4 +144,93 @@ func (s *TCPServer) observeContract(symbol, contract string, at time.Time) {
 	for _, fn := range ls {
 		fn(key, prev, contract, at)
 	}
+}
+
+// ── CONTRACT ROLL (AddOn 2026-12-07-a, fix/contract-roll-1207) ────────────────
+//
+// The ORDER side of the contract. NT8 resolves an order's contract at send time
+// (its front month); the bars stay on the contract their subscription was opened
+// on until a rebuild. The AddOn now reports, per subscribed symbol, its front
+// month, its bars contract and NT8's next rollover — on the subscribed ACK and on
+// every heartbeat — and Go's pre-roll gate (trader/contract_preroll.go) refuses
+// new entries until bars and orders agree.
+
+// OrderContractFact is the AddOn's latest order-contract report for a symbol,
+// with its source frame and receipt time (four-clock rule). A field the AddOn
+// did not send stays empty/zero — never filled in here.
+type OrderContractFact struct {
+	Symbol       string
+	FrontMonth   string    // the contract an ORDER resolves to (NT8's front month)
+	BarsContract string    // the contract the AddOn's bars subscription is on
+	NextContract string    // NT8's next contract ("" = NT8 named none)
+	NextRollAt   time.Time // when NT8 makes NextContract front (zero = unknown)
+	NextRollDate string    // that date as NT8's table states it ("2026-12-14")
+	Source       string    // "subscribed" | "heartbeat"
+	ReceivedAt   time.Time
+}
+
+// noteOrderContract records one report. A report with no front month is not a
+// fact about orders and is ignored (an older AddOn never sends one).
+func (s *TCPServer) noteOrderContract(r ContractReport, source string, at time.Time) {
+	key := strings.ToUpper(strings.TrimSpace(r.Symbol))
+	front := strings.TrimSpace(r.FrontMonth)
+	if s == nil || key == "" || front == "" {
+		return
+	}
+	f := OrderContractFact{
+		Symbol: key, FrontMonth: front, BarsContract: strings.TrimSpace(r.BarsContract),
+		NextContract: strings.TrimSpace(r.NextContract), NextRollDate: strings.TrimSpace(r.NextRollDate),
+		Source: source, ReceivedAt: at,
+	}
+	if r.NextRollAtMs > 0 {
+		f.NextRollAt = time.UnixMilli(r.NextRollAtMs)
+	}
+	s.rollMu.Lock()
+	if s.orderFacts == nil {
+		s.orderFacts = make(map[string]OrderContractFact)
+	}
+	prev, had := s.orderFacts[key]
+	s.orderFacts[key] = f
+	s.rollMu.Unlock()
+	// One line per CHANGE (a steady 30 s heartbeat is not news).
+	if !had || prev.FrontMonth != f.FrontMonth || prev.BarsContract != f.BarsContract || prev.NextContract != f.NextContract || !prev.NextRollAt.Equal(f.NextRollAt) {
+		next := "n/a (NT8 named no next contract)"
+		if f.NextContract != "" && !f.NextRollAt.IsZero() {
+			next = fmt.Sprintf("%s from %s (%s)", f.NextContract, f.NextRollDate, f.NextRollAt.UTC().Format(time.RFC3339))
+		}
+		s.logger.Info(fmt.Sprintf("📜 order contract: %s orders=%s bars(AddOn)=%s next roll=%s (source=%s)",
+			key, f.FrontMonth, nonEmpty(f.BarsContract, "n/a"), next, source))
+	}
+}
+
+// OrderContract returns the AddOn's latest order-contract report for a symbol.
+// ok=false = no report this process (an older AddOn, or none received yet).
+func (s *TCPServer) OrderContract(symbol string) (OrderContractFact, bool) {
+	if s == nil {
+		return OrderContractFact{}, false
+	}
+	key := strings.ToUpper(strings.TrimSpace(symbol))
+	s.rollMu.RLock()
+	f, ok := s.orderFacts[key]
+	s.rollMu.RUnlock()
+	return f, ok
+}
+
+func nonEmpty(v, alt string) string {
+	if strings.TrimSpace(v) == "" {
+		return alt
+	}
+	return v
+}
+
+// NoteOrderContractForTest feeds one report through the production recorder
+// (fixtures in other packages).
+func (s *TCPServer) NoteOrderContractForTest(r ContractReport, source string, at time.Time) {
+	s.noteOrderContract(r, source, at)
+}
+
+// ObserveContractForTest feeds a subscribed ACK's contract through the production
+// observeContract (fixtures in other packages).
+func (s *TCPServer) ObserveContractForTest(symbol, contract string, at time.Time) {
+	s.observeContract(symbol, contract, at)
 }
