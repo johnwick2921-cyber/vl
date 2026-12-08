@@ -27,6 +27,9 @@ import (
 //	(b) ENTRY TRUTH  — for a row NT8 still holds, replaces a stale entry_price
 //	    with the NT8 position average (Position.AveragePrice). close-sync's
 //	    realized-PnL formula is unchanged; it simply consumes a correct entry.
+//	    ONLY before any contract has exited and while NT8 holds exactly the
+//	    row's count (entryAnchorable, P2-D 2026-12-07): after a partial exit
+//	    NT8's average is the FIFO average of the contracts left, not the entry.
 //	ORPHAN CLEAR     — for an OPEN row NT8 reports FLAT, marks it closed so the
 //	    phantom clears and GetPositions / the risk gate agree with NT8.
 //
@@ -185,6 +188,44 @@ func (t *TCPTrader) StartPositionReconcile(traderID, exchangeID, exchangeType st
 	})
 }
 
+// entryAnchorable reports whether NT8's position average may replace this OPEN
+// row's entry price (P2-D, live audit 2026-12-07). Both conditions ask whether
+// NT8's average is an average over exactly this row's entry:
+//
+//   - no contract of the row has exited yet (entry_quantity == quantity on an
+//     OPEN row; a legacy row with entry_quantity 0 has recorded no exit). Once
+//     one has, NT8 reports the FIFO average of what is still held, while the
+//     legs already booked used the whole entry's average — from then on the
+//     row's entry is the fill receipt and never moves again;
+//   - NT8 holds exactly the row's contracts. A different count means a frame
+//     is in flight (an exit NT8 has filled whose receipt has not landed, or an
+//     entry fill not yet grown onto the row) or a foreign position netted in;
+//     either way the average is not this row's.
+func entryAnchorable(row *store.TraderPosition, nt8Qty float64) (bool, string) {
+	if row.EntryQuantity > 0 && row.EntryQuantity != row.Quantity {
+		return false, fmt.Sprintf("%.0f of %.0f contracts already exited", row.EntryQuantity-row.Quantity, row.EntryQuantity)
+	}
+	if nt8Qty != row.Quantity {
+		return false, fmt.Sprintf("NT8 holds %.0f, the row %.0f", nt8Qty, row.Quantity)
+	}
+	return true, ""
+}
+
+// noteEntryKept logs, once per row and reason, that reconcile KEPT the row's
+// entry although NT8's average differs — the 20 s pass would otherwise repeat
+// it for the life of the runner. Reconcile goroutine only.
+func (t *TCPTrader) noteEntryKept(row *store.TraderPosition, avg float64, why string) {
+	if t.entryKept == nil {
+		t.entryKept = make(map[int64]string)
+	}
+	if t.entryKept[row.ID] == why {
+		return
+	}
+	t.entryKept[row.ID] = why
+	logger.Infof("🔧 reconcile: %s %s row %d entry %.4f KEPT — NT8 avg %.4f is not this row's entry average (%s)",
+		row.Symbol, row.Side, row.ID, row.EntryPrice, avg, why)
+}
+
 // reconcilePositions runs one reconcile pass. See file header for semantics.
 func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string, st *store.Store) {
 	// m447: the data-truth broker-agreement check samples on THIS cadence (the
@@ -239,8 +280,17 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 		}
 		key := row.Symbol + "|" + row.Side
 		if avg, isHeld := held[key]; isHeld {
-			// (b) Entry truth — anchor a stale entry to the NT8 average.
-			if avg > 0 && row.EntryPrice != avg {
+			// (b) Entry truth — anchor a stale entry to the NT8 average, ONLY
+			// while NT8's average is the average of THIS row's whole entry.
+			// P2-D (live audit 2026-12-07): after a partial exit NT8's
+			// Position.AveragePrice is the FIFO average of the contracts STILL
+			// HELD, not of the entry; rewriting the row with it made every
+			// later leg book against a price the first leg never used (17
+			// rows, e.g. 1923 +$233.40 vs NT8 +$233.00). See entryAnchorable.
+			anchorable, why := entryAnchorable(row, heldQty[key])
+			if !anchorable && avg > 0 && row.EntryPrice != avg {
+				t.noteEntryKept(row, avg, why)
+			} else if anchorable && avg > 0 && row.EntryPrice != avg {
 				if err := st.Position().UpdateEntryPrice(row.ID, avg); err != nil {
 					logger.Warnf("ninjatrader/tcp: reconcile entry update failed (row %d): %v", row.ID, err)
 				} else {
@@ -395,6 +445,18 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 	for id := range t.flatSince {
 		if !seenFlat[id] {
 			delete(t.flatSince, id)
+		}
+	}
+	// P2-D: the kept-entry log memory follows the open rows.
+	if len(t.entryKept) > 0 {
+		open := make(map[int64]bool, len(rows))
+		for _, r := range rows {
+			open[r.ID] = true
+		}
+		for id := range t.entryKept {
+			if !open[id] {
+				delete(t.entryKept, id)
+			}
 		}
 	}
 

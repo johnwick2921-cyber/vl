@@ -172,6 +172,13 @@ type TCPTrader struct {
 	// freeze so an in-flight fill doesn't false-freeze. Reconcile goroutine only → no lock.
 	divergeSince map[int64]int64
 
+	// entryKept (P2-D, 2026-12-07) remembers, per open-position row id, the
+	// reason reconcile last logged for KEEPING the row's entry although NT8's
+	// average differs (a partial exit, or NT8 holding another count), so the
+	// 20 s pass logs it once per reason instead of on every pass. Pruned with
+	// the open rows. Reconcile goroutine only → no lock.
+	entryKept map[int64]string
+
 	// untrackedSince tracks, per "SYMBOL|SIDE" key, the first time reconcile
 	// observed NT8 HOLDING a position for which this trader has NO open row
 	// (a manual NT8 entry, or an entry whose fill was never recorded). It
