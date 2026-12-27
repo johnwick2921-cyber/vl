@@ -224,8 +224,9 @@ NEW bug class found is appended to that file in the SAME PR that fixes it.
 button). `sudo systemctl restart` needs a password that is not available here.
 SIGKILL is a failure, so systemd's `Restart=on-failure` relaunches the new
 binary; SIGTERM exits 0 and does NOT relaunch. Only restart in a flat, safe
-window. Editing a repo `.cs` file alone does nothing: an NT8 AddOn change needs
-the copy, F5 and a full NT8 restart (`deploy/RESTORE.md`).
+window. Editing a repo `.cs` file alone does nothing: the Update button builds and
+places `VL.AddOn.dll`; by hand, follow `INSTALL.md` and restart NT8 fully. Never
+copy `VL*.cs` into NT8's AddOns folder: the updater refuses to install.
 
 **The H2 canon laws (2026-09-03).**
 - **Canonical casing.** One canonicalizer per identifier, called where the value
@@ -251,7 +252,8 @@ of those three, and ask the lane before naming it.
 TIP at accept, and a spec on dev keeps moving. A worktree cut from an older base
 freezes the old text, and nothing warns you. Before building against any spec or
 plan, compare `git log -1 -- <spec>` with your worktree's base. **If the spec moved
-after your base, rebase and re-read BEFORE writing code.** Every report quotes that
+after your base, merge `origin/dev` into your branch (never rebase: the claim commit
+is already pushed) and re-read BEFORE writing code.** Every report quotes that
 `git log -1` line. (Class 73. The tree-guard wave was built six minutes behind a
 lock rewrite and would have false-alarmed on every cutover. No test caught it.)
 
