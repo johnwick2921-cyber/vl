@@ -18,21 +18,9 @@ React 18 + TypeScript + Vite + TailwindCSS. SWR for data fetching. Lucide-react 
 3. `pages/StrategyStudioPage.tsx` — **Strategy** editor (coin source + indicators + risk + prompt)
 4. `pages/AgentChatPage.tsx` — **AgentBeta** (VL chat with tool-use)
 
-## Removed pages
+## Other pages
 
-`DataPage`, `StrategyMarketPage`, and `CompetitionPage` were deleted in Plan 1
-Task 11 (commit `45c434a3` and following). Routes + nav entries also removed.
-The remaining pages are Agent, Traders, Trader Dashboard, Strategy Studio,
-Settings, FAQ. If you find stray references, delete them.
-
-## Crypto-coupling hotspots (watch when adding non-crypto support)
-
-- `components/strategy/CoinSourceEditor.tsx:69-79` — auto-appends "USDT" to symbols. Skip USDT for CME futures patterns.
-- `pages/TraderDashboardPage.tsx:513,522,530` — hardcoded `unit="USDT"` on StatCards. Make conditional on `exchange_type`.
-- `pages/TraderDashboardPage.tsx:609,663,673` — Leverage + Liquidation Price columns. Hide for non-margin exchanges.
-- `i18n/translations.ts:347,1693,2971` — `invalidSymbolFormat` requires "must end with USDT". Soften.
-- `i18n/translations.ts:250` — Aster USDT warning (crypto-specific).
-- ~80 i18n keys mention USDT/altcoin/BTC-ETH/funding-rate. Add conditional rendering rather than wholesale i18n rewrite.
+Updates (`UpdatesPage`), Friends, Guide and FAQ. Routes live in `router/paths.ts`.
 
 ## i18n
 
@@ -62,19 +50,17 @@ Settings, FAQ. If you find stray references, delete them.
 
 **Cause:** Vite's HMR module cache may serve a stale version of the `.tsx` file. Diagnostic: in the browser console or network tab, the `.tsx` URL returns HTTP 500 instead of 200, serving the cached old module.
 
-**First occurrence:** 2026-05-28 during Plan 4.9 Playwright verification. Initial Test 2 showed React key warning still firing in `DecisionAudit.tsx` despite the fix being live on disk. Hard-reload cleared it. On-disk source was correct; just the Vite HMR cache was stale.
-
 **Workaround (in order of preference):**
 
 1. Hard-reload the browser tab: `Ctrl+Shift+R` (`Cmd+Shift+R` on Mac).
 2. Restart the Vite dev server:
    ```bash
-   pkill -f 'vite' || pkill -f 'npm run dev'
+   # stop only the dev server you started; vl-web.service also runs one on :3000
    cd web && npm run dev > /tmp/frontend.log 2>&1 &
    ```
-3. Clear the Vite cache directory:
+3. Move the Vite cache directory away (never delete it: root CLAUDE.md, THE ONE RULE):
    ```bash
-   rm -rf web/node_modules/.vite
+   mkdir -p ~/trash/$(date +%F) && mv web/node_modules/.vite ~/trash/$(date +%F)/vite-cache-$(date +%H%M%S)
    ```
 
 **Diagnostic command:**
